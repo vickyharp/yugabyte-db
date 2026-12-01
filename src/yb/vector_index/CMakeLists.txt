@@ -31,14 +31,18 @@ set(VECTOR_INDEX_SRCS
   benchmark_data.cc
   hnsw_options.cc
   hnsw_util.cc
+  index_wrapper_base.cc
   vector_id.cc
   vector_lsm.cc
+  vector_lsm_deletions.cc
   vector_lsm_metadata.cc
   vector_lsm_metrics.cc
+  vector_payload_map.cc
   )
 
 set(VECTOR_INDEX_LIBS
   vector_index_proto
+  yb_ash
   yb_common
   yb_storage
   yb_util
@@ -56,3 +60,4 @@ set(YB_TEST_LINK_LIBS
     vector_index yb_common_test_util ${YB_MIN_TEST_LIBS})
 
 ADD_YB_TEST(hnsw_util-test)
+ADD_YB_TEST(vector_lsm_deletions-test)

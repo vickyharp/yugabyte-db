@@ -30,12 +30,32 @@ export enum CloudType {
   aws = 'aws',
   gcp = 'gcp',
   azu = 'azu',
+  oci = 'oci',
   docker = 'docker',
   onprem = 'onprem',
   kubernetes = 'kubernetes',
   cloud = 'cloud-1',
   other = 'other'
 }
+
+/** Public cloud providers (AWS, GCP, Azure, OCI). */
+export const CloudVendorCloudTypes = [
+  CloudType.aws,
+  CloudType.gcp,
+  CloudType.azu,
+  CloudType.oci
+] as const;
+export type CloudVendorCloudType = (typeof CloudVendorCloudTypes)[number];
+
+/** Cloud providers that expose a storage type selector during universe create/edit. */
+export const StorageTypeSelectableCloudTypes = [
+  CloudType.gcp,
+  CloudType.azu,
+  CloudType.oci
+] as const;
+
+/** Cloud providers that support spot/preemptible instances during universe creation. */
+export const SpotInstanceCloudTypes = [CloudType.aws, CloudType.gcp, CloudType.azu] as const;
 
 export enum MasterPlacementMode {
   COLOCATED = 'COLOCATED',
@@ -75,14 +95,17 @@ export enum StorageType {
   PremiumV2_LRS = 'PremiumV2_LRS',
   UltraSSD_LRS = 'UltraSSD_LRS',
   Hyperdisk_Balanced = 'Hyperdisk_Balanced',
-  Hyperdisk_Extreme = 'Hyperdisk_Extreme'
+  Hyperdisk_Extreme = 'Hyperdisk_Extreme',
+  OCI_BALANCED = 'OCI_BALANCED',
+  OCI_HIGHERPERFORMANCE = 'OCI_HIGHERPERFORMANCE',
+  OCI_LOWERCOST = 'OCI_LOWERCOST'
 }
 export interface DeviceInfo {
-  volumeSize: number;
-  numVolumes: number;
+  volumeSize: number | null;
+  numVolumes: number | null;
   diskIops: number | null;
   throughput: number | null;
-  storageClass: 'standard'; // hardcoded in DeviceInfo.java
+  storageClass: string;
   mountPoints?: string | null;
   storageType: StorageType | null;
 }
@@ -156,6 +179,7 @@ export interface UserIntent {
   useSystemd: boolean;
   enableConnectionPooling?: boolean;
   multiTenancy?: { enableQos: boolean; qosMaxDbCpuPercent?: number; qosMaxDbCount?: number };
+  federationConfigured?: boolean;
   //optional fields
   accessKeyCode?: string | null;
   dedicatedNodes?: boolean;
@@ -353,11 +377,11 @@ export interface CommunicationPorts {
 }
 
 export interface DeviceInfo {
-  volumeSize: number;
-  numVolumes: number;
+  volumeSize: number | null;
+  numVolumes: number | null;
   diskIops: number | null;
   throughput: number | null;
-  storageClass: 'standard'; // hardcoded in DeviceInfo.java
+  storageClass: string;
   mountPoints?: string | null;
   storageType: StorageType | null;
   cloudVolumeEncryption?: {
@@ -367,8 +391,8 @@ export interface DeviceInfo {
 }
 
 export interface K8NodeSpec {
-  memoryGib: number;
-  cpuCoreCount: number;
+  memoryGib: number | null;
+  cpuCoreCount: number | null;
 }
 //-------------------------------------------------------- Most Used OR Common Types - Ends --------------------------------------------------------
 
@@ -850,6 +874,8 @@ export interface Region {
   securityGroupId: string | null;
   details: string | null;
   zones: AvailabilityZone[];
+  /** Set when the region is selected under a multi-provider create flow. */
+  providerUuid?: string;
 }
 
 export enum VolumeType {
@@ -904,6 +930,10 @@ export interface HelmOverridesError {
   overridesErrors: OverridesError[];
 }
 
+export interface K8sHelmOverridesError {
+  errors: OverridesError[];
+}
+
 export interface UniverseResource {
   azList: string[];
   ebsPricePerHour: number;
@@ -937,6 +967,9 @@ export interface ImageBundle {
     regions: {
       [key: string]: {
         ybImage: string;
+        // OCI only. True when the image is Marketplace or was built from one.
+        // Unset when YBA could not tell.
+        isImageMarketplaceBased?: boolean | null;
       };
     };
     sshUser: string;

@@ -106,12 +106,18 @@ public class TableManagerYbTest extends FakeDBApplication {
     UniverseDefinitionTaskParams uniParams = new UniverseDefinitionTaskParams();
     uniParams.nodePrefix = "yb-1-" + testUniverse.getName();
     UserIntent userIntent = new UniverseDefinitionTaskParams.UserIntent();
-    userIntent.accessKeyCode = keyCode;
     userIntent.ybSoftwareVersion = softwareVersion;
-    userIntent.provider = testProvider.getUuid().toString();
     userIntent.numNodes = 3;
     userIntent.replicationFactor = 3;
     userIntent.regionList = getMockRegionUUIDs(3);
+
+    TestUtils.initUserIntent(
+        userIntent,
+        testProvider,
+        ApiUtils.UTIL_INST_TYPE,
+        ApiUtils.getDummyDeviceInfo(1, 100),
+        keyCode);
+
     // userIntent.enableYSQLAuth = false;
     if (enableTLS) {
       userIntent.enableNodeToNodeEncrypt = true;
@@ -409,13 +415,15 @@ public class TableManagerYbTest extends FakeDBApplication {
 
   @Test
   public void testCreateBackupKubernetes() {
-    setupUniverse(ModelFactory.kubernetesProvider(testCustomer));
+    testProvider = ModelFactory.kubernetesProvider(testCustomer);
+    setupUniverse(testProvider);
     testCreateBackupKubernetesHelper();
   }
 
   @Test
   public void testCreateBackupKubernetesWithTLS() {
-    setupUniverse(ModelFactory.kubernetesProvider(testCustomer), "0.0.1", true);
+    testProvider = ModelFactory.kubernetesProvider(testCustomer);
+    setupUniverse(testProvider, "0.0.1", true);
     testCreateBackupKubernetesHelper();
   }
 

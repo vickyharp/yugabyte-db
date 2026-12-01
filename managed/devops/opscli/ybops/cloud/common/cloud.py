@@ -11,6 +11,7 @@
 import logging
 import os
 import re
+import shlex
 import stat
 import socket
 import tempfile
@@ -114,6 +115,7 @@ class AbstractCloud(AbstractCommandParser):
     instances to cloud-specific structures or APIs.
     """
     BASE_IMAGE_VERSION_KEY = "base_image_version"
+    DISK_RESIZE_TIMEOUT_SEC = 600
     KEY_SIZE = 2048
     PUBLIC_EXPONENT = 65537
     CERT_VALID_DURATION = 365
@@ -132,6 +134,7 @@ class AbstractCloud(AbstractCommandParser):
 
     def __init__(self, name):
         super(AbstractCloud, self).__init__(name)
+        self._wait_for_startup_script_command = None
 
     def init(self, args=None):
         # The metadata file name is the same internally and externally.
@@ -155,6 +158,12 @@ class AbstractCloud(AbstractCommandParser):
             value = metadata_override.get(key)
             if value:
                 self.metadata[key] = value
+
+    def format_sdk_error(self, e):
+        """Returns a short user-facing message for an exception raised by this cloud's SDK, or
+        None to show the exception's own text.
+        """
+        return None
 
     def validate_credentials(self):
         potential_env_vars = self.metadata.get('credential_vars')
@@ -389,7 +398,8 @@ class AbstractCloud(AbstractCommandParser):
             # Reset the write permissions
             remote_shell.check_exec_command('chmod 400 {}/*'.format(certs_dir))
 
-    def __verify_certs_hostname(self, node_crt_path, connect_options):
+    def __verify_certs_hostname(self, node_crt_path, connect_options,
+                                require_san_match=False):
         host_port_user = get_host_port_user(connect_options)
         host = host_port_user["host"]
         remote_shell = RemoteShell(connect_options)
@@ -425,6 +435,10 @@ class AbstractCloud(AbstractCommandParser):
         cn_matched = _match_hostname(cert_cn, host)
         san_matched = _match_hostname(cert_san, host)
 
+        if require_san_match and not san_matched:
+            raise YBOpsRuntimeError(
+                "'{}' does not match with any SAN entry of the node cert: {}, cert_san: {}. A"
+                " matching SAN is required.".format(host, node_crt_path, cert_san))
         if not cn_matched and not san_matched:
             raise YBOpsRuntimeError(
                 "'{}' does not match with any entry in CN or SAN of the node cert: {}, "
@@ -447,7 +461,8 @@ class AbstractCloud(AbstractCommandParser):
                     root_crt_path, e))
 
     def verify_certs(self, root_crt_path, server_crt_path, server_key_path, connect_options,
-                     verify_hostname=False, perform_extended_validation=False):
+                     verify_hostname=False, perform_extended_validation=False,
+                     require_san_match=False):
         remote_shell = RemoteShell(connect_options)
 
         # Verify that the root cert, server certs and keys are not empty strings or None
@@ -528,19 +543,29 @@ class AbstractCloud(AbstractCommandParser):
                 raise YBOpsRuntimeError(
                     f"RSA key size in server cert at {server_key_path} is less than 2048 bits.")
 
-            # Verify key signs the certificate
-            cert_md5 = remote_shell.run_command_raw(
-                "openssl x509 -noout -modulus -in {} | openssl md5".format(server_crt_path)).stdout
-            key_md5 = remote_shell.run_command_raw(
-                "openssl rsa -noout -modulus -in {} | openssl md5".format(
-                    server_key_path)
-                ).stdout
-            if cert_md5 != key_md5:
+            # Verify key signs the certificate. This only compares the two moduli, so the digest
+            # is interchangeable - it is sha256 rather than md5 because a node in FIPS mode has no
+            # md5 in its OpenSSL and the command would fail outright.
+            cert_result = remote_shell.run_command_raw(
+                "openssl x509 -noout -modulus -in {} | openssl sha256".format(
+                    server_crt_path))
+            key_result = remote_shell.run_command_raw(
+                "openssl rsa -noout -modulus -in {} | openssl sha256".format(
+                    server_key_path))
+            # Checked before comparing: run_command_raw does not raise, and a failed command
+            # leaves stdout empty on both sides, so an unchecked comparison would read as a match
+            # and pass a cert/key pair nothing had actually verified.
+            for path, result in ((server_crt_path, cert_result), (server_key_path, key_result)):
+                if result.exited != 0:
+                    raise YBOpsRuntimeError(
+                        "Could not read the modulus of {}: {}".format(path, result.stderr))
+            if not cert_result.stdout.strip() or cert_result.stdout != key_result.stdout:
                 raise YBOpsRuntimeError(
                     "Server certificate and server key do not match.")
 
         if verify_hostname:
-            self.__verify_certs_hostname(server_crt_path, connect_options)
+            self.__verify_certs_hostname(server_crt_path, connect_options,
+                                         require_san_match)
 
     def copy_server_certs(
             self,
@@ -602,7 +627,8 @@ class AbstractCloud(AbstractCommandParser):
                         "Skipping host name validation for certs for node {}".format(node_ip))
                     verify_hostname = False
                 self.verify_certs(root_cert_path, server_cert_path, server_key_path,
-                                  connect_options, verify_hostname)
+                                  connect_options, verify_hostname,
+                                  require_san_match=skip_cert_validation == 'REQUIRE_SAN')
             if copy_root:
                 remote_shell.check_exec_command("cp '{}' '{}'".format(root_cert_path,
                                                                       yb_root_cert_path))
@@ -672,44 +698,6 @@ class AbstractCloud(AbstractCommandParser):
         # No need to check the result of this command.
         remote_shell.run_command_raw('rm -d ' + xcluster_dest_certs_dir)
 
-    def copy_client_certs(
-            self,
-            connect_options,
-            root_cert_path,
-            client_cert_path,
-            client_key_path,
-            certs_location):
-        remote_shell = RemoteShell(connect_options)
-        yb_root_cert_path = os.path.join(
-            self.YSQLSH_CERT_DIR, self.CLIENT_ROOT_NAME)
-        yb_client_cert_path = os.path.join(
-            self.YSQLSH_CERT_DIR, self.CLIENT_CERT_NAME)
-        yb_client_key_path = os.path.join(
-            self.YSQLSH_CERT_DIR, self.CLIENT_KEY_NAME)
-
-        logging.info("Moving client certs located at {}, {}, {}.".format(
-            root_cert_path, client_cert_path, client_key_path))
-
-        remote_shell.check_exec_command('mkdir -p ' + self.YSQLSH_CERT_DIR)
-        # Give write permissions. If the command fails, ignore.
-        remote_shell.check_exec_command(
-            'chmod -f 666 {}/* || true'.format(self.YSQLSH_CERT_DIR))
-
-        if certs_location == self.CERT_LOCATION_NODE:
-            remote_shell.check_exec_command("cp '{}' '{}'".format(root_cert_path,
-                                                                  yb_root_cert_path))
-            remote_shell.check_exec_command("cp '{}' '{}'".format(client_cert_path,
-                                                                  yb_client_cert_path))
-            remote_shell.check_exec_command("cp '{}' '{}'".format(client_key_path,
-                                                                  yb_client_key_path))
-        if certs_location == self.CERT_LOCATION_PLATFORM:
-            remote_shell.put_file(root_cert_path, yb_root_cert_path)
-            remote_shell.put_file(client_cert_path, yb_client_cert_path)
-            remote_shell.put_file(client_key_path, yb_client_key_path)
-
-        # Reset the write permission as a sanity check.
-        remote_shell.check_exec_command('chmod 400 {}/*'.format(self.YSQLSH_CERT_DIR))
-
     def cleanup_client_certs(self, connect_options):
         remote_shell = RemoteShell(connect_options)
         yb_root_cert_path = os.path.join(
@@ -777,6 +765,55 @@ class AbstractCloud(AbstractCommandParser):
         for mount_point in mount_points:
             logging.info("Expanding file system with mount point: {}".format(mount_point))
             remote_shell.check_exec_command('sudo xfs_growfs {}'.format(mount_point))
+
+    @staticmethod
+    def _wait_for_disk_size_command(device_name, size_gb, rescan_script):
+        """Shell command that runs rescan_script until the guest kernel sees size_gb GiB on the
+        device, and fails if it does not within DISK_RESIZE_TIMEOUT_SEC.
+
+        The rescan is repeated because the new size may not have reached the guest yet. Without
+        this, xfs_growfs can run against the old size and succeed without growing anything.
+        """
+        # /sys/class/block/<dev>/size is always in 512-byte sectors.
+        wait_script = (
+            "want={sectors}; "
+            "for i in $(seq {timeout}); do "
+            "{rescan}; "
+            "[ \"$(cat /sys/class/block/{dev}/size)\" -ge \"$want\" ] && exit 0; "
+            "sleep 1; done; "
+            "echo \"/dev/{dev} has $(cat /sys/class/block/{dev}/size) sectors, expected at least "
+            "$want ({gb} GiB) after {timeout}s\" >&2; exit 1"
+        ).format(sectors=size_gb * 1024 * 1024 * 2,
+                 timeout=AbstractCloud.DISK_RESIZE_TIMEOUT_SEC,
+                 rescan=rescan_script, dev=device_name, gb=size_gb)
+        return "sudo bash -c '{}'".format(wait_script)
+
+    def _rescan_and_expand_file_system(self, args, connect_options, device_pattern,
+                                       rescan_command):
+        """Grows the file systems of resized disks whose new size the guest sees only after a
+        rescan. rescan_command(device_name, size_gb) is the command that waits for that size;
+        device_pattern is the regex of the device names it supports.
+        """
+        remote_shell = RemoteShell(connect_options)
+        mount_points = self.get_mount_points_csv(args).split(',')
+        for mount_point in mount_points:
+            quoted_mount_point = shlex.quote(mount_point)
+            source = remote_shell.check_exec_command(
+                "findmnt -rn -M {} -o SOURCE".format(quoted_mount_point)).strip()
+            if not source:
+                raise YBOpsRuntimeError(
+                    "Could not find a mounted device for {}".format(mount_point))
+            device_path = remote_shell.check_exec_command(
+                "readlink -f -- {}".format(shlex.quote(source))).strip()
+            device_name = os.path.basename(device_path)
+            if not re.fullmatch(device_pattern, device_name):
+                raise YBOpsRuntimeError(
+                    "Unsupported data disk {} for mount point {}".format(
+                        device_path, mount_point))
+
+            remote_shell.check_exec_command(rescan_command(device_name, args.volume_size))
+            logging.info("Expanding file system with mount point: {}".format(mount_point))
+            remote_shell.check_exec_command('sudo xfs_growfs {}'.format(quoted_mount_point))
 
     def wait_for_server_ports(self, private_ip, instance_name, server_ports):
         sock = None

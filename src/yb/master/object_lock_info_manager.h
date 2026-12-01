@@ -19,10 +19,13 @@
 
 #include "yb/common/transaction.h"
 
+#include "yb/master/catalog_entity_info.pb.h"
 #include "yb/master/leader_epoch.h"
 #include "yb/master/master_ddl.pb.h"
 #include "yb/master/master_fwd.h"
+#include "yb/master/master_ysql_lease.fwd.h"
 
+#include "yb/util/monotime.h"
 #include "yb/util/status_callback.h"
 
 namespace yb::rpc {
@@ -38,6 +41,8 @@ class AcquireObjectLockRequestPB;
 class AcquireObjectLockResponsePB;
 class ReleaseObjectLockRequestPB;
 class ReleaseObjectLockResponsePB;
+class WaitForLockersMultipleRequestPB;
+class WaitForLockersMultipleResponsePB;
 class DdlLockEntriesPB;
 }  // namespace yb::tserver
 
@@ -50,8 +55,15 @@ class AcquireObjectLocksGlobalRequestPB;
 class AcquireObjectLocksGlobalResponsePB;
 class ReleaseObjectLocksGlobalRequestPB;
 class ReleaseObjectLocksGlobalResponsePB;
+class WaitForLockersMultipleGlobalRequestPB;
+class WaitForLockersMultipleGlobalResponsePB;
 
 class ObjectLockInfo;
+
+struct TServerLeaseInfo {
+  SysObjectLockEntryPB::LeaseInfoPB lease_info;
+  MonoDelta time_to_lease_deadline;
+};
 
 class ObjectLockInfoManager {
  public:
@@ -69,6 +81,12 @@ class ObjectLockInfoManager {
   void UnlockObject(
       const ReleaseObjectLocksGlobalRequestPB& req, ReleaseObjectLocksGlobalResponsePB& resp,
       rpc::RpcContext rpc);
+
+  void WaitForLockersMultipleGlobal(
+      const WaitForLockersMultipleGlobalRequestPB& req,
+      WaitForLockersMultipleGlobalResponsePB& resp,
+      rpc::RpcContext rpc);
+
   void ReleaseLocksForTxn(const TransactionId& txn_id);
 
   Status RefreshYsqlLease(
@@ -79,11 +97,13 @@ class ObjectLockInfoManager {
       const RelinquishYsqlLeaseRequestPB& req, RelinquishYsqlLeaseResponsePB& resp,
       rpc::RpcContext& rpc, const LeaderEpoch& epoch);
 
-  tserver::DdlLockEntriesPB ExportObjectLockInfo();
   void UpdateObjectLocks(const std::string& tserver_uuid, std::shared_ptr<ObjectLockInfo> info);
   void RelaunchInProgressRequests(const LeaderEpoch& leader_epoch, const std::string& tserver_uuid);
   void Clear();
   tserver::TSLocalLockManagerPtr TEST_ts_local_lock_manager();
+  // Returns a snapshot of the persisted ObjectLockInfo for the given tserver.
+  Result<SysObjectLockEntryPB> TEST_GetObjectLockInfoPB(const std::string& tserver_uuid);
+  tserver::DdlLockEntriesPB TEST_ExportObjectLockInfoForMaster();
   tserver::TSLocalLockManagerPtr ts_local_lock_manager();
 
   // Releases any object locks that may have been taken by the specified tservers's previous
@@ -92,7 +112,7 @@ class ObjectLockInfoManager {
       const std::string& tserver_uuid, uint64 max_lease_epoch_to_release,
       std::optional<LeaderEpoch> leader_epoch = std::nullopt);
 
-  std::unordered_map<std::string, SysObjectLockEntryPB::LeaseInfoPB> GetLeaseInfos() const;
+  std::unordered_map<std::string, TServerLeaseInfo> GetLeaseInfos() const;
 
   void BootstrapLocksPostLoad();
 

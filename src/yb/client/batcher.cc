@@ -61,6 +61,8 @@
 #include "yb/client/yb_op.h"
 #include "yb/client/yb_table_name.h"
 
+#include "yb/common/pgsql_utils.h"
+#include "yb/common/transaction_error.h"
 #include "yb/common/wire_protocol.h"
 
 #include "yb/gutil/stl_util.h"
@@ -74,6 +76,7 @@
 #include "yb/util/flags.h"
 #include "yb/util/format.h"
 #include "yb/util/logging.h"
+#include "yb/util/monotime.h"
 #include "yb/util/result.h"
 #include "yb/util/status_format.h"
 #include "yb/util/sync_point.h"
@@ -82,6 +85,10 @@
 // When this flag is set to false and we have separate errors for operation, then batcher would
 // report IO Error status. Otherwise we will try to combine errors from separate operation to
 // status of batch. Useful in tests, when we don't need complex error analysis.
+DEFINE_test_flag(int32, slowdown_batcher_callback_ms, 0,
+    "Slow down Batcher::Run() by this many milliseconds. Used to observe the "
+    "server_clientcb thread in its per-DB cgroup during integration tests.");
+
 DEFINE_test_flag(bool, combine_batcher_errors, false,
                  "Whether combine errors into batcher status.");
 DEFINE_test_flag(double, simulate_tablet_lookup_does_not_match_partition_key_probability, 0.0,
@@ -89,9 +96,16 @@ DEFINE_test_flag(double, simulate_tablet_lookup_does_not_match_partition_key_pro
                  "range of the resolved tablet's partition.");
 DEFINE_test_flag(bool, fail_batcher_rpc, false, "Fail batcher RPCs for testing purposes.");
 
-DEFINE_RUNTIME_PREVIEW_bool(ysql_enable_write_pipelining, false,
+DEFINE_RUNTIME_AUTO_bool(enable_write_pipelining_infra, kLocalVolatile, false, true,
+    "Enable the infrastructure required for write pipelining. Pipelined writes are sent with "
+    "use_async_write set and awaited with the WaitForAsyncWrite RPC. Picked once per "
+    "transaction, so a change does not affect transactions already in progress.");
+
+DEFINE_RUNTIME_bool(ysql_enable_write_pipelining, true,
     "Enable pipelining of write statements within a transaction. When enabled, multiple read and "
-    "write statements in a transaction are executed concurrently, reducing overall latency.");
+    "write statements in a transaction are executed concurrently, reducing overall latency. "
+    "Picked once per transaction, so a change does not affect transactions already in "
+    "progress.");
 
 using std::pair;
 using std::shared_ptr;
@@ -113,10 +127,63 @@ namespace {
 
 const auto kGeneralErrorStatus = STATUS(IOError, Batcher::kErrorReachingOutToTServersMsg);
 
-bool UseAsyncWrites(YBTableType table_type, TransactionId txn_id) {
-  // Use async writes for transactional writes in YSQL, or if the test flag is enabled.
-  return FLAGS_ysql_enable_write_pipelining && table_type == YBTableType::PGSQL_TABLE_TYPE &&
-         !txn_id.IsNil();
+bool UseAsyncWrites(YBTableType table_type, const YBTransaction* transaction) {
+  // Use async writes for transactional writes in YSQL.
+  return table_type == YBTableType::PGSQL_TABLE_TYPE && transaction &&
+         transaction->UseAsyncWrites();
+}
+
+bool OpSkipIntents(const YBOperation& op) {
+  switch (op.type()) {
+    case YBOperation::Type::PGSQL_READ:
+      return HasSkipIntents(down_cast<const YBPgsqlReadOp&>(op).request());
+    case YBOperation::Type::PGSQL_WRITE:
+      return HasSkipIntents(down_cast<const YBPgsqlWriteOp&>(op).request());
+    case YBOperation::Type::QL_READ:     [[fallthrough]];
+    case YBOperation::Type::QL_WRITE:    [[fallthrough]];
+    case YBOperation::Type::REDIS_READ:  [[fallthrough]];
+    case YBOperation::Type::REDIS_WRITE: [[fallthrough]];
+    case YBOperation::Type::PGSQL_LOCK:
+      return false;
+  }
+  LOG(FATAL) << "Internal error: unknown operation: " << op.type();
+  return false;
+}
+
+bool OpReadAtInTxnLimit(const YBOperation& op) {
+  switch (op.type()) {
+    case YBOperation::Type::PGSQL_READ:
+      return ReadAtInTxnLimit(down_cast<const YBPgsqlReadOp&>(op).request());
+    case YBOperation::Type::PGSQL_WRITE:
+      return ReadAtInTxnLimit(down_cast<const YBPgsqlWriteOp&>(op).request());
+    case YBOperation::Type::QL_READ:     [[fallthrough]];
+    case YBOperation::Type::QL_WRITE:    [[fallthrough]];
+    case YBOperation::Type::REDIS_READ:  [[fallthrough]];
+    case YBOperation::Type::REDIS_WRITE: [[fallthrough]];
+    case YBOperation::Type::PGSQL_LOCK:
+      return false;
+  }
+  LOG(FATAL) << "Internal error: unknown operation: " << op.type();
+  return false;
+}
+
+bool OpForceSnapshotRead(const YBOperation& op) {
+  return op.type() == YBOperation::Type::PGSQL_READ &&
+         down_cast<const YBPgsqlReadOp&>(op).force_snapshot_read();
+}
+
+// For per-RPC flags. Unlike skip_intents, which decides Batcher::transaction() and so must agree
+// across every op in the batcher, these shape the request of one RPC, which all ops of a group
+// share, so the ops must agree. Checked below rather than assumed.
+Result<bool> GroupAgreesOn(
+    const InFlightOpsGroup& group, bool (*pred)(const YBOperation&), const char* name) {
+  const auto result = pred(*group.begin->yb_op);
+  for (auto it = group.begin; it != group.end; ++it) {
+    RSTATUS_DCHECK_EQ(
+        pred(*it->yb_op), result, IllegalState,
+        Format("Ops of one group disagree on $0: $1", name, group.ToString()));
+  }
+  return result;
 }
 
 }  // namespace
@@ -217,6 +284,9 @@ void Batcher::FlushFinished() {
 }
 
 void Batcher::Run() {
+  if (FLAGS_TEST_slowdown_batcher_callback_ms > 0) {
+    SleepFor(MonoDelta::FromMilliseconds(FLAGS_TEST_slowdown_batcher_callback_ms));
+  }
   flush_callback_(combined_error_);
   flush_callback_ = StatusFunctor();
 }
@@ -224,8 +294,19 @@ void Batcher::Run() {
 void Batcher::RunCallback() {
   VLOG_WITH_PREFIX_AND_FUNC(4) << combined_error_;
 
-  if (!client_->callback_threadpool() ||
-      !client_->callback_threadpool()->Submit(shared_from_this()).ok()) {
+  auto* pool = client_->callback_threadpool();
+  if (!pool) {
+    Run();
+    return;
+  }
+  auto* token = client_->GetOrCreateCallbackToken(pool_tag_);
+  Status submit_status;
+  if (token) {
+    submit_status = token->Submit(shared_from_this());
+  } else {
+    submit_status = pool->Submit(shared_from_this());
+  }
+  if (!submit_status.ok()) {
     Run();
   }
 }
@@ -271,9 +352,6 @@ void Batcher::FlushAsync(
             yb_op->type() != YBOperation::Type::PGSQL_LOCK && !yb_op->tablet()) {
           status = STATUS_FORMAT(IllegalState, "Hash partition key is empty for $0", yb_op);
         }
-      } else {
-        yb_op->SetHashCode(
-            dockv::PartitionSchema::DecodeMultiColumnHashValue(in_flight_op.partition_key));
       }
     }
 
@@ -314,6 +392,8 @@ void Batcher::Add(YBOperationPtr op) {
     return;
   }
 
+  LOG_IF(FATAL, PREDICT_FALSE(!ops_.empty() && SkipIntents() != OpSkipIntents(*op)))
+      << "PG should only send all skip intents ops, or all normal ops.";
   ops_.emplace_back(std::move(op));
 }
 
@@ -387,10 +467,10 @@ void Batcher::TransactionReady(ash::WaitStateInfoPtr wait_state, const Status& s
   }
 }
 
-std::pair<std::map<PartitionKey, Status>, std::map<RetryableRequestId, Status>>
+std::pair<std::map<PartitionKey, Status>, std::map<internal::RequestIdAllocation, Status>>
     Batcher::CollectOpsErrors() {
   std::map<PartitionKey, Status> errors_by_partition_key;
-  std::map<RetryableRequestId, Status> errors_by_request_id;
+  std::map<internal::RequestIdAllocation, Status> errors_by_request;
   for (auto& op : ops_queue_) {
     if (op.tablet) {
       const auto& partition = op.tablet->partition();
@@ -430,16 +510,16 @@ std::pair<std::map<PartitionKey, Status>, std::map<RetryableRequestId, Status>>
 
     if (!op.error.ok()) {
       errors_by_partition_key.emplace(op.partition_key, op.error);
-      // Write operations under retrying with the retry batcher should have a valid request_id
-      // for de-duplication at server side. All operations in this batcher having same request
-      // id should be executed by a single WriteRpc.
-      if (op.yb_op->request_id().has_value()) {
-        errors_by_request_id.emplace(*op.yb_op->request_id(), op.error);
+      // Write operations under retrying with the retry batcher carry the retryable request for
+      // de-duplication at server side. All operations in this batcher sharing a request should
+      // be executed by a single WriteRpc.
+      if (op.yb_op->retryable_request()) {
+        errors_by_request.emplace(op.yb_op->retryable_request(), op.error);
       }
     }
   }
 
-  return std::make_pair(errors_by_partition_key, errors_by_request_id);
+  return std::make_pair(errors_by_partition_key, errors_by_request);
 }
 
 void Batcher::AllLookupsDone() {
@@ -457,7 +537,7 @@ void Batcher::AllLookupsDone() {
 
   auto errors_pair = CollectOpsErrors();
   const auto& errors_by_partition_key = errors_pair.first;
-  const auto& errors_by_request_id = errors_pair.second;
+  const auto& errors_by_request = errors_pair.second;
 
   state_ = BatcherState::kTransactionPrepare;
 
@@ -469,19 +549,19 @@ void Batcher::AllLookupsDone() {
     // If some operation tablet lookup failed - set this error for all operations designated for
     // the same partition key. We are doing this to keep guarantee on the order of ops for the
     // same partition key (see InFlightOp::sequence_number_).
-    // Also set this error for all operations with same request id. This happens when retrying
-    // a batcher, we do this to avoid the request id is marked as replicated at server side
-    // before all operations with this request id are all done.
-    EraseIf([this, &errors_by_partition_key, &errors_by_request_id](auto& op) {
+    // Also set this error for all operations with the same retryable request. This happens when
+    // retrying a batcher, we do this to avoid the request id is marked as replicated at server
+    // side before all operations with this request id are all done.
+    EraseIf([this, &errors_by_partition_key, &errors_by_request](auto& op) {
       if (op.error.ok()) {
         const auto lookup_error_it = errors_by_partition_key.find(op.partition_key);
         if (lookup_error_it != errors_by_partition_key.end()) {
           op.error = lookup_error_it->second;
-        } else if (op.yb_op->request_id().has_value()) {
-          const auto lookup_error_by_request_id_it =
-              errors_by_request_id.find(*op.yb_op->request_id());
-          if (lookup_error_by_request_id_it != errors_by_request_id.end()) {
-            op.error = lookup_error_by_request_id_it->second;
+        } else if (op.yb_op->retryable_request()) {
+          const auto lookup_error_by_request_it =
+              errors_by_request.find(op.yb_op->retryable_request());
+          if (lookup_error_by_request_it != errors_by_request.end()) {
+            op.error = lookup_error_by_request_it->second;
           }
         }
       }
@@ -563,16 +643,24 @@ void Batcher::ExecuteOperations(Initial initial) {
         ash::WaitStateInfo::CurrentWaitState(), _1))) {
       return;
     }
-  } else if (force_consistent_read_ &&
-             ops_info_.groups.size() > 1 &&
-             read_point_ &&
-             !read_point_->GetReadTime()) {
-    // Read time is not set but consistent read from multiple tablets without
-    // transaction is required. Use current time as a read time.
-    // Note: read_point_ is null in case of initdb. Nothing to do in this case.
-    read_point_->SetCurrentReadTime();
-    VLOG_WITH_PREFIX_AND_FUNC(3) << "Set current read time as a read time: "
-                                 << read_point_->GetReadTime();
+  } else if (read_point_ && !read_point_->GetReadTime()) {
+    if (used_read_time_) {
+      SetReadPointTabletReadTime(*read_point_, *used_read_time_);
+      VLOG_WITH_PREFIX_AND_FUNC(3)
+          << "Set used read time as a read time: " << read_point_->GetReadTime();
+    } else if (force_consistent_read_) {
+      if (ops_info_.groups.size() > 1) {
+        // Read time is not set but consistent read from multiple tablets without
+        // transaction is required. Use current time as a read time.
+        // Note: read_point_ is null in case of initdb. Nothing to do in this case.
+        read_point_->SetCurrentReadTime();
+        VLOG_WITH_PREFIX_AND_FUNC(3)
+            << "Set current read time as a read time: " << read_point_->GetReadTime();
+      } else {
+        // Capture used read time in case of single tablet for further requests (if any).
+        is_interested_in_single_rpc_used_read_time_ = true;
+      }
+    }
   }
 
   if (state_ != BatcherState::kTransactionPrepare) {
@@ -583,7 +671,8 @@ void Batcher::ExecuteOperations(Initial initial) {
   }
   state_ = BatcherState::kTransactionReady;
 
-  const bool force_consistent_read = force_consistent_read_ || this->transaction();
+  const bool force_consistent_read =
+      force_consistent_read_ || this->transaction();
 
   // Use big enough value for preallocated storage, to avoid unnecessary allocations.
   boost::container::small_vector<std::shared_ptr<AsyncRpc>,
@@ -606,8 +695,15 @@ void Batcher::ExecuteOperations(Initial initial) {
     // Allow local calls for last group only.
     const auto allow_local_calls =
         allow_local_calls_in_curr_thread_ && (&group == &ops_info_.groups.back());
-    rpcs.push_back(
-        CreateRpc(self, group.begin->tablet.get(), group, allow_local_calls, need_consistent_read));
+    auto rpc_result = CreateRpc(
+        self, group.begin->tablet.get(), group, allow_local_calls, need_consistent_read);
+    if (!rpc_result.ok()) {
+      VLOG_WITH_PREFIX(1) << "Aborting batcher: failed to create RPC for tablet "
+                          << group.begin->tablet->tablet_id() << ": " << rpc_result.status();
+      Abort(rpc_result.status());
+      return;
+    }
+    rpcs.push_back(std::move(*rpc_result));
   }
 
   outstanding_rpcs_.store(rpcs.size());
@@ -625,41 +721,38 @@ rpc::ProxyCache& Batcher::proxy_cache() const {
 }
 
 YBTransactionPtr Batcher::transaction() const {
-  return transaction_;
+  return SkipIntents() ? nullptr : transaction_;
 }
 
 const std::string& Batcher::proxy_uuid() const {
   return client_->proxy_uuid();
 }
 
-const ClientId& Batcher::client_id() const {
-  return client_->id();
-}
-
 server::Clock* Batcher::Clock() const {
   return client_->Clock();
 }
 
-std::pair<RetryableRequestId, RetryableRequestId> Batcher::NextRequestIdAndMinRunningRequestId() {
+RequestIdAllocation Batcher::NextRequestIdAndMinRunningRequestId() {
   return client_->NextRequestIdAndMinRunningRequestId();
 }
 
 void Batcher::RequestsFinished() {
-  client_->RequestsFinished(retryable_requests_ | boost::adaptors::map_keys);
+  for (const auto& request : retryable_requests_) {
+    request.allocator->Finish(request.id);
+  }
 }
 
-void Batcher::MoveRequestDetailsFrom(const BatcherPtr& other, RetryableRequestId id) {
-  auto it = other->retryable_requests_.find(id);
+void Batcher::MoveRequestFrom(const BatcherPtr& other, const RequestIdAllocation& request) {
+  auto it = other->retryable_requests_.find(request);
   if (it == other->retryable_requests_.end()) {
-    // The request id has been moved.
-    DCHECK(retryable_requests_.contains(id));
+    // Moved with another op of the same RPC.
+    DCHECK(retryable_requests_.contains(request));
     return;
   }
-  retryable_requests_.insert(std::move(*it));
-  other->retryable_requests_.erase(it);
+  retryable_requests_.insert(other->retryable_requests_.extract(it));
 }
 
-std::shared_ptr<AsyncRpc> Batcher::CreateRpc(
+Result<std::shared_ptr<AsyncRpc>> Batcher::CreateRpc(
     const BatcherPtr& self, RemoteTablet* tablet, const InFlightOpsGroup& group,
     const bool allow_local_calls_in_curr_thread, const bool need_consistent_read) {
   const auto& tablet_id = tablet->tablet_id();
@@ -681,6 +774,14 @@ std::shared_ptr<AsyncRpc> Batcher::CreateRpc(
     .tablet = tablet,
     .allow_local_calls_in_curr_thread = allow_local_calls_in_curr_thread,
     .need_consistent_read = need_consistent_read,
+    .skip_intents = SkipIntents(),
+    // Set per relation and never on colocated ones, so the ops of a group agree.
+    .read_at_in_txn_limit =
+        VERIFY_RESULT(GroupAgreesOn(group, OpReadAtInTxnLimit, "read_at_in_txn_limit")),
+    // On the sys catalog tablet, a SERIALIZABLE transaction's forced snapshot reads and row-marked
+    // reads must come in separate flushes.
+    .force_snapshot_read =
+        VERIFY_RESULT(GroupAgreesOn(group, OpForceSnapshotRead, "force_snapshot_read")),
     .arena = arena_,
     .ops = InFlightOps(group.begin, group.end),
     .need_metadata = group.need_metadata
@@ -689,9 +790,9 @@ std::shared_ptr<AsyncRpc> Batcher::CreateRpc(
   const auto& first_op = group.begin->yb_op;
   auto transaction = this->transaction();
   if (transaction) {
-    auto term_opt = transaction->GetPendingAsyncWriteTerm(tablet_id);
-    if (term_opt) {
-      data.leader_term = *term_opt;
+    data.pending_async_write_op_ids =
+        VERIFY_RESULT(transaction->GetAsyncWriteOpIdsForReadCheck(tablet_id));
+    if (!data.pending_async_write_op_ids.empty()) {
       data.need_metadata = true;
     }
   }
@@ -701,13 +802,11 @@ std::shared_ptr<AsyncRpc> Batcher::CreateRpc(
     case OpGroup::kWrite: [[fallthrough]];
     case OpGroup::kLock: [[fallthrough]];
     case OpGroup::kUnlock: {
-      data.use_async_write = UseAsyncWrites(
-          first_op->table()->table_type(), ops_info_.metadata.transaction.transaction_id);
+      data.use_async_write = UseAsyncWrites(first_op->table()->table_type(), transaction.get());
       return std::make_shared<WriteRpc>(data, pool_tag_);
     }
     case OpGroup::kLeaderRead: {
-      data.use_async_write = UseAsyncWrites(
-          first_op->table()->table_type(), ops_info_.metadata.transaction.transaction_id);
+      data.use_async_write = UseAsyncWrites(first_op->table()->table_type(), transaction.get());
       return std::make_shared<ReadRpc>(data, YBConsistencyLevel::STRONG, pool_tag_);
     }
     case OpGroup::kConsistentPrefixRead:
@@ -747,8 +846,33 @@ void Batcher::Flushed(
   }
 
   if (--outstanding_rpcs_ == 0) {
+    if (is_interested_in_single_rpc_used_read_time_ && flush_extra_result.used_read_time) {
+      LOG_IF(DFATAL, used_read_time_ || ops_info_.groups.size() != 1)
+          << "Unexpected state to receive used read time: used_read_time_ = "
+          << AsString(used_read_time_)
+          << ", groups size = " << ops_info_.groups.size();
+      used_read_time_.emplace(
+          ops_queue_.front().tablet->tablet_id(), flush_extra_result.used_read_time);
+    }
+    // A failed operation aborts the transaction, so its siblings could fail with a kAborted error,
+    // which outranks the original failure. Restore the original failure for such operations.
+    const auto flush_abort_cause =
+        transaction ? transaction->batcher_if().FlushAbortCause() : Status::OK();
+    const auto is_aborted_by_flush = [flush_aborted = !flush_abort_cause.ok()](
+        const InFlightOp& op) {
+      return flush_aborted && TransactionError(op.error).value() == TransactionErrorCode::kAborted;
+    };
+    // Restored errors go last, so the first error with the abort cause comes from an RPC that
+    // actually failed: the tserver reports the relation of the first kConflict error to YSQL.
+    // Ops sharing that RPC (e.g. colocated tables) all get its error and can't be told apart here.
     for (auto& op : ops_queue_) {
-      if (!op.error.ok()) {
+      if (!op.error.ok() && !is_aborted_by_flush(op)) {
+        CombineError(op);
+      }
+    }
+    for (auto& op : ops_queue_) {
+      if (!op.error.ok() && is_aborted_by_flush(op)) {
+        op.error = flush_abort_cause;
         CombineError(op);
       }
     }
@@ -789,7 +913,8 @@ void Batcher::ProcessReadResponse(const ReadRpc &rpc, const Status &s) {
   if (s.ok()) {
     const auto& resp = rpc.resp();
     if (resp.has_async_write_op_id()) {
-      HandleAsyncWriteResponse(resp.async_write_op_id(), rpc.tablet(), rpc.ts_proxy());
+      HandleAsyncWriteResponse(
+          resp.async_write_op_id(), rpc.tablet(), rpc.table(), rpc.wait_state());
     }
   }
 }
@@ -800,12 +925,17 @@ void Batcher::ProcessWriteResponse(const WriteRpc &rpc, const Status &s) {
   if (s.ok()) {
     const auto& resp = rpc.resp();
     if (resp.has_async_write_op_id()) {
-      HandleAsyncWriteResponse(resp.async_write_op_id(), rpc.tablet(), rpc.ts_proxy());
+      HandleAsyncWriteResponse(
+          resp.async_write_op_id(), rpc.tablet(), rpc.table(), rpc.wait_state());
     }
 
     if (resp.has_propagated_hybrid_time()) {
       client_->data_->UpdateLatestObservedHybridTime(resp.propagated_hybrid_time());
     }
+  }
+
+  if (!rpc.HasResponse()) {
+    return;
   }
 
   // Check individual row errors.
@@ -856,18 +986,20 @@ void Batcher::InitFromFailedBatcher(const BatcherPtr& failed_batcher,
                                     const CollectedErrors& errors) {
   SetDeadline(failed_batcher->deadline());
   SetRpcStartTime(failed_batcher->rpcs_start_time_micros());
+  SetBuffersHolder(std::move(failed_batcher->buffers_holder_));
   for (auto& error : errors) {
     VLOG_WITH_FUNC(5) << "Retrying " << AsString(error->failed_op())
                       << " due to: " << error->status();
     const auto op = error->shared_failed_op();
     op->ResetTablet();
-    // Transmit failed request id to retry_batcher.
-    if (op->request_id()) {
-      MoveRequestDetailsFrom(failed_batcher, *op->request_id());
+    // The retry batcher takes the request over, so that the failed one does not finish it.
+    if (op->retryable_request()) {
+      MoveRequestFrom(failed_batcher, op->retryable_request());
     }
     Add(op);
   }
   SetSubTransactionMetadataPB(failed_batcher->GetSubTransactionMetadataPB());
+  used_read_time_ = std::move(failed_batcher->used_read_time_);
 }
 
 void Batcher::RecordAsyncWriteCompletion(
@@ -889,7 +1021,7 @@ void Batcher::WaitForAsyncWrites(const TabletId& tablet_id, StdStatusCallback&& 
 
 void Batcher::HandleAsyncWriteResponse(
     const LWOpIdPB& async_write_op_id, const RemoteTablet& tablet,
-    std::shared_ptr<tserver::TabletServerServiceProxy> ts_proxy) {
+    const std::shared_ptr<const YBTable>& table, const ash::WaitStateInfoPtr& wait_state) {
   // We have a async write. Record the OpId, and send a async RPC to track its completion.
   // At time of final commit, we will wait for all these async writes to complete.
   auto transaction = this->transaction();
@@ -902,10 +1034,16 @@ void Batcher::HandleAsyncWriteResponse(
   if (transaction->RecordAsyncWrite(tablet.tablet_id(), op_id)) {
     // Multiple write operations can get combined into the same async write RPC resulting in
     // duplicate OpIds.
+    // We need to be able to track this tablet across splits, so pass in the tablet's key_start.
     auto wait_for_async_write_rpc = std::make_shared<WaitForAsyncWriteRpc>(
-        shared_from_this(), tablet.tablet_id(), ts_proxy, op_id);
+        shared_from_this(), tablet.tablet_id(), tablet.partition().partition_key_start(), table,
+        op_id, wait_state);
     wait_for_async_write_rpc->SendRpc();
   }
+}
+
+bool Batcher::SkipIntents() const {
+  return !ops_.empty() && OpSkipIntents(*ops_.front());
 }
 
 InFlightOpsGroup::InFlightOpsGroup(const Iterator& group_begin, const Iterator& group_end)

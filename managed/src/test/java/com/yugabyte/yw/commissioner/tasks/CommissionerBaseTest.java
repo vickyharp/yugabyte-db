@@ -29,16 +29,19 @@ import com.fasterxml.jackson.databind.node.ObjectNode;
 import com.google.common.net.HostAndPort;
 import com.typesafe.config.Config;
 import com.yugabyte.yw.cloud.CloudAPI;
+import com.yugabyte.yw.cloud.PublicCloudConstants.Architecture;
 import com.yugabyte.yw.cloud.aws.AWSInitializer;
 import com.yugabyte.yw.cloud.azu.AZUClientFactory;
 import com.yugabyte.yw.cloud.azu.AZUResourceGroupApiClient;
 import com.yugabyte.yw.cloud.gcp.GCPInitializer;
 import com.yugabyte.yw.cloud.gcp.GCPProjectApiClient;
 import com.yugabyte.yw.cloud.gcp.GCPProjectApiClientFactory;
+import com.yugabyte.yw.cloud.oci.OCICloudImpl;
 import com.yugabyte.yw.commissioner.BaseTaskDependencies;
 import com.yugabyte.yw.commissioner.CallHome;
 import com.yugabyte.yw.commissioner.Commissioner;
 import com.yugabyte.yw.commissioner.Common;
+import com.yugabyte.yw.commissioner.Common.CloudType;
 import com.yugabyte.yw.commissioner.DefaultExecutorServiceProvider;
 import com.yugabyte.yw.commissioner.ExecutorServiceProvider;
 import com.yugabyte.yw.commissioner.TaskExecutor;
@@ -55,6 +58,7 @@ import com.yugabyte.yw.common.CloudUtilFactory;
 import com.yugabyte.yw.common.ConfigHelper;
 import com.yugabyte.yw.common.CustomerTaskManager;
 import com.yugabyte.yw.common.DnsManager;
+import com.yugabyte.yw.common.FileHelperService;
 import com.yugabyte.yw.common.ImageBundleUtil;
 import com.yugabyte.yw.common.KubernetesManagerFactory;
 import com.yugabyte.yw.common.LdapUtil;
@@ -64,6 +68,7 @@ import com.yugabyte.yw.common.NodeAgentClient;
 import com.yugabyte.yw.common.NodeAgentManager;
 import com.yugabyte.yw.common.NodeManager;
 import com.yugabyte.yw.common.NodeUIApiHelper;
+import com.yugabyte.yw.common.NodeUniverseContext;
 import com.yugabyte.yw.common.NodeUniverseManager;
 import com.yugabyte.yw.common.PlatformExecutorFactory;
 import com.yugabyte.yw.common.PlatformGuiceApplicationBaseTest;
@@ -79,15 +84,19 @@ import com.yugabyte.yw.common.SoftwareUpgradeHelper;
 import com.yugabyte.yw.common.SwamperHelper;
 import com.yugabyte.yw.common.TableManager;
 import com.yugabyte.yw.common.TableManagerYb;
+import com.yugabyte.yw.common.TestHelper;
+import com.yugabyte.yw.common.Util;
 import com.yugabyte.yw.common.YcqlQueryExecutor;
 import com.yugabyte.yw.common.YsqlQueryExecutor;
 import com.yugabyte.yw.common.alerts.AlertConfigurationService;
 import com.yugabyte.yw.common.alerts.AlertDefinitionService;
 import com.yugabyte.yw.common.alerts.AlertService;
+import com.yugabyte.yw.common.audit.AuditService;
 import com.yugabyte.yw.common.backuprestore.BackupHelper;
 import com.yugabyte.yw.common.backuprestore.ybc.YbcManager;
 import com.yugabyte.yw.common.config.RuntimeConfGetter;
 import com.yugabyte.yw.common.config.RuntimeConfigFactory;
+import com.yugabyte.yw.common.config.UniverseConfKeys;
 import com.yugabyte.yw.common.config.impl.SettableRuntimeConfigFactory;
 import com.yugabyte.yw.common.gflags.AutoFlagUtil;
 import com.yugabyte.yw.common.gflags.GFlagsValidation;
@@ -114,15 +123,24 @@ import com.yugabyte.yw.models.CustomerTask;
 import com.yugabyte.yw.models.CustomerTask.TargetType;
 import com.yugabyte.yw.models.NodeAgent;
 import com.yugabyte.yw.models.Provider;
+import com.yugabyte.yw.models.ProviderDetails;
 import com.yugabyte.yw.models.Region;
+import com.yugabyte.yw.models.RuntimeConfigEntry;
 import com.yugabyte.yw.models.TaskInfo;
 import com.yugabyte.yw.models.TaskInfo.State;
+import com.yugabyte.yw.models.TelemetryProvider;
 import com.yugabyte.yw.models.Universe;
 import com.yugabyte.yw.models.YugawareProperty;
-import com.yugabyte.yw.models.helpers.CommonUtils;
+import com.yugabyte.yw.models.helpers.CrossCloudFederationTarget;
+import com.yugabyte.yw.models.helpers.DeviceInfo;
 import com.yugabyte.yw.models.helpers.KnownAlertLabels;
 import com.yugabyte.yw.models.helpers.NodeDetails;
 import com.yugabyte.yw.models.helpers.TaskType;
+import com.yugabyte.yw.models.helpers.exporters.metrics.MetricsExportConfig;
+import com.yugabyte.yw.models.helpers.exporters.metrics.UniverseMetricsExporterConfig;
+import com.yugabyte.yw.models.helpers.provider.AWSCloudInfo;
+import com.yugabyte.yw.models.helpers.telemetry.DataDogConfig;
+import com.yugabyte.yw.models.helpers.telemetry.ProviderType;
 import io.prometheus.metrics.core.metrics.Gauge;
 import io.prometheus.metrics.core.metrics.Histogram;
 import io.prometheus.metrics.model.registry.PrometheusRegistry;
@@ -132,6 +150,7 @@ import io.prometheus.metrics.model.snapshots.HistogramSnapshot;
 import io.prometheus.metrics.model.snapshots.HistogramSnapshot.HistogramDataPointSnapshot;
 import io.prometheus.metrics.model.snapshots.Label;
 import io.prometheus.metrics.model.snapshots.Labels;
+import java.nio.file.Files;
 import java.nio.file.Paths;
 import java.time.Duration;
 import java.util.ArrayList;
@@ -154,16 +173,22 @@ import lombok.extern.slf4j.Slf4j;
 import org.jboss.logging.MDC;
 import org.junit.Before;
 import org.mockito.ArgumentCaptor;
+import org.mockito.ArgumentMatchers;
 import org.mockito.Mockito;
 import org.pac4j.core.context.session.SessionStore;
 import org.pac4j.play.CallbackController;
 import org.pac4j.play.store.PlayCacheSessionStore;
 import org.slf4j.LoggerFactory;
+import org.yb.WireProtocol.AppStatusPB;
+import org.yb.WireProtocol.AppStatusPB.ErrorCode;
 import org.yb.client.AreNodesSafeToTakeDownResponse;
 import org.yb.client.GetMasterClusterConfigResponse;
 import org.yb.client.ListLiveTabletServersResponse;
-import org.yb.client.YBClient;
+import org.yb.client.PromoteAutoFlagsResponse;
+import org.yb.client.YBClientApi;
 import org.yb.master.CatalogEntityInfo;
+import org.yb.master.MasterClusterOuterClass.PromoteAutoFlagsResponsePB;
+import org.yb.master.MasterTypes.MasterErrorPB;
 import org.yb.util.TabletServerInfo;
 import play.Application;
 import play.Environment;
@@ -183,7 +208,7 @@ public abstract class CommissionerBaseTest extends PlatformGuiceApplicationBaseT
   protected ConfigHelper mockConfigHelper = mock(ConfigHelper.class);
   protected AWSInitializer mockAWSInitializer = mock(AWSInitializer.class);
   protected GCPInitializer mockGCPInitializer = mock(GCPInitializer.class);
-  protected YBClientService mockYBClient = mock(YBClientService.class);
+  protected YBClientService mockYBClient = TestHelper.mockYBClientService();
   protected NodeManager mockNodeManager = mock(NodeManager.class);
   protected DnsManager mockDnsManager = mock(DnsManager.class);
   protected TableManager mockTableManager = mock(TableManager.class);
@@ -232,6 +257,7 @@ public abstract class CommissionerBaseTest extends PlatformGuiceApplicationBaseT
   protected SoftwareUpgradeHelper mockSoftwareUpgradeHelper = mock(SoftwareUpgradeHelper.class);
   protected GFlagsAuditHandler mockGFlagsAuditHandler = mock(GFlagsAuditHandler.class);
   protected RestoreManagerYb restoreManagerYb = mock(RestoreManagerYb.class);
+  protected FileHelperService mockFileHelperService = mock(FileHelperService.class);
 
   protected BaseTaskDependencies mockBaseTaskDependencies =
       Mockito.mock(BaseTaskDependencies.class);
@@ -259,12 +285,57 @@ public abstract class CommissionerBaseTest extends PlatformGuiceApplicationBaseT
   protected GCPProjectApiClient gcpProjectApiClient = mock(GCPProjectApiClient.class);
 
   protected CloudAPI cloudAPI = mock(CloudAPI.class);
+  protected OCICloudImpl mockOCICloudImpl = mock(OCICloudImpl.class);
 
   protected int failsOnCapacityReservation = 0;
   protected Gauge capacityReservationGauge;
   protected Histogram capacityReservationHistogram;
   protected CapacityReservationMetrics reservationMetrics =
       Mockito.mock(CapacityReservationMetrics.class);
+
+  /** An upgraded node-agent, as the OTEL install payload requires. */
+  protected static NodeAgent upgradedNodeAgent(String ip) {
+    NodeAgent nodeAgent = new NodeAgent();
+    nodeAgent.setUuid(UUID.randomUUID());
+    nodeAgent.setIp(ip);
+    nodeAgent.setVersion(Util.getYbaVersion());
+    return nodeAgent;
+  }
+
+  /** Gives defaultProvider (AWS) a GCS federation target and marks the universe configured. */
+  protected Universe enableFederatedIam(Universe universe) {
+    if (defaultProvider.getDetails().getCloudInfo() == null) {
+      defaultProvider.getDetails().setCloudInfo(new ProviderDetails.CloudInfo());
+    }
+    if (defaultProvider.getDetails().getCloudInfo().aws == null) {
+      defaultProvider.getDetails().getCloudInfo().aws = new AWSCloudInfo();
+    }
+    defaultProvider.getDetails().getCloudInfo().aws.enableFederatedIam = true;
+    defaultProvider.getDetails().getCloudInfo().aws.crossCloudFederationTargets =
+        Collections.singletonList(
+            CrossCloudFederationTarget.of(
+                CloudType.gcp,
+                "//iam.googleapis.com/projects/1/locations/global/workloadIdentityPools/p"
+                    + "/providers/aws",
+                null));
+    defaultProvider.save();
+    return Universe.saveDetails(
+        universe.getUniverseUUID(),
+        u -> u.getUniverseDetails().getPrimaryCluster().userIntent.setFederationConfigured(true));
+  }
+
+  /** The sorted names of the nodes a task ran ManageCloudFederation on. */
+  protected static List<String> federatedNodeNames(TaskInfo taskInfo) {
+    return taskInfo.getSubTasks().stream()
+        .filter(t -> t.getTaskType() == TaskType.ManageCloudFederation)
+        .map(t -> t.getTaskParams().get("nodeName").asText())
+        .sorted()
+        .collect(Collectors.toList());
+  }
+
+  protected static List<String> sortedNodeNames(Collection<NodeDetails> nodes) {
+    return nodes.stream().map(n -> n.nodeName).sorted().collect(Collectors.toList());
+  }
 
   @Before
   public void setUpBase() {
@@ -383,9 +454,13 @@ public abstract class CommissionerBaseTest extends PlatformGuiceApplicationBaseT
     when(mockBaseTaskDependencies.getNodeUniverseManager()).thenReturn(mockNodeUniverseManager);
     lenient().when(mockKubernetesManagerFactory.getManager()).thenReturn(mockKubernetesManager);
     when(mockBaseTaskDependencies.getNodeAgentClient()).thenReturn(mockNodeAgentClient);
+    lenient()
+        .when(mockNodeAgentClient.getAndUpgradeOrThrow(anyString()))
+        .thenAnswer(inv -> upgradedNodeAgent(inv.getArgument(0)));
     when(mockBaseTaskDependencies.getImageBundleUtil()).thenReturn(imageBundleUtil);
     when(mockBaseTaskDependencies.getRestoreManagerYb()).thenReturn(restoreManagerYb);
     when(mockBaseTaskDependencies.getAutoFlagUtil()).thenReturn(mockAutoFlagUtil);
+    when(mockBaseTaskDependencies.getAuditService()).thenReturn(mock(AuditService.class));
     releaseMetadata =
         ReleaseManager.ReleaseMetadata.create("1.0.0.0-b1").withFilePath("/fakedb-x86_64.tar.gz");
     ybcReleaseMetadata =
@@ -398,10 +473,12 @@ public abstract class CommissionerBaseTest extends PlatformGuiceApplicationBaseT
         .thenReturn(ybcReleaseMetadata);
     ShellResponse response = ShellResponse.create(0, "Command output: Linux x86_64");
     lenient()
-        .when(mockNodeUniverseManager.runCommand(any(), any(), anyList(), any()))
+        .when(mockNodeUniverseManager.runCommand(any(NodeUniverseContext.class), anyList()))
         .thenReturn(response);
     lenient()
-        .when(mockNodeUniverseManager.runCommand(any(), any(), anyList(), any(), anyBoolean()))
+        .when(
+            mockNodeUniverseManager.runCommand(
+                any(NodeUniverseContext.class), anyList(), anyBoolean()))
         .thenReturn(response);
     lenient().when(mockNodeAgentManager.getSoftwareVersion()).thenReturn("2.25.1.0-PRE_RELEASE");
     NodeAgentManager.InstallerFiles.InstallerFilesBuilder builder =
@@ -409,11 +486,17 @@ public abstract class CommissionerBaseTest extends PlatformGuiceApplicationBaseT
     builder.packagePath(Paths.get("/opt/yugabyte"));
     builder.certDir("/opt/yugabyte/certs");
     lenient()
-        .when(mockNodeAgentManager.getInstallerFiles(any(), any(), anyBoolean()))
+        .when(mockNodeAgentManager.getInstallerFiles(any(), any()))
         .thenReturn(builder.build());
     lenient()
         .when(mockNodeAgentManager.getNodeAgentPackagePath(any(), any()))
         .thenReturn(Paths.get("/opt/yugabyte"));
+    lenient()
+        .when(mockFileHelperService.createTempFile(anyString(), anyString()))
+        .thenAnswer(
+            inv ->
+                Files.createTempFile(
+                    inv.getArgument(0, String.class), inv.getArgument(1, String.class)));
     lenient().when(mockNodeUniverseManager.getYbHomeDir(any(), any())).thenReturn("/home/yugabyte");
     lenient()
         .doAnswer(
@@ -446,10 +529,20 @@ public abstract class CommissionerBaseTest extends PlatformGuiceApplicationBaseT
                       })
                   .when(nodeAgent)
                   .saveState(any());
+              lenient()
+                  .doAnswer(
+                      inv1 -> {
+                        NodeAgent.DeployContext ctx = inv1.getArgument(0);
+                        nodeAgent.setState(NodeAgent.State.REGISTERED);
+                        nodeAgent.setCertificateUuid(ctx.getCertificateUuid());
+                        return null;
+                      })
+                  .when(nodeAgent)
+                  .finalizeRegistration(any());
               return nodeAgent;
             })
         .when(mockNodeAgentManager)
-        .create(any(), anyBoolean());
+        .create(any(), any(), anyBoolean());
     Map<String, Set<String>> reservationsByGroup = new HashMap<>();
     lenient()
         .when(
@@ -513,6 +606,16 @@ public abstract class CommissionerBaseTest extends PlatformGuiceApplicationBaseT
     lenient().when(cloudAPI.isValidCreds(any())).thenReturn(true);
   }
 
+  // The application wiring below is identical for every test method (a fixed set of mock bindings
+  // held in instance fields), so share one application instance across all of the class' methods.
+  // Per-method isolation is restored by the base class (DB truncation + mock reset). Subclasses
+  // that
+  // need genuinely per-method wiring must override this to return false.
+  @Override
+  protected boolean reusableApplication() {
+    return true;
+  }
+
   @Override
   protected Application provideApplication() {
     return configureApplication(
@@ -565,7 +668,9 @@ public abstract class CommissionerBaseTest extends PlatformGuiceApplicationBaseT
                 .overrides(bind(ReleaseManager.class).toInstance(mockReleaseManager))
                 .overrides(
                     bind(KubernetesManagerFactory.class).toInstance(mockKubernetesManagerFactory)))
+        .overrides(bind(FileHelperService.class).toInstance(mockFileHelperService))
         .overrides(bind(CloudAPI.Factory.class).toInstance(mockCloudAPIFactory))
+        .overrides(bind(OCICloudImpl.class).toInstance(mockOCICloudImpl))
         .overrides(bind(GCPProjectApiClientFactory.class).toInstance(gcpClientFactory))
         .overrides(bind(CapacityReservationMetrics.class).toInstance(reservationMetrics))
         .overrides(
@@ -573,11 +678,11 @@ public abstract class CommissionerBaseTest extends PlatformGuiceApplicationBaseT
         .build();
   }
 
-  public void mockWaits(YBClient mockClient) {
+  public void mockWaits(YBClientApi mockClient) {
     mockWaits(mockClient, 1);
   }
 
-  public void mockWaits(YBClient mockClient, int version) {
+  public void mockWaits(YBClientApi mockClient, int version) {
     try {
       // PlacementUtil mock.
       CatalogEntityInfo.SysClusterConfigEntryPB.Builder configBuilder =
@@ -739,6 +844,24 @@ public abstract class CommissionerBaseTest extends PlatformGuiceApplicationBaseT
   public static void clearAbortOrPausePositions() {
     MDC.remove(Commissioner.SUBTASK_ABORT_POSITION_PROPERTY);
     MDC.remove(Commissioner.SUBTASK_PAUSE_POSITION_PROPERTY);
+  }
+
+  /** Position of the first subtask of {@code taskType} created so far by the task. */
+  public static int firstSubTaskPosition(UUID taskUuid, TaskType taskType) {
+    return TaskInfo.getOrBadRequest(taskUuid).getSubTasks().stream()
+        .filter(t -> t.getTaskType() == taskType)
+        .mapToInt(TaskInfo::getPosition)
+        .min()
+        .orElseThrow();
+  }
+
+  /** Position of the last subtask of {@code taskType} created so far by the task. */
+  public static int lastSubTaskPosition(UUID taskUuid, TaskType taskType) {
+    return TaskInfo.getOrBadRequest(taskUuid).getSubTasks().stream()
+        .filter(t -> t.getTaskType() == taskType)
+        .mapToInt(TaskInfo::getPosition)
+        .max()
+        .orElseThrow();
   }
 
   public void verifyTaskRetries(
@@ -966,7 +1089,7 @@ public abstract class CommissionerBaseTest extends PlatformGuiceApplicationBaseT
     }
   }
 
-  protected void setCheckNodesAreSafeToTakeDown(YBClient mockClient) {
+  protected void setCheckNodesAreSafeToTakeDown(YBClientApi mockClient) {
     try {
       when(mockClient.areNodesSafeToTakeDown(any(), any(), anyLong()))
           .thenReturn(new AreNodesSafeToTakeDownResponse(null));
@@ -1088,34 +1211,70 @@ public abstract class CommissionerBaseTest extends PlatformGuiceApplicationBaseT
     shellResponse2.message = "Command output:\\nLocale is present";
     shellResponse2.code = 0;
     lenient()
-        .when(mockNodeUniverseManager.runCommand(any(), any(), eq(command), any()))
+        .when(mockNodeUniverseManager.runCommand(any(NodeUniverseContext.class), eq(command)))
         .thenReturn(shellResponse2);
   }
 
-  protected void mockClockSyncResponse(NodeUniverseManager nodeUniverseManager) {
-    when(mockNodeUniverseManager.runCommand(any(), any(), any()))
-        .thenReturn(
-            ShellResponse.create(0, ShellResponse.RUN_COMMAND_OUTPUT_PREFIX + "/usr/bin/chronyc"))
-        .thenReturn(
-            ShellResponse.create(
-                ShellResponse.ERROR_CODE_SUCCESS,
-                ShellResponse.RUN_COMMAND_OUTPUT_PREFIX
-                    + "Reference ID    : A9FEA9FE (metadata.google.internal)\n"
-                    + "    Stratum         : 3\n"
-                    + "    Ref time (UTC)  : Mon Jun 12 16:18:24 2023\n"
-                    + "    System time     : 0.000000003 seconds slow of NTP time\n"
-                    + "    Last offset     : +0.000019514 seconds\n"
-                    + "    RMS offset      : 0.000011283 seconds\n"
-                    + "    Frequency       : 99.154 ppm slow\n"
-                    + "    Residual freq   : +0.009 ppm\n"
-                    + "    Skew            : 0.106 ppm\n"
-                    + "    Root delay      : 0.000162946 seconds\n"
-                    + "    Root dispersion : 0.000101734 seconds\n"
-                    + "    Update interval : 32.3 seconds\n"
-                    + "    Leap status     : Normal"));
+  /**
+   * Mocks shell responses for {@code CheckDbNodePortConnectivity} subtasks created by {@code
+   * createDbNodePortConnectivityCheckTasksForCreatedNodes} (bash + python3 connect_ex script).
+   */
+  protected void mockDbNodePortConnectivityResponse(NodeUniverseManager mockNodeUniverseManager) {
+    ShellResponse response =
+        ShellResponse.create(0, ShellResponse.RUN_COMMAND_OUTPUT_PREFIX + "ok");
+    lenient()
+        .when(
+            mockNodeUniverseManager.runCommand(
+                any(NodeUniverseContext.class),
+                ArgumentMatchers.<List<String>>argThat(
+                    cmd ->
+                        cmd != null
+                            && !cmd.isEmpty()
+                            && "bash".equals(cmd.get(0))
+                            && cmd.stream()
+                                .anyMatch(arg -> arg != null && arg.contains("python3")))))
+        .thenReturn(response);
   }
 
-  protected void setMockLiveTabletServers(YBClient mockClient, Universe universe) {
+  protected void mockClockSyncResponse(NodeUniverseManager nodeUniverseManager) {
+    ShellResponse chronycPresent =
+        ShellResponse.create(0, ShellResponse.RUN_COMMAND_OUTPUT_PREFIX + "/usr/bin/chronyc");
+    ShellResponse chronycTracking =
+        ShellResponse.create(
+            ShellResponse.ERROR_CODE_SUCCESS,
+            ShellResponse.RUN_COMMAND_OUTPUT_PREFIX
+                + "Reference ID    : A9FEA9FE (metadata.google.internal)\n"
+                + "    Stratum         : 3\n"
+                + "    Ref time (UTC)  : Mon Jun 12 16:18:24 2023\n"
+                + "    System time     : 0.000000003 seconds slow of NTP time\n"
+                + "    Last offset     : +0.000019514 seconds\n"
+                + "    RMS offset      : 0.000011283 seconds\n"
+                + "    Frequency       : 99.154 ppm slow\n"
+                + "    Residual freq   : +0.009 ppm\n"
+                + "    Skew            : 0.106 ppm\n"
+                + "    Root delay      : 0.000162946 seconds\n"
+                + "    Root dispersion : 0.000101734 seconds\n"
+                + "    Update interval : 32.3 seconds\n"
+                + "    Leap status     : Normal");
+    // Only chronyc commands. A blanket stub would also answer uname -sm, which SetupYNP parses
+    // as the node OS.
+    lenient()
+        .when(
+            nodeUniverseManager.runCommand(
+                any(NodeUniverseContext.class),
+                ArgumentMatchers.<List<String>>argThat(
+                    cmd -> cmd != null && cmd.stream().anyMatch(arg -> "chronyc".equals(arg)))))
+        .thenAnswer(
+            inv -> {
+              List<String> cmd = inv.getArgument(1);
+              if (cmd.contains("tracking")) {
+                return chronycTracking;
+              }
+              return chronycPresent;
+            });
+  }
+
+  protected void setMockLiveTabletServers(YBClientApi mockClient, Universe universe) {
     try {
       List<TabletServerInfo> tabletServerInfoList = new ArrayList<>();
 
@@ -1181,7 +1340,9 @@ public abstract class CommissionerBaseTest extends PlatformGuiceApplicationBaseT
     Provider provider = region.getProvider();
     String regionGroup =
         DoCapacityReservation.getCapacityReservationGroupName(
-            universeUUID, CommonUtils.getClusterType(provider, universe), region.getCode());
+            universeUUID,
+            DoCapacityReservation.getProviderStr(provider, universe),
+            region.getCode());
 
     Set<String> allZones =
         instanceTypeToZonesAndNodes.values().stream()
@@ -1308,7 +1469,7 @@ public abstract class CommissionerBaseTest extends PlatformGuiceApplicationBaseT
       Provider provider,
       Map<String, Map<String, ZoneData>>... instanceTypeToZonesAndNodesArray) {
     Universe universe = Universe.getOrBadRequest(universeUUID);
-    ClusterType clusterType = CommonUtils.getClusterType(provider, universe);
+    String providerStr = DoCapacityReservation.getProviderStr(provider, universe);
 
     List<Double> nodesCounts = new ArrayList<>();
     for (Map<String, Map<String, ZoneData>> instanceTypeToZonesAndNodes :
@@ -1319,7 +1480,7 @@ public abstract class CommissionerBaseTest extends PlatformGuiceApplicationBaseT
                 (zone, zoneData) -> {
                   String instanceTypeRes =
                       DoCapacityReservation.getZoneInstanceCapacityReservationName(
-                          universeUUID, clusterType, "az-" + zone, instanceType);
+                          universeUUID, providerStr, "az-" + zone, instanceType);
                   verify(cloudAPI)
                       .createCapacityReservation(
                           Mockito.eq(defaultProvider),
@@ -1361,7 +1522,6 @@ public abstract class CommissionerBaseTest extends PlatformGuiceApplicationBaseT
       Map<String, Map<String, ZoneData>>... instanceTypeToZonesAndNodesArray)
       throws java.io.IOException {
     Universe universe = Universe.getOrBadRequest(universeUUID);
-    ClusterType clusterType = CommonUtils.getClusterType(provider, universe);
 
     // Capture all create calls so we can map (instanceType, zone) -> reservationName
     // without relying on persisted CapacityReservationState (which may be cleared
@@ -1424,8 +1584,6 @@ public abstract class CommissionerBaseTest extends PlatformGuiceApplicationBaseT
                   "universe-test",
                   "universe-uuid",
                   universeUUID.toString(),
-                  "cluster-type",
-                  clusterType.name(),
                   "zone",
                   fullZone,
                   "instance-type",
@@ -1447,6 +1605,60 @@ public abstract class CommissionerBaseTest extends PlatformGuiceApplicationBaseT
     }
 
     // validateMetrics(Common.CloudType.gcp, nodesCounts, 0);
+  }
+
+  /**
+   * Adds the Azure LUN metadata that the devops host-info ("list") command reports for a node. YNP
+   * provisioning recovers Azure LUNs from that output (see YNPProvisioning.ensureAzureLunIndexes),
+   * so node command stubs have to model it for Azure nodes: the persisted LUNs when present,
+   * otherwise one LUN per volume in attachment order. Returns false, leaving the response
+   * untouched, when the node is not an Azure node.
+   */
+  protected boolean addAzureLunIndexes(ObjectNode respJson, NodeTaskParams params) {
+    if (params.getUniverseUUID() == null || params.nodeName == null) {
+      return false;
+    }
+    Universe universe = Universe.maybeGet(params.getUniverseUUID()).orElse(null);
+    if (universe == null) {
+      return false;
+    }
+    NodeDetails node = universe.getNode(params.nodeName);
+    if (node == null) {
+      return false;
+    }
+    Cluster cluster = universe.getUniverseDetails().getClusterByUuid(node.placementUuid);
+    if (cluster == null) {
+      return false;
+    }
+    // Resolve the provider per node like YNPProvisioning does: a cluster may mix providers and
+    // a read replica intent may not carry providerType.
+    Provider provider;
+    try {
+      provider = Util.getProviderForNode(node, cluster);
+    } catch (RuntimeException e) {
+      return false;
+    }
+    if (provider == null || provider.getCloudCode() != Common.CloudType.azu) {
+      return false;
+    }
+    ArrayNode lunIndexes = respJson.putArray("lun_indexes");
+    Integer[] persisted = node.cloudInfo == null ? null : node.cloudInfo.lun_indexes;
+    if (persisted != null && persisted.length > 0) {
+      for (Integer lun : persisted) {
+        lunIndexes.add(lun);
+      }
+      return true;
+    }
+    DeviceInfo deviceInfo =
+        params.deviceInfo != null
+            ? params.deviceInfo
+            : cluster.userIntent.evaluateDeviceInfoForNode(node);
+    int numVolumes =
+        deviceInfo != null && deviceInfo.numVolumes != null ? deviceInfo.numVolumes : 1;
+    for (int lun = 0; lun < numVolumes; lun++) {
+      lunIndexes.add(lun);
+    }
+    return true;
   }
 
   protected void verifyNodeInteractionsCapacityReservation(
@@ -1485,7 +1697,76 @@ public abstract class CommissionerBaseTest extends PlatformGuiceApplicationBaseT
     }
   }
 
+  // Collector config rewrites run last, just before the universe update is marked successful.
+  protected void assertOtelRewritesRunLast(TaskInfo taskInfo) {
+    int firstRefresh =
+        taskInfo.getSubTasks().stream()
+            .filter(t -> t.getTaskType() == TaskType.ManageOtelCollector)
+            .mapToInt(TaskInfo::getPosition)
+            .min()
+            .getAsInt();
+    int lastOther =
+        taskInfo.getSubTasks().stream()
+            .filter(
+                t ->
+                    t.getTaskType() != TaskType.ManageOtelCollector
+                        && t.getTaskType() != TaskType.UniverseUpdateSucceeded)
+            .mapToInt(TaskInfo::getPosition)
+            .max()
+            .getAsInt();
+    assertTrue(firstRefresh > lastOther);
+  }
+
+  // Turns on metrics export to a DataDog provider, so tasks plan ManageOtelCollector subtasks.
+  protected Universe enableMetricsExport(UUID universeUUID) {
+    DataDogConfig ddConfig = new DataDogConfig();
+    ddConfig.setType(ProviderType.DATA_DOG);
+    ddConfig.setSite("datadoghq.com");
+    ddConfig.setApiKey("apiKey");
+    TelemetryProvider telemetryProvider = new TelemetryProvider();
+    telemetryProvider.setUuid(UUID.randomUUID());
+    telemetryProvider.setCustomerUUID(defaultCustomer.getUuid());
+    telemetryProvider.setName("dd-tp");
+    telemetryProvider.setConfig(ddConfig);
+    telemetryProvider.setTags(Map.of());
+    telemetryProvider.save();
+    Universe universe =
+        Universe.saveDetails(
+            universeUUID,
+            u -> {
+              MetricsExportConfig metricsExportConfig = new MetricsExportConfig();
+              UniverseMetricsExporterConfig exporterConfig = new UniverseMetricsExporterConfig();
+              exporterConfig.setExporterUuid(telemetryProvider.getUuid());
+              metricsExportConfig.setUniverseMetricsExporterConfig(List.of(exporterConfig));
+              u.getUniverseDetails().getPrimaryCluster().userIntent.metricsExportConfig =
+                  metricsExportConfig;
+              u.getUniverseDetails().otelCollectorEnabled = true;
+              // ManageOtelCollector builds its install payload from the universe architecture.
+              u.getUniverseDetails().arch = Architecture.x86_64;
+            });
+    // With an architecture set, the precheck looks for a local release package the test lacks.
+    RuntimeConfigEntry.upsert(universe, UniverseConfKeys.validateLocalRelease.getKey(), "false");
+    return universe;
+  }
+
   Map<String, String> toLabelMap(Labels labels) {
     return labels.stream().collect(Collectors.toMap(Label::getName, Label::getValue));
+  }
+
+  protected static final String TSERVERS_NOT_UPGRADED_MESSAGE =
+      "Cannot promote AutoFlags before all yb-tservers have been upgraded to the current version";
+
+  protected static PromoteAutoFlagsResponse promoteAutoFlagsErrorResponse(
+      ErrorCode code, String message) {
+    return new PromoteAutoFlagsResponse(
+        0,
+        "uuid",
+        PromoteAutoFlagsResponsePB.newBuilder()
+            .setError(
+                MasterErrorPB.newBuilder()
+                    .setStatus(AppStatusPB.newBuilder().setCode(code).setMessage(message).build())
+                    .setCode(MasterErrorPB.Code.UNKNOWN_ERROR)
+                    .build())
+            .build());
   }
 }

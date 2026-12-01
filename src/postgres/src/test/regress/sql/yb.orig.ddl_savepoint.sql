@@ -82,6 +82,7 @@ INSERT INTO project_logs VALUES (1, 'Initial log');
 -- This will drop table project_logs but shouldn't abort the entire transaction.
 ROLLBACK TO SAVEPOINT sp_mixed;
 SELECT project_name FROM projects WHERE id = 101;
+ROLLBACK;
 
 -- #28957: Rollback to savepoint of ALTER TABLE should complete and not run forever
 CREATE TABLE departments (
@@ -246,3 +247,217 @@ SELECT * FROM test_drop_table_with_savepoint;
 DROP TABLE test_drop_table_with_savepoint;
 SELECT * FROM test_drop_table_with_savepoint;
 COMMIT;
+
+-- More involved save point test case
+CREATE OR REPLACE FUNCTION process_work1() RETURNS void AS $$
+BEGIN
+    CREATE TABLE users1 (first_name TEXT, last_name TEXT);
+    CREATE TABLE audit_log1 (
+        id INT PRIMARY KEY,
+        msg TEXT
+    );
+    INSERT INTO users1 SELECT md5(random()::text), md5(random()::text) FROM
+                         (SELECT * FROM generate_series(1,10000) AS id) AS id;
+    INSERT INTO audit_log1 VALUES (1, 'Starting the main process...'); -- This is part of the main transaction.
+
+    -- >>> PostgreSQL creates an internal SAVEPOINT here <<<
+    BEGIN
+        INSERT INTO audit_log1 VALUES (2, 'Processing a sub-task...');
+
+        -- This next line will fail because of the primary key constraint (id=1 already exists)
+        INSERT INTO audit_log1 VALUES (1, 'This will cause a unique_violation error!');
+
+    EXCEPTION
+        WHEN unique_violation THEN
+            -- >>> PostgreSQL has already performed an internal ROLLBACK TO SAVEPOINT before this
+            -- code runs <<<
+            RAISE NOTICE 'Caught a duplicate key! The sub-task was rolled back.';
+    END;
+    -- >>> If the block had succeeded, an internal RELEASE SAVEPOINT would happen here <<<
+
+    INSERT INTO audit_log1 VALUES (3, 'Main process finished.'); -- This runs because the error was handled.
+END;
+$$ LANGUAGE plpgsql;
+-- Clear the table and run the function
+SELECT process_work1();
+
+-- Check the final state of the table
+SELECT * FROM audit_log1 ORDER BY id;
+SELECT COUNT(*) FROM users1;
+
+
+-- create table users2 is outside begin exception block
+-- insert into users2 is inside begin exception block
+CREATE OR REPLACE FUNCTION process_work2() RETURNS void AS $$
+BEGIN
+    CREATE TABLE users2 (first_name TEXT, last_name TEXT);
+    CREATE TABLE audit_log2 (
+        id INT PRIMARY KEY,
+        msg TEXT
+    );
+    INSERT INTO audit_log2 VALUES (1, 'Starting the main process...'); -- This is part of the main transaction.
+
+    -- >>> PostgreSQL creates an internal SAVEPOINT here <<<
+    BEGIN
+        INSERT INTO users2 SELECT md5(random()::text), md5(random()::text) FROM
+                             (SELECT * FROM generate_series(1,10000) AS id) AS id;
+        INSERT INTO audit_log2 VALUES (2, 'Processing a sub-task...');
+
+        -- This next line will fail because of the primary key constraint (id=1 already exists)
+        INSERT INTO audit_log2 VALUES (1, 'This will cause a unique_violation error!');
+
+    EXCEPTION
+        WHEN unique_violation THEN
+            -- >>> PostgreSQL has already performed an internal ROLLBACK TO SAVEPOINT before this
+            -- code runs <<<
+            RAISE NOTICE 'Caught a duplicate key! The sub-task was rolled back.';
+    END;
+    -- >>> If the block had succeeded, an internal RELEASE SAVEPOINT would happen here <<<
+
+    INSERT INTO audit_log2 VALUES (3, 'Main process finished.'); -- This runs because the error was handled.
+END;
+$$ LANGUAGE plpgsql;
+-- Clear the table and run the function
+SELECT process_work2();
+
+-- Check the final state of the table
+SELECT * FROM audit_log2 ORDER BY id;
+SELECT COUNT(*) FROM users2;
+
+-- both create table users3 and insert into users3 are inside begin exception block
+CREATE OR REPLACE FUNCTION process_work3() RETURNS void AS $$
+BEGIN
+    CREATE TABLE audit_log3 (
+        id INT PRIMARY KEY,
+        msg TEXT
+    );
+    INSERT INTO audit_log3 VALUES (1, 'Starting the main process...'); -- This is part of the main transaction.
+
+    -- >>> PostgreSQL creates an internal SAVEPOINT here <<<
+    BEGIN
+        CREATE TABLE users3 (first_name TEXT, last_name TEXT);
+        INSERT INTO users3 SELECT md5(random()::text), md5(random()::text) FROM
+                             (SELECT * FROM generate_series(1,10000) AS id) AS id;
+        INSERT INTO audit_log3 VALUES (2, 'Processing a sub-task...');
+
+        -- This next line will fail because of the primary key constraint (id=1 already exists)
+        INSERT INTO audit_log3 VALUES (1, 'This will cause a unique_violation error!');
+
+    EXCEPTION
+        WHEN unique_violation THEN
+            -- >>> PostgreSQL has already performed an internal ROLLBACK TO SAVEPOINT before this
+            -- code runs <<<
+            RAISE NOTICE 'Caught a duplicate key! The sub-task was rolled back.';
+    END;
+    -- >>> If the block had succeeded, an internal RELEASE SAVEPOINT would happen here <<<
+
+    INSERT INTO audit_log3 VALUES (3, 'Main process finished.'); -- This runs because the error was handled.
+END;
+$$ LANGUAGE plpgsql;
+-- Clear the table and run the function
+SELECT process_work3();
+
+-- Check the final state of the table
+SELECT * FROM audit_log3 ORDER BY id;
+SELECT COUNT(*) FROM users3;
+
+-- #34485: a function replaced after a savepoint must run its old definition
+-- after ROLLBACK TO.
+BEGIN;
+CREATE OR REPLACE FUNCTION f_34485_a() RETURNS int LANGUAGE plpgsql AS $$ BEGIN RETURN 401; END $$;
+SELECT f_34485_a();
+SAVEPOINT sp1;
+CREATE OR REPLACE FUNCTION f_34485_a() RETURNS int LANGUAGE plpgsql AS $$ BEGIN RETURN 402; END $$;
+SELECT f_34485_a();
+ROLLBACK TO SAVEPOINT sp1;
+SELECT f_34485_a();
+ROLLBACK;
+
+-- Same, with the function created before the transaction.
+CREATE FUNCTION f_34485_b() RETURNS int LANGUAGE plpgsql AS $$ BEGIN RETURN 401; END $$;
+CREATE FUNCTION f_34485_b_other() RETURNS int LANGUAGE plpgsql AS $$ BEGIN RETURN 1; END $$;
+SELECT f_34485_b();
+BEGIN;
+SAVEPOINT sp1;
+CREATE OR REPLACE FUNCTION f_34485_b() RETURNS int LANGUAGE plpgsql AS $$ BEGIN RETURN 402; END $$;
+CREATE OR REPLACE FUNCTION f_34485_b_other() RETURNS int LANGUAGE plpgsql AS $$ BEGIN RETURN 2; END $$;
+SELECT f_34485_b();
+ROLLBACK TO SAVEPOINT sp1;
+SELECT f_34485_b();
+ROLLBACK;
+SELECT f_34485_b();
+
+-- Same, with the replacement undone by an exception block instead of
+-- ROLLBACK TO.
+BEGIN;
+DO $d$
+BEGIN
+  CREATE OR REPLACE FUNCTION f_34485_b() RETURNS int LANGUAGE plpgsql AS $$ BEGIN RETURN 403; END $$;
+  RAISE NOTICE 'inside block: %', f_34485_b();
+  RAISE EXCEPTION 'undo';
+EXCEPTION WHEN raise_exception THEN
+  RAISE NOTICE 'after block: %', f_34485_b();
+END $d$;
+SELECT f_34485_b();
+ROLLBACK;
+
+-- Same, with the replacement undone by aborting the whole transaction.
+BEGIN;
+CREATE OR REPLACE FUNCTION f_34485_b() RETURNS int LANGUAGE plpgsql AS $$ BEGIN RETURN 404; END $$;
+SELECT f_34485_b();
+ROLLBACK;
+SELECT f_34485_b();
+
+-- #39406: ROLLBACK TO SAVEPOINT over a DDL that alters the DocDB table outside
+-- ALTER TABLE's own path (a rename, SET SCHEMA, creating a partition next to
+-- a default partition, or a column dropped with its type) must invalidate the
+-- table cache entry. The FOR ALL TABLES publication, created in this session,
+-- makes it process a relcache-wide invalidation, after which it no longer
+-- drops a table cache entry when it processes that table's relcache
+-- invalidation.
+CREATE TABLE t_39406 (k int PRIMARY KEY, a int);
+CREATE SCHEMA s_39406;
+CREATE TYPE ty_39406 AS (x int);
+CREATE TABLE td_39406 (k int PRIMARY KEY, c ty_39406, v int);
+CREATE TABLE tp_39406 (k int, v int) PARTITION BY RANGE (k);
+CREATE TABLE tp_39406_def PARTITION OF tp_39406 DEFAULT;
+CREATE PUBLICATION pub_39406 FOR ALL TABLES;
+BEGIN;
+SAVEPOINT s1;
+ALTER TABLE t_39406 RENAME COLUMN a TO a2;
+INSERT INTO t_39406 VALUES (1, 1);
+ROLLBACK TO SAVEPOINT s1;
+INSERT INTO t_39406 VALUES (2, 2);
+COMMIT;
+BEGIN;
+SAVEPOINT s1;
+ALTER TABLE t_39406 RENAME TO t2_39406;
+INSERT INTO t2_39406 VALUES (3, 3);
+ROLLBACK TO SAVEPOINT s1;
+UPDATE t_39406 SET a = 20 WHERE k = 2;
+COMMIT;
+BEGIN;
+SAVEPOINT s1;
+ALTER TABLE t_39406 SET SCHEMA s_39406;
+INSERT INTO s_39406.t_39406 VALUES (4, 4);
+ROLLBACK TO SAVEPOINT s1;
+INSERT INTO t_39406 VALUES (5, 5);
+COMMIT;
+SELECT * FROM t_39406 ORDER BY k;
+BEGIN;
+SAVEPOINT s1;
+CREATE TABLE tp_39406_1 PARTITION OF tp_39406 FOR VALUES FROM (0) TO (10);
+INSERT INTO tp_39406 VALUES (100, 1);
+ROLLBACK TO SAVEPOINT s1;
+INSERT INTO tp_39406 VALUES (5, 1);
+COMMIT;
+SELECT tableoid::regclass, * FROM tp_39406 ORDER BY k;
+BEGIN;
+SAVEPOINT s1;
+DROP TYPE ty_39406 CASCADE;
+INSERT INTO td_39406 VALUES (1, 1);
+ROLLBACK TO SAVEPOINT s1;
+INSERT INTO td_39406 VALUES (2, ROW(2), 2);
+COMMIT;
+SELECT * FROM td_39406 ORDER BY k;
+DROP PUBLICATION pub_39406;

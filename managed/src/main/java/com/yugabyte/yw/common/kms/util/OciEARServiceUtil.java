@@ -13,18 +13,26 @@ package com.yugabyte.yw.common.kms.util;
 
 import com.fasterxml.jackson.databind.node.ObjectNode;
 import com.oracle.bmc.Region;
-import com.oracle.bmc.auth.AuthenticationDetailsProvider;
+import com.oracle.bmc.auth.AbstractAuthenticationDetailsProvider;
+import com.oracle.bmc.auth.InstancePrincipalsAuthenticationDetailsProvider;
 import com.oracle.bmc.auth.SimpleAuthenticationDetailsProvider;
+import com.oracle.bmc.identity.IdentityClient;
+import com.oracle.bmc.identity.requests.ListRegionsRequest;
 import com.oracle.bmc.keymanagement.KmsCryptoClient;
 import com.oracle.bmc.keymanagement.KmsManagementClient;
 import com.oracle.bmc.keymanagement.KmsVaultClient;
 import com.oracle.bmc.keymanagement.model.*;
 import com.oracle.bmc.keymanagement.requests.*;
 import com.oracle.bmc.keymanagement.responses.*;
+import com.oracle.bmc.model.BmcException;
+import com.yugabyte.yw.cloud.oci.OCIErrorFormatter;
 import java.io.ByteArrayInputStream;
 import java.util.ArrayList;
 import java.util.Arrays;
+import java.util.EnumSet;
 import java.util.List;
+import java.util.Locale;
+import java.util.Set;
 import java.util.UUID;
 import java.util.stream.Collectors;
 import org.apache.commons.lang3.StringUtils;
@@ -34,16 +42,45 @@ import org.slf4j.LoggerFactory;
 public class OciEARServiceUtil {
   private static final Logger LOG = LoggerFactory.getLogger(OciEARServiceUtil.class);
 
+  private static final Set<Key.LifecycleState> DELETION_STATES =
+      EnumSet.of(
+          Key.LifecycleState.SchedulingDeletion,
+          Key.LifecycleState.PendingDeletion,
+          Key.LifecycleState.Deleting,
+          Key.LifecycleState.Deleted);
+
+  /**
+   * The OCI KMS config, or the OCI key it names, is invalid and the user has to fix it. Refresh
+   * answers 400 for this exception only, so throw it for input or key-state problems, not for
+   * unexpected failures.
+   */
+  public static class InvalidOciKmsConfigException extends RuntimeException {
+    public InvalidOciKmsConfigException(String message) {
+      super(message);
+    }
+
+    public InvalidOciKmsConfigException(String message, Throwable cause) {
+      super(message, cause);
+    }
+
+    // EncryptionAtRestController reports validation failures with toString().
+    @Override
+    public String toString() {
+      return getMessage();
+    }
+  }
+
   public enum OciKmsAuthConfigField {
-    TENANCY_OCID("TENANCY_OCID", true, false),
-    USER_OCID("USER_OCID", true, false),
-    FINGERPRINT("FINGERPRINT", true, false),
-    PRIVATE_KEY("PRIVATE_KEY", true, false),
-    OCI_COMPARTMENT_OCID("OCI_COMPARTMENT_OCID", true, false),
-    OCI_VAULT_OCID("OCI_VAULT_OCID", false, false),
-    OCI_REGION("OCI_REGION", false, true),
-    OCI_KEY_NAME("OCI_KEY_NAME", false, true),
-    OCI_KEY_OCID("OCI_KEY_OCID", false, false);
+    ociTenancyId("ociTenancyId", true, false),
+    ociUserId("ociUserId", true, false),
+    ociFingerprint("ociFingerprint", true, false),
+    ociPrivateKeyContent("ociPrivateKeyContent", true, false),
+    ociAuthType("ociAuthType", false, false),
+    ociCompartmentId("ociCompartmentId", true, false),
+    ociVaultId("ociVaultId", false, false),
+    ociRegion("ociRegion", false, true),
+    ociKeyName("ociKeyName", false, true),
+    ociKeyOcid("ociKeyOcid", false, false);
 
     public final String fieldName;
     public final boolean isEditable;
@@ -77,14 +114,38 @@ public class OciEARServiceUtil {
     }
   }
 
+  /** Supported authentication mechanisms for talking to the OCI KMS service. */
+  public enum OciKmsAuthType {
+    // API signing key: tenancy + user + fingerprint + private key.
+    API_KEY,
+    // OCI Instance Principal (YBA host is part of a dynamic group with a KMS policy).
+    INSTANCE_PRINCIPAL;
+  }
+
+  /**
+   * Resolves the configured authentication type, defaulting to API_KEY when the field is absent so
+   * that pre-existing configs keep working.
+   *
+   * @param authConfig the OCI KMS auth config object
+   * @return the resolved authentication type
+   */
+  public OciKmsAuthType getAuthType(ObjectNode authConfig) {
+    String authTypeStr = getSafeText(authConfig, OciKmsAuthConfigField.ociAuthType.fieldName);
+    if (StringUtils.isBlank(authTypeStr)) {
+      return OciKmsAuthType.API_KEY;
+    }
+    return OciKmsAuthType.valueOf(authTypeStr.trim().toUpperCase());
+  }
+
   public SimpleAuthenticationDetailsProvider getCredentials(ObjectNode authConfig) {
-    String tenancyOcid = authConfig.path(OciKmsAuthConfigField.TENANCY_OCID.fieldName).asText();
-    String userOcid = authConfig.path(OciKmsAuthConfigField.USER_OCID.fieldName).asText();
-    String fingerprint = authConfig.path(OciKmsAuthConfigField.FINGERPRINT.fieldName).asText();
-    String privateKey = authConfig.path(OciKmsAuthConfigField.PRIVATE_KEY.fieldName).asText();
+    String tenancyOcid = authConfig.path(OciKmsAuthConfigField.ociTenancyId.fieldName).asText();
+    String userOcid = authConfig.path(OciKmsAuthConfigField.ociUserId.fieldName).asText();
+    String fingerprint = authConfig.path(OciKmsAuthConfigField.ociFingerprint.fieldName).asText();
+    String privateKey =
+        authConfig.path(OciKmsAuthConfigField.ociPrivateKeyContent.fieldName).asText();
 
     if (StringUtils.isAnyBlank(tenancyOcid, userOcid, fingerprint, privateKey)) {
-      throw new RuntimeException("Missing required OCI credentials");
+      throw new InvalidOciKmsConfigException("Missing required OCI credentials");
     }
 
     return SimpleAuthenticationDetailsProvider.builder()
@@ -95,30 +156,37 @@ public class OciEARServiceUtil {
         .build();
   }
 
-  public AuthenticationDetailsProvider getAuthenticationProvider(ObjectNode authConfig) {
-    return getCredentials(authConfig);
+  public AbstractAuthenticationDetailsProvider getAuthenticationProvider(ObjectNode authConfig) {
+    OciKmsAuthType authType = getAuthType(authConfig);
+    switch (authType) {
+      case INSTANCE_PRINCIPAL:
+        return InstancePrincipalsAuthenticationDetailsProvider.builder().build();
+      case API_KEY:
+      default:
+        return getCredentials(authConfig);
+    }
   }
 
   public KmsVaultClient getKmsVaultClient(UUID configUUID, ObjectNode authConfig) {
-    AuthenticationDetailsProvider provider = getAuthenticationProvider(authConfig);
+    AbstractAuthenticationDetailsProvider provider = getAuthenticationProvider(authConfig);
     if (provider == null) {
       return null;
     }
 
-    String regionStr = authConfig.path(OciKmsAuthConfigField.OCI_REGION.fieldName).asText();
+    String regionStr = authConfig.path(OciKmsAuthConfigField.ociRegion.fieldName).asText();
     Region region = Region.fromRegionId(regionStr);
 
     return KmsVaultClient.builder().region(region).build(provider);
   }
 
   public KmsManagementClient getKmsManagementClient(UUID configUUID, ObjectNode authConfig) {
-    AuthenticationDetailsProvider provider = getAuthenticationProvider(authConfig);
+    AbstractAuthenticationDetailsProvider provider = getAuthenticationProvider(authConfig);
     if (provider == null) {
       return null;
     }
 
     KmsVaultClient kmsVaultClient = getKmsVaultClient(configUUID, authConfig);
-    String vaultId = authConfig.path(OciKmsAuthConfigField.OCI_VAULT_OCID.fieldName).asText();
+    String vaultId = authConfig.path(OciKmsAuthConfigField.ociVaultId.fieldName).asText();
     Vault vault = getVaultFromId(kmsVaultClient, vaultId);
     KmsManagementClient kmsManagementClient =
         KmsManagementClient.builder().endpoint(vault.getManagementEndpoint()).build(provider);
@@ -126,12 +194,12 @@ public class OciEARServiceUtil {
   }
 
   public KmsCryptoClient getKmsCryptoClient(UUID configUUID, ObjectNode authConfig) {
-    AuthenticationDetailsProvider provider = getAuthenticationProvider(authConfig);
+    AbstractAuthenticationDetailsProvider provider = getAuthenticationProvider(authConfig);
     if (provider == null) {
       return null;
     }
 
-    String vaultOcid = authConfig.path(OciKmsAuthConfigField.OCI_VAULT_OCID.fieldName).asText();
+    String vaultOcid = authConfig.path(OciKmsAuthConfigField.ociVaultId.fieldName).asText();
 
     KmsVaultClient kmsVaultClient = getKmsVaultClient(configUUID, authConfig);
     Vault vault = getVaultFromId(kmsVaultClient, vaultOcid);
@@ -142,7 +210,52 @@ public class OciEARServiceUtil {
 
   public String getKeyOcid(UUID configUUID) {
     ObjectNode authConfig = EncryptionAtRestUtil.getAuthConfig(configUUID);
-    return authConfig.path(OciKmsAuthConfigField.OCI_KEY_OCID.fieldName).asText();
+    return resolveKeyOcid(configUUID, authConfig);
+  }
+
+  /**
+   * Returns the key OCID of an existing config. OCI_KEY_OCID, recorded when the config was created,
+   * identifies the key: the key's display name can change in OCI. Configs without one fall back to
+   * a lookup by OCI_KEY_NAME, whose result is cached into the supplied auth config. Never creates a
+   * key.
+   */
+  public String resolveKeyOcid(UUID configUUID, ObjectNode authConfig) {
+    String keyOcid = getSafeText(authConfig, OciKmsAuthConfigField.ociKeyOcid.fieldName);
+    if (StringUtils.isNotBlank(keyOcid)) {
+      return keyOcid;
+    }
+
+    String keyName = getSafeText(authConfig, OciKmsAuthConfigField.ociKeyName.fieldName);
+    if (StringUtils.isBlank(keyName)) {
+      throw new RuntimeException("OCI_KEY_NAME is required to resolve the OCI KMS key.");
+    }
+
+    String foundOcid = getKeyOcidByName(configUUID, authConfig, keyName);
+    if (StringUtils.isBlank(foundOcid)) {
+      throw new InvalidOciKmsConfigException(
+          String.format("No OCI key with display name '%s' found in the compartment.", keyName));
+    }
+    authConfig.put(OciKmsAuthConfigField.ociKeyOcid.fieldName, foundOcid);
+    return foundOcid;
+  }
+
+  /**
+   * Config-create counterpart of {@link #resolveKeyOcid}: looks the key up by OCI_KEY_NAME, creates
+   * it if no key has that name, and caches the OCID into the supplied auth config.
+   */
+  public String resolveOrCreateKeyOcid(UUID configUUID, ObjectNode authConfig) {
+    String keyName = getSafeText(authConfig, OciKmsAuthConfigField.ociKeyName.fieldName);
+    if (StringUtils.isBlank(keyName)) {
+      throw new RuntimeException("OCI_KEY_NAME is required to resolve the OCI KMS key.");
+    }
+
+    String keyOcid = getKeyOcidByName(configUUID, authConfig, keyName);
+    if (StringUtils.isBlank(keyOcid)) {
+      CreateKeyResponse resp = createKey(configUUID, authConfig, keyName);
+      keyOcid = resp.getKey().getId();
+    }
+    authConfig.put(OciKmsAuthConfigField.ociKeyOcid.fieldName, keyOcid);
+    return keyOcid;
   }
 
   public CreateKeyResponse createKey(UUID configUUID, ObjectNode authConfig, String displayName) {
@@ -151,12 +264,15 @@ public class OciEARServiceUtil {
       throw new RuntimeException("Failed to create KMS management client");
     }
 
-    String compartmentOcid =
-        authConfig.path(OciKmsAuthConfigField.OCI_COMPARTMENT_OCID.fieldName).asText();
+    String compartmentId =
+        authConfig.path(OciKmsAuthConfigField.ociCompartmentId.fieldName).asText();
+    if (StringUtils.isBlank(compartmentId)) {
+      throw new RuntimeException("OCI_COMPARTMENT_OCID is required to lookup key by name.");
+    }
 
     CreateKeyDetails keyDetails =
         CreateKeyDetails.builder()
-            .compartmentId(compartmentOcid)
+            .compartmentId(compartmentId)
             .displayName(displayName)
             .keyShape(
                 KeyShape.builder()
@@ -177,7 +293,7 @@ public class OciEARServiceUtil {
       throw new RuntimeException("Failed to create KMS crypto client");
     }
 
-    String keyOcid = authConfig.path(OciKmsAuthConfigField.OCI_KEY_OCID.fieldName).asText();
+    String keyOcid = resolveKeyOcid(configUUID, authConfig);
 
     EncryptDataDetails encryptDetails =
         EncryptDataDetails.builder()
@@ -202,7 +318,7 @@ public class OciEARServiceUtil {
       throw new RuntimeException("Failed to create KMS crypto client");
     }
 
-    String keyOcid = authConfig.path(OciKmsAuthConfigField.OCI_KEY_OCID.fieldName).asText();
+    String keyOcid = resolveKeyOcid(configUUID, authConfig);
 
     DecryptDataDetails decryptDetails =
         DecryptDataDetails.builder()
@@ -228,24 +344,37 @@ public class OciEARServiceUtil {
     }
   }
 
+  /**
+   * Returns true if the key exists, false if it does not (HTTP 404 or blank OCID) or is deleted or
+   * scheduled for deletion. OCI keeps answering GetKey with HTTP 200 for a key in those states.
+   *
+   * <p>Throws a descriptive RuntimeException for HTTP 403 (insufficient permissions) or any other
+   * unexpected API error, so callers are not silently misled. The remaining lifecycle states and
+   * algorithm validation are left to {@link #validateKeySettings}.
+   */
   public boolean checkKeyExists(ObjectNode authConfig, String keyOcid) {
     if (StringUtils.isBlank(keyOcid)) {
       return false;
     }
 
+    KmsManagementClient client = getKmsManagementClient(null, authConfig);
+
     try {
-      KmsManagementClient client = getKmsManagementClient(null, authConfig);
-      if (client == null) {
+      GetKeyResponse response = client.getKey(GetKeyRequest.builder().keyId(keyOcid).build());
+      Key key = response.getKey();
+      return key != null && !DELETION_STATES.contains(key.getLifecycleState());
+    } catch (BmcException e) {
+      if (e.getStatusCode() == 404) {
         return false;
       }
-
-      GetKeyRequest request = GetKeyRequest.builder().keyId(keyOcid).build();
-
-      GetKeyResponse response = client.getKey(request);
-      return response.getKey() != null;
-    } catch (Exception e) {
-      LOG.warn("Error checking if OCI key exists: " + keyOcid, e);
-      return false;
+      if (e.getStatusCode() == 403) {
+        throw new RuntimeException(
+            OCIErrorFormatter.logAndShorten(
+                "Insufficient permissions to access OCI key '" + keyOcid + "'.", e),
+            e);
+      }
+      throw new RuntimeException(
+          OCIErrorFormatter.logAndShorten("Error accessing OCI key '" + keyOcid + "'", e), e);
     }
   }
 
@@ -287,7 +416,7 @@ public class OciEARServiceUtil {
     }
 
     String compartmentId =
-        authConfig.path(OciKmsAuthConfigField.OCI_COMPARTMENT_OCID.fieldName).asText();
+        authConfig.path(OciKmsAuthConfigField.ociCompartmentId.fieldName).asText();
     if (StringUtils.isBlank(compartmentId)) {
       throw new RuntimeException("OCI_COMPARTMENT_OCID is required to lookup key by name.");
     }
@@ -310,7 +439,7 @@ public class OciEARServiceUtil {
       return null;
     }
     if (matches.size() > 1) {
-      throw new RuntimeException(
+      throw new InvalidOciKmsConfigException(
           String.format(
               "Multiple OCI keys found with displayName '%s' in compartment '%s'. Please make it"
                   + " unique.",
@@ -353,38 +482,155 @@ public class OciEARServiceUtil {
     return null;
   }
 
-  public void validateKMSProviderConfigFormData(ObjectNode formData) {
-    String compartmentOcid =
-        getSafeText(formData, OciKmsAuthConfigField.OCI_COMPARTMENT_OCID.fieldName);
-    String vaultOcid = getSafeText(formData, OciKmsAuthConfigField.OCI_VAULT_OCID.fieldName);
-    String region = getSafeText(formData, OciKmsAuthConfigField.OCI_REGION.fieldName);
-    if (StringUtils.isBlank(compartmentOcid)) {
-      throw new RuntimeException("OCI_COMPARTMENT_OCID is required");
-    }
-    if (StringUtils.isBlank(vaultOcid)) {
-      throw new RuntimeException("OCI_VAULT_OCID is required");
-    }
-    if (StringUtils.isBlank(region)) {
-      throw new RuntimeException("OCI_REGION is required");
+  /**
+   * Validates OCI KMS config form data. {@code isCreate} is true for a config being created, the
+   * only case where a key named OCI_KEY_NAME may be missing: create makes it.
+   */
+  public void validateKMSProviderConfigFormData(ObjectNode formData, boolean isCreate) {
+    // Step 1: fail fast on blank fields not already covered by getCredentials().
+    // Credential fields (TENANCY_OCID, USER_OCID, FINGERPRINT, PRIVATE_KEY) are checked inside
+    // getCredentials() via StringUtils.isAnyBlank, so we only need the three below here.
+    String vaultOcid = getSafeText(formData, OciKmsAuthConfigField.ociVaultId.fieldName);
+    String regionStr = getSafeText(formData, OciKmsAuthConfigField.ociRegion.fieldName);
+    String compartmentId = getSafeText(formData, OciKmsAuthConfigField.ociCompartmentId.fieldName);
+    if (StringUtils.isBlank(vaultOcid))
+      throw new InvalidOciKmsConfigException("OCI_VAULT_OCID is required");
+    if (StringUtils.isBlank(regionStr))
+      throw new InvalidOciKmsConfigException("OCI_REGION is required");
+    if (StringUtils.isBlank(compartmentId))
+      throw new InvalidOciKmsConfigException("OCI_COMPARTMENT_OCID is required");
+
+    // Step 2: parse region locally no network call, catches completely invalid strings early.
+    Region region;
+    try {
+      region = Region.fromRegionId(regionStr);
+    } catch (IllegalArgumentException e) {
+      throw new InvalidOciKmsConfigException(
+          "Invalid OCI_REGION: '" + regionStr + "' is not a recognized OCI region identifier.", e);
     }
 
-    // Test authentication
-    AuthenticationDetailsProvider provider = getAuthenticationProvider(formData);
-    if (provider == null) {
+    // API signing key fields are only required when using API_KEY authentication. For
+    // Instance/Resource Principal modes the credentials come from the host/pod identity.
+    OciKmsAuthType authType = getAuthType(formData);
+    AbstractAuthenticationDetailsProvider authProvider = getAuthenticationProvider(formData);
+    try {
+      validateCredentialsWithIdentityService(region, authProvider);
+    } catch (BmcException e) {
+      if (e.getStatusCode() == 401 || e.getStatusCode() == 403) {
+        String message =
+            authType == OciKmsAuthType.API_KEY
+                ? "Invalid OCI credentials. Please verify REGION, TENANCY_OCID, USER_OCID, "
+                    + "FINGERPRINT, and PRIVATE_KEY."
+                : "Instance principal authentication failed. Ensure this YugabyteDB Anywhere "
+                    + "host is an OCI compute instance in a dynamic group with IAM policies "
+                    + "granting access to OCI services.";
+        throw new RuntimeException(OCIErrorFormatter.logAndShorten(message, e), e);
+      }
       throw new RuntimeException(
-          "Failed to authenticate with OCI. Please check config file and credentials.");
+          OCIErrorFormatter.logAndShorten("OCI credential validation failed", e), e);
+    } catch (Exception e) {
+      if (containsIgnoreCase(e.getMessage(), "private key")
+          || containsIgnoreCase(e.getMessage(), "pkcs")
+          || containsIgnoreCase(e.getMessage(), "pem")) {
+        throw new InvalidOciKmsConfigException(
+            "Invalid PRIVATE_KEY. Could not parse the OCI private key content.", e);
+      }
+      throw new RuntimeException(
+          OCIErrorFormatter.logAndShorten("OCI credential validation failed", e), e);
     }
 
-    // If key OCID is provided, validate it exists and is accessible
-    String keyOcid = getSafeText(formData, OciKmsAuthConfigField.OCI_KEY_OCID.fieldName);
-    if (StringUtils.isNotBlank(keyOcid)) {
-      if (!checkKeyExists(formData, keyOcid)) {
+    // Step 4: validate vault credentials are confirmed valid at this point, so a failure here
+    // is unambiguously a vault/region mismatch rather than an auth issue.
+    KmsVaultClient kmsVaultClient = getKmsVaultClient(null, formData);
+    try {
+      getVaultFromId(kmsVaultClient, vaultOcid);
+    } catch (BmcException e) {
+      if (e.getStatusCode() == 404) {
         throw new RuntimeException(
-            "OCI key with OCID " + keyOcid + " does not exist or is not accessible");
+            OCIErrorFormatter.logAndShorten(
+                String.format(
+                    "OCI vault is not accessible. Verify that OCI_VAULT_OCID '%s' exists in region"
+                        + " OCI_REGION '%s'.",
+                    vaultOcid, regionStr),
+                e),
+            e);
       }
-      if (!validateKeySettings(formData, keyOcid)) {
-        throw new RuntimeException("OCI key with OCID " + keyOcid + " has invalid settings");
+      if (e.getStatusCode() == 403) {
+        throw new RuntimeException(
+            OCIErrorFormatter.logAndShorten(
+                "Insufficient permissions to access OCI vault '" + vaultOcid + "'.", e),
+            e);
       }
+      throw new RuntimeException(
+          OCIErrorFormatter.logAndShorten("Failed to access OCI vault '" + vaultOcid + "'", e), e);
     }
+
+    // Step 5: validate the key. An existing config carries the OCI_KEY_OCID it was created with,
+    // and that key must still exist, be Enabled and use AES; its display name may have changed.
+    // Otherwise (create, or a config that predates the cached OCID) the key is found by
+    // OCI_KEY_NAME. Only create may name a key that does not exist yet, because it creates the
+    // key; edit and refresh never do. getKeyOcidByName throws if multiple keys share the same
+    // display name.
+    String storedKeyOcid = getSafeText(formData, OciKmsAuthConfigField.ociKeyOcid.fieldName);
+    if (StringUtils.isNotBlank(storedKeyOcid)) {
+      validateKey(formData, storedKeyOcid);
+      return;
+    }
+    String keyName = getSafeText(formData, OciKmsAuthConfigField.ociKeyName.fieldName);
+    if (StringUtils.isBlank(keyName)) {
+      throw new InvalidOciKmsConfigException("OCI_KEY_NAME is required");
+    }
+    String keyOcid = getKeyOcidByName(null, formData, keyName);
+    if (StringUtils.isBlank(keyOcid)) {
+      if (isCreate) {
+        return;
+      }
+      throw new InvalidOciKmsConfigException(
+          String.format("No OCI key with display name '%s' found in the compartment.", keyName));
+    }
+    if (!validateKeySettings(formData, keyOcid)) {
+      throw new InvalidOciKmsConfigException(
+          "OCI key '"
+              + keyName
+              + "' has invalid settings: it must be in Enabled state and use AES algorithm.");
+    }
+  }
+
+  /**
+   * Checks that the key exists, is Enabled and uses AES. Existence is checked first because {@link
+   * #validateKeySettings} answers false for any error or non-Enabled state, which would report a
+   * deleted key, a key scheduled for deletion or an access failure as invalid settings; {@link
+   * #checkKeyExists} rethrows access errors with their cause.
+   */
+  public void validateKey(ObjectNode authConfig, String keyOcid) {
+    if (!checkKeyExists(authConfig, keyOcid)) {
+      throw new InvalidOciKmsConfigException(
+          "OCI key '" + keyOcid + "' does not exist or is scheduled for deletion.");
+    }
+    if (!validateKeySettings(authConfig, keyOcid)) {
+      throw new InvalidOciKmsConfigException(
+          "OCI key '"
+              + keyOcid
+              + "' has invalid settings: it must be in Enabled state and use AES algorithm.");
+    }
+  }
+
+  /**
+   * Makes a cheap {@code listRegions} call to confirm that the supplied auth provider can
+   * successfully authenticate against OCI. Extracted as a protected method so tests can stub it.
+   */
+  protected void validateCredentialsWithIdentityService(
+      Region region, AbstractAuthenticationDetailsProvider authProvider) {
+    try (IdentityClient identityClient =
+        IdentityClient.builder().region(region).build(authProvider)) {
+      identityClient.listRegions(ListRegionsRequest.builder().build());
+    }
+  }
+
+  private boolean containsIgnoreCase(String source, String target) {
+    if (source == null || target == null) {
+      return false;
+    }
+    return source.toLowerCase(Locale.ROOT).contains(target.toLowerCase(Locale.ROOT));
   }
 }

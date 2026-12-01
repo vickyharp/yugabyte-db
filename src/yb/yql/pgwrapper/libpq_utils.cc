@@ -17,15 +17,21 @@
 #include <concepts>
 #include <span>
 
+#include <boost/algorithm/string/predicate.hpp>
 #include <boost/algorithm/string/replace.hpp>
 #include <boost/preprocessor/seq/for_each.hpp>
+
+#include "yb/ash/wait_state.h"
 
 #include "yb/common/pgsql_error.h"
 
 #include "yb/gutil/casts.h"
 #include "yb/gutil/endian.h"
 
+#include "yb/master/master_defaults.h"
+
 #include "yb/util/backoff_waiter.h"
+#include "yb/util/dist_trace.h"
 #include "yb/util/endian_util.h"
 #include "yb/util/enums.h"
 #include "yb/util/format.h"
@@ -120,7 +126,7 @@ std::string BuildConnectionString(const PGConnSettings& settings, bool mask_pass
   result.reserve(512);
   result += Format("host=$0 port=$1", settings.host, settings.port);
   if (!settings.dbname.empty()) {
-    result += Format(" dbname=$0", PqEscapeStringConn(settings.dbname));
+    result += " " + PqDbNameConnStr(settings.dbname);
   }
   if (settings.connect_timeout) {
     result += Format(" connect_timeout=$0", settings.connect_timeout);
@@ -134,8 +140,9 @@ std::string BuildConnectionString(const PGConnSettings& settings, bool mask_pass
   if (!settings.replication.empty()) {
     result += Format(" replication=$0", PqEscapeStringConn(settings.replication));
   }
-  if (settings.yb_auto_analyze) {
-    result += Format(" yb_auto_analyze=true");
+  if (!settings.yb_internal_conn_kind.empty()) {
+    result += Format(
+        " yb_internal_conn_kind=$0", PqEscapeStringConn(settings.yb_internal_conn_kind));
   }
   return result;
 }
@@ -349,6 +356,41 @@ Result<PGResultPtr> CheckResult(PGResultPtr src, const std::string& command) {
       Format("Fetch '$0' failed: $1, message: $2", command, status, msg),
       Slice() /* msg2 */,
       PgsqlError(GetSqlState(result))).CloneAndAddErrorCode(AuxilaryMessage(msg));
+}
+
+constexpr std::initializer_list<std::pair<IsolationLevel, std::string_view>> kTxnIsoLevelMapping =
+    {{IsolationLevel::READ_COMMITTED, "READ COMMITTED"},
+     {IsolationLevel::SNAPSHOT_ISOLATION, "REPEATABLE READ"},
+     {IsolationLevel::SERIALIZABLE_ISOLATION, "SERIALIZABLE"}};
+
+Result<std::string_view> ToPgTxnIsolationLevel(IsolationLevel isolation_level) {
+  auto it = std::ranges::find_if(
+      kTxnIsoLevelMapping,
+      [isolation_level](const auto& item) { return item.first == isolation_level; });
+  RSTATUS_DCHECK(
+      it != kTxnIsoLevelMapping.end(), NotFound, "Unknown isolation level $0", isolation_level);
+  return it->second;
+}
+
+Result<IsolationLevel> FromPgTxnIsolationLevel(std::string_view pg_isolation_level) {
+  auto it = std::ranges::find_if(
+      kTxnIsoLevelMapping,
+      [pg_isolation_level](const auto& item) {
+        return boost::iequals(pg_isolation_level, item.second);
+      });
+  RSTATUS_DCHECK(
+      it != kTxnIsoLevelMapping.end(),
+      NotFound, "Unknown pg isolation level $0", pg_isolation_level);
+  return it->first;
+}
+
+Result<std::string> SetDefaultTransactionIsolationQuery(IsolationLevel isolation_level) {
+  RSTATUS_DCHECK(
+      isolation_level != NON_TRANSACTIONAL,
+      InvalidArgument, "default transaction_isolation non-transactional is invalid");
+  return Format(
+      "SET default_transaction_isolation = '$0'",
+      VERIFY_RESULT(ToPgTxnIsolationLevel(isolation_level)));
 }
 
 }  // namespace
@@ -583,7 +625,8 @@ void PGConnClose::operator()(PGconn* conn) const {
 Result<PGConn> PGConn::Connect(const std::string& conn_str,
                                CoarseTimePoint deadline,
                                bool simple_query_protocol,
-                               const std::string& explicit_conn_str_for_log) {
+                               const std::string& explicit_conn_str_for_log,
+                               const std::function<bool()>& should_stop) {
   PGConnPtr result;
   ConnStatusType status;
   const auto& conn_str_for_log = explicit_conn_str_for_log.empty()
@@ -614,6 +657,11 @@ Result<PGConn> PGConn::Connect(const std::string& conn_str,
         // If the database does not exist or password authentication failed, we do not retry.
         break;
       }
+    }
+    // Stop retrying if the caller is going away (e.g. server shutdown); otherwise a doomed
+    // connection would keep retrying until the deadline, blocking shutdown.
+    if (should_stop && should_stop()) {
+      break;
     }
   } while (waiter.Wait());
   const MonoDelta duration(CoarseMonoClock::now() - start);
@@ -655,6 +703,7 @@ void PGConn::Reset() {
 Status PGConn::Execute(
     const std::string& command, bool show_query_in_error, bool ignore_empty_query) {
   VLOG(1) << __func__ << " " << command;
+  SCOPED_WAIT_STATUS(WaitForInternalYSQLQueryCompletion);
   PGResultPtr res(PQexec(impl_.get(), command.c_str()));
   auto status = PQresultStatus(res.get());
   if (ExecStatusType::PGRES_COMMAND_OK != status &&
@@ -689,6 +738,7 @@ Result<PGResultPtr> PGConn::Fetch(
     const std::string& command, std::optional<PGResultFormat> data_format,
     const std::vector<const char*>& params) {
   VLOG(1) << __func__ << " " << command;
+  SCOPED_WAIT_STATUS(WaitForInternalYSQLQueryCompletion);
   if (simple_query_protocol_) {
     DCHECK(!data_format) << "data_format cannot be specified with simple query protocol";
     DCHECK(params.empty()) << "Parameters passed but connection uses simple query protocol";
@@ -700,6 +750,32 @@ Result<PGResultPtr> PGConn::Fetch(
           impl_.get(), command.c_str(), static_cast<int>(params.size()), nullptr,
           params.data(), nullptr, nullptr, static_cast<int>(format))),
       command);
+}
+
+Status PGConn::Prepare(const std::string& stmt_name, const std::string& query) {
+  VLOG(1) << __func__ << " " << stmt_name << ": " << query;
+  SCOPED_WAIT_STATUS(WaitForInternalYSQLQueryCompletion);
+  PGResultPtr res(PQprepare(impl_.get(), stmt_name.c_str(), query.c_str(), 0, nullptr));
+  auto status = PQresultStatus(res.get());
+  if (status != ExecStatusType::PGRES_COMMAND_OK) {
+    auto msg = GetPQErrorMessage(res.get());
+    return STATUS(NetworkError,
+                  Format("Prepare '$0' failed: $1, message: $2", query, status, msg),
+                  Slice() /* msg2 */,
+                  PgsqlError(GetSqlState(res.get()))).CloneAndAddErrorCode(AuxilaryMessage(msg));
+  }
+  return Status::OK();
+}
+
+Result<PGResultPtr> PGConn::FetchPrepared(
+    const std::string& stmt_name, const std::vector<const char*>& params) {
+  VLOG(1) << __func__ << " " << stmt_name;
+  SCOPED_WAIT_STATUS(WaitForInternalYSQLQueryCompletion);
+  return CheckResult(
+      PGResultPtr(PQexecPrepared(
+          impl_.get(), stmt_name.c_str(), static_cast<int>(params.size()), params.data(), nullptr,
+          nullptr, static_cast<int>(PGResultFormat::kBinary))),
+      stmt_name);
 }
 
 Result<PGResultPtr> PGConn::FetchMatrix(const std::string& command, int rows, int columns) {
@@ -752,18 +828,11 @@ Result<std::string> PGConn::FetchAllAsString(
 }
 
 Status PGConn::StartTransaction(IsolationLevel isolation_level) {
-  switch (isolation_level) {
-    case IsolationLevel::NON_TRANSACTIONAL:
-      return Status::OK();
-    case IsolationLevel::READ_COMMITTED:
-      return Execute("START TRANSACTION ISOLATION LEVEL READ COMMITTED");
-    case IsolationLevel::SNAPSHOT_ISOLATION:
-      return Execute("START TRANSACTION ISOLATION LEVEL REPEATABLE READ");
-    case IsolationLevel::SERIALIZABLE_ISOLATION:
-      return Execute("START TRANSACTION ISOLATION LEVEL SERIALIZABLE");
-  }
-
-  FATAL_INVALID_ENUM_VALUE(IsolationLevel, isolation_level);
+  return isolation_level == IsolationLevel::NON_TRANSACTIONAL
+      ? Status::OK() :
+      ExecuteFormat(
+          "START TRANSACTION ISOLATION LEVEL $0",
+          VERIFY_RESULT(ToPgTxnIsolationLevel(isolation_level)));
 }
 
 Status PGConn::CommitTransaction() {
@@ -856,6 +925,10 @@ Result<std::string> ToString(const PGresult* result, int row, int column) {
   return Format("Type not supported: $0", type);
 }
 
+int PGConn::BackendPID() const {
+  return PQbackendPID(impl_.get());
+}
+
 // Escape a string for use as a SQL string literal, i.e. a value that appears in a SQL statement
 // like `SELECT * FROM t WHERE name = '<escaped>'`.  Single quotes are doubled and, when the input
 // contains backslashes, E'...' (escape string) syntax is used so that backslash sequences are
@@ -901,9 +974,6 @@ std::string PqEscapeIdentifier(const std::string& input) {
 // Escape a value for use in a libpq connection string (e.g. to make a
 // libpq connection to a database named `this->'\<-this`, use
 // `dbname='this->\'\\<-this'`).
-//
-// This should behave like `PQescapeStringConn` except that it doesn't need an existing connection
-// passed in.
 std::string PqEscapeStringConn(const std::string& input) {
   std::string output = input;
   boost::algorithm::replace_all(output, "\\", "\\\\");
@@ -913,22 +983,38 @@ std::string PqEscapeStringConn(const std::string& input) {
   return output;
 }
 
+std::string PqDbNameConnStr(const std::string& db_name) {
+  return "dbname=" + PqEscapeStringConn(db_name);
+}
+
 PGConnBuilder::PGConnBuilder(const PGConnSettings& settings)
     : conn_str_(BuildConnectionString(settings)),
       conn_str_for_log_(BuildConnectionString(settings, true /* mask_password */)),
-      connect_timeout_(settings.connect_timeout) {
+      connect_timeout_(settings.connect_timeout),
+      should_stop_(settings.should_stop) {
 }
 
 Result<PGConn> PGConnBuilder::Connect(bool simple_query_protocol) const {
+  auto conn_str = conn_str_;
+  auto conn_str_for_log = conn_str_for_log_;
+  // Capture the traceparent at connect time, not at builder-construction time: a stored
+  // builder can outlive the trace that was active when it was built.
+  const auto traceparent = dist_trace::GetActiveTraceparent();
+  if (!traceparent.empty()) {
+    const auto param = Format(" yb_dist_traceparent=$0", PqEscapeStringConn(traceparent));
+    conn_str += param;
+    conn_str_for_log += param;
+  }
   // If connect_timeout is specified, also set it as the total deadline among connection attempts
   // because that is likely what the caller intended.  There is logic in connectDBComplete to make
   // connect_timeout of 1 effectively mean 2, but don't bother with that conversion for this
   // deadline since the caller likely intended a deadline of 1.
   if (connect_timeout_) {
     const auto deadline = CoarseMonoClock::Now() + MonoDelta::FromSeconds(connect_timeout_);
-    return PGConn::Connect(conn_str_, deadline, simple_query_protocol, conn_str_for_log_);
+    return PGConn::Connect(
+        conn_str, deadline, simple_query_protocol, conn_str_for_log, should_stop_);
   }
-  return PGConn::Connect(conn_str_, simple_query_protocol, conn_str_for_log_);
+  return PGConn::Connect(conn_str, simple_query_protocol, conn_str_for_log, should_stop_);
 }
 
 Result<PGConn> Execute(Result<PGConn> connection, const std::string& query) {
@@ -946,35 +1032,19 @@ Result<PGConn> SetLowPriTxn(Result<PGConn> connection) {
   return Execute(std::move(connection), "SET yb_transaction_priority_upper_bound=0.4");
 }
 
+Status SetDefaultTransactionIsolation(PGConn& conn, IsolationLevel isolation_level) {
+  return conn.Execute(VERIFY_RESULT(SetDefaultTransactionIsolationQuery(isolation_level)));
+}
+
 Result<PGConn> SetDefaultTransactionIsolation(
     Result<PGConn> connection, IsolationLevel isolation_level) {
-  switch (isolation_level) {
-    case IsolationLevel::NON_TRANSACTIONAL:
-      return STATUS(InvalidArgument, "default transaction_isolation non-transactional is invalid");
-    case IsolationLevel::READ_COMMITTED:
-      return Execute(std::move(connection), "SET default_transaction_isolation = 'read committed'");
-    case IsolationLevel::SNAPSHOT_ISOLATION:
-      return Execute(
-          std::move(connection), "SET default_transaction_isolation = 'repeatable read'");
-    case IsolationLevel::SERIALIZABLE_ISOLATION:
-      return Execute(std::move(connection), "SET default_transaction_isolation = 'serializable'");
-  }
-
-  FATAL_INVALID_ENUM_VALUE(IsolationLevel, isolation_level);
+  return Execute(
+      std::move(connection), VERIFY_RESULT(SetDefaultTransactionIsolationQuery(isolation_level)));
 }
 
 Result<IsolationLevel> EffectiveIsolationLevel(PGConn* conn) {
-  const std::string effective_isolation = CHECK_RESULT(
-      conn->FetchRow<std::string>("SELECT yb_get_effective_transaction_isolation_level()"));
-
-  if (effective_isolation == "read committed")
-      return IsolationLevel::READ_COMMITTED;
-  if (effective_isolation == "repeatable read")
-      return IsolationLevel::SNAPSHOT_ISOLATION;
-  if (effective_isolation == "serializable")
-      return IsolationLevel::SERIALIZABLE_ISOLATION;
-
-  return STATUS_FORMAT(NotFound, "Unknown effective isolation level: $0", effective_isolation);
+  return FromPgTxnIsolationLevel(VERIFY_RESULT(conn->FetchRow<std::string>(
+      "SELECT yb_get_effective_transaction_isolation_level()")));
 }
 
 Status SetMaxBatchSize(PGConn* conn, size_t max_batch_size) {
@@ -982,8 +1052,7 @@ Status SetMaxBatchSize(PGConn* conn, size_t max_batch_size) {
 }
 
 PGConnPerf::PGConnPerf(yb::pgwrapper::PGConn* conn)
-    : process_("perf",
-               PerfArguments(CHECK_RESULT(conn->FetchRow<PGUint32>("SELECT pg_backend_pid()")))) {
+    : process_("perf", PerfArguments(conn->BackendPID())) {
 
   CHECK_OK(process_.Start());
 }
@@ -995,8 +1064,10 @@ PGConnPerf::~PGConnPerf() {
 
 PGConnBuilder CreateInternalPGConnBuilder(
     const HostPort& pgsql_proxy_bind_address, const std::string& database_name,
-    uint64_t postgres_auth_key, const std::optional<CoarseTimePoint>& deadline,
-    bool yb_auto_analyze) {
+    std::string_view user, uint64_t postgres_auth_key,
+    const std::optional<CoarseTimePoint>& deadline,
+    std::string_view yb_internal_conn_kind,
+    std::function<bool()> should_stop) {
   size_t connect_timeout = 0;
   if (deadline && *deadline != CoarseTimePoint::max()) {
     // By default, connect_timeout is 0, meaning infinite. 1 is automatically converted to 2, so set
@@ -1011,10 +1082,36 @@ PGConnBuilder CreateInternalPGConnBuilder(
       {.host = PgDeriveSocketDir(pgsql_proxy_bind_address),
        .port = pgsql_proxy_bind_address.port(),
        .dbname = database_name,
-       .user = "postgres",
+       .user = std::string(user),
        .password = UInt64ToString(postgres_auth_key),
        .connect_timeout = connect_timeout,
-       .yb_auto_analyze = yb_auto_analyze});
+       .yb_internal_conn_kind = std::string(yb_internal_conn_kind),
+       .should_stop = std::move(should_stop)});
+}
+
+Result<bool> TryTerminateBackendWithRunningQuery(
+    PGConn& conn, int backend_pid, uint32_t min_query_running_time_msecs) {
+  return conn.FetchRow<bool>(
+      Format(
+          "SELECT COUNT(pg_terminate_backend(pid)) > 0 FROM pg_stat_activity WHERE " \
+          "pid=$0 AND state='active' AND query_start < NOW() - interval '$1 msec'",
+          backend_pid, min_query_running_time_msecs));
+}
+
+Status WaitForListenNotifyBootstrap(
+    const std::function<Result<PGConn>()>& connect_to_yb_system, MonoDelta timeout) {
+  const auto query = Format(
+      "SELECT EXISTS(SELECT 1 FROM pg_publication WHERE pubname = '$0')",
+      master::kPgYbNotificationsPublicationName);
+  // A failed connect or query means yb_system is not up yet.
+  return LoggedWaitFor([&connect_to_yb_system, &query]() -> Result<bool> {
+    auto conn = connect_to_yb_system();
+    if (!conn.ok()) {
+      return false;
+    }
+    auto exists = conn->FetchRow<bool>(query);
+    return exists.ok() && *exists;
+  }, timeout, "LISTEN/NOTIFY bootstrap to finish");
 }
 
 } // namespace yb::pgwrapper

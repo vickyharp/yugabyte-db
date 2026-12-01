@@ -57,6 +57,7 @@
 #include "utils/varlena.h"
 
 /* YB includes */
+#include "yb_internal_conn.h"
 #include "yb_ysql_conn_mgr_helper.h"
 #include <pg_yb_utils.h>
 
@@ -255,6 +256,17 @@ GetBackendTypeDesc(BackendType backendType)
 {
 	const char *backendDesc = "unknown process type";
 
+	/*
+	 * YB-internal-connection BackendTypes are described by their registry
+	 * descriptor; adding a new kind in yb_internal_conn.c is sufficient and
+	 * does not require touching this switch.
+	 */
+	YbInternalConnKind kind = YbLookupInternalConnKindByBackendType(backendType);
+
+	if (kind != YB_INTERNAL_CONN_KIND_NONE &&
+		YbInternalConnKindDescriptors[kind].backend_desc != NULL)
+		return YbInternalConnKindDescriptors[kind].backend_desc;
+
 	switch (backendType)
 	{
 		case B_INVALID:
@@ -302,14 +314,28 @@ GetBackendTypeDesc(BackendType backendType)
 		case YB_YSQL_CONN_MGR_WAL_SENDER:
 			backendDesc = "yb-conn-mgr walsender";
 			break;
-		case YB_AUTO_ANALYZE_BACKEND:
-			backendDesc = "yb auto analyze backend";
+		case YB_YSQL_CONN_MGR_CTRL:
+			backendDesc = "yb-conn-mgr control connection";
 			break;
 		case YB_INDEX_BACKFILL_DDL:
 			backendDesc = "yb index backfill";
 			break;
 		case YB_MATVIEW_REFRESH_DDL:
 			backendDesc = "yb matview refresh";
+			break;
+		case YB_AUTO_ANALYZE_BACKEND:
+		case YB_RELCACHE_INIT_BACKEND:
+		case YB_GLOBAL_VIEW_BACKEND:
+		case YB_XCLUSTER_DDL_QUEUE_BACKEND:
+		case YB_XCLUSTER_SETUP_BACKEND:
+		case YB_OSC_BACKFILL_BACKEND:
+			/*
+			 * Registered YB internal-connection kinds are handled by the
+			 * registry lookup at the top of this function; these cases exist
+			 * only so the switch stays enum-exhaustive. A new kind needs its
+			 * BackendType added here too.
+			 */
+			Assert(false);
 			break;
 	}
 
@@ -989,6 +1015,13 @@ GetUserNameFromId(Oid roleid, bool noerr)
 	tuple = SearchSysCache1(AUTHOID, ObjectIdGetDatum(roleid));
 	if (!HeapTupleIsValid(tuple))
 	{
+		/*
+		 * YB: Send YbObjectDropped to ConnMgr. We match against AuthenticatedUserId
+		 * to only detect when the initial login role is deleted
+		 */
+		if (YbIsClientYsqlConnMgr() && !noerr && roleid == AuthenticatedUserId)
+			YbSendConnMgrObjectDropped('u', roleid);
+
 		if (!noerr)
 			ereport(ERROR,
 					(errcode(ERRCODE_UNDEFINED_OBJECT),

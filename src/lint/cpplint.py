@@ -279,12 +279,14 @@ _ERROR_CATEGORIES = [
     'build/std_thread',
     'build/glog',
     'build/boost_optional',
+    'build/stringprintf',
     'legal/copyright',
     'readability/alt_tokens',
     'readability/braces',
     'readability/casting',
     'readability/check',
     'readability/constructors',
+    'readability/define_macros',
     'readability/fn_size',
     'readability/inheritance',
     'readability/multiline_comment',
@@ -3886,7 +3888,7 @@ def CheckBraces(filename, clean_lines, linenum, error):
       (endline, endlinenum, endpos) = CloseExpression(clean_lines, linenum, pos)
     # Check for an opening brace, either directly after the if or on the next
     # line. If found, this isn't a single-statement conditional.
-    if (not Match(r'\s*{', endline[endpos:])
+    if (not Match(r'\s*(?:\[\[(?:un)?likely\]\]\s*)?{', endline[endpos:])
         and not (Match(r'\s*$', endline[endpos:])
                  and endlinenum < (len(clean_lines.elided) - 1)
                  and Match(r'\s*{', clean_lines.elided[endlinenum + 1]))):
@@ -5971,7 +5973,7 @@ def CheckStdThread(filename, clean_lines, linenum, error):
     linenum: The number of the line to check.
     error: The function to call with any errors found.
   """
-  if "thread" not in filename and "test" not in filename:
+  if "thread" not in filename and "test" not in filename and "/tools/" not in filename:
     line = clean_lines.elided[linenum]
     match = _RE_PATTERN_STD_THREAD.search(line)
     if match:
@@ -6014,6 +6016,35 @@ def CheckGlog(filename, clean_lines, linenum, error):
       error(filename, linenum, 'build/glog',
             4,  # 4 = high confidence
             'Please include "yb/util/logging.h" instead of <glog/logging.h>')
+
+_RE_PATTERN_STRINGPRINTF = re.compile(
+    r'\b(StringPrintf|SStringPrintf|StringAppendF|StringPrintfVector|StringAppendV)\b')
+
+def CheckStringPrintf(filename, clean_lines, linenum, error):
+  """Check for the StringPrintf family of functions.
+  We should use Format from yb/util/format.h instead.  yb/gutil keeps
+  stringprintf.h for its own use, and ybc_util.cc formats a va_list from C
+  callers, which Format cannot take, with StringAppendV.
+
+  Args:
+    filename: The name of the current file.
+    clean_lines: A CleansedLines instance containing the file.
+    linenum: The number of the line to check.
+    error: The function to call with any errors found.
+  """
+  if "src/yb/gutil/" in filename:
+    return
+  allow_append_v = filename.endswith('src/yb/yql/pggate/util/ybc_util.cc')
+  line = clean_lines.elided[linenum]
+  for match in _RE_PATTERN_STRINGPRINTF.finditer(line):
+    if allow_append_v and match.group(1) == 'StringAppendV':
+      continue
+    error(filename, linenum, 'build/stringprintf',
+          4,  # 4 = high confidence
+          'Please use Format instead of %s. For printf-style field formatting, pass '
+          'FixedPoint, ZeroPadded, HexString, PadLeft, PadRight or Scientific from '
+          '"yb/util/format.h" as an argument' % match.group(1))
+    return
 
 # Returns true if we are at a new block, and it is directly
 # inside of a namespace.
@@ -6134,6 +6165,7 @@ def ProcessLine(filename, file_extension, clean_lines, line,
   CheckStdThread(filename, clean_lines, line, error)
   CheckGlog(filename, clean_lines, line, error)
   CheckBoostOptional(filename, clean_lines, line, error)
+  CheckStringPrintf(filename, clean_lines, line, error)
   for check_fn in extra_check_functions:
     check_fn(filename, clean_lines, line, error)
 
@@ -6208,6 +6240,28 @@ def FlagCxx14Features(filename, clean_lines, linenum, error):
           ('<%s> is an unapproved C++14 header.') % include.group(1))
 
 
+def CheckDefineFormatting(filename, lines, error):
+  """Logs an error if our DEFINE_.. macros do not have the entity being defined on the same line."""
+
+  DEFINE_MACROS = [
+      'DEFINE_RUNTIME_',
+      'DEFINE_NON_RUNTIME_',
+      'DEFINE_UNKNOWN_',
+      'DEFINE_test_flag',
+      'DEFINE_validator',
+      'YB_DEFINE_ENUM',
+  ]
+
+  for line, line_str in enumerate(lines):
+    for macro in DEFINE_MACROS:
+      if line_str.startswith(macro) and '(' in line_str:
+        parts = line_str.split('(', 1)
+        if ',' not in parts[1]:
+          error(filename, line + 1, 'readability/define_macros', 5,
+                'The name should be on the same line as {0}'.format(parts[0]))
+        break
+
+
 def ProcessFileData(filename, file_extension, lines, error,
                     extra_check_functions=[]):
   """Performs lint checks and reports any errors to the given error function.
@@ -6258,6 +6312,9 @@ def ProcessFileData(filename, file_extension, lines, error,
   CheckForBadCharacters(filename, lines, error)
 
   CheckForNewlineAtEOF(filename, lines, error)
+
+  CheckDefineFormatting(filename, lines, error)
+
 
 def ProcessConfigOverrides(filename):
   """ Loads the configuration files and processes the config overrides.

@@ -2,16 +2,24 @@
 
 package api.v2.mappers;
 
+import static play.mvc.Http.Status.NOT_FOUND;
+
 import api.v2.models.ClusterAddSpec;
 import api.v2.models.ClusterEditSpec;
 import api.v2.models.ClusterInfo;
+import api.v2.models.ClusterPartitionSpec;
+import api.v2.models.ClusterPlacementSpec;
 import api.v2.models.ClusterSpec;
 import api.v2.models.PlacementAZ;
 import api.v2.models.UniverseResizeNodesCluster;
+import api.v2.models.UniverseUpdateProxyConfigClustersInner;
+import com.yugabyte.yw.common.PlatformServiceException;
 import com.yugabyte.yw.forms.UniverseDefinitionTaskParams;
 import com.yugabyte.yw.forms.UniverseDefinitionTaskParams.Cluster;
 import com.yugabyte.yw.models.helpers.PlacementInfo;
 import java.util.List;
+import java.util.UUID;
+import org.mapstruct.AfterMapping;
 import org.mapstruct.BeanMapping;
 import org.mapstruct.InheritInverseConfiguration;
 import org.mapstruct.Mapper;
@@ -30,6 +38,7 @@ public interface ClusterMapper {
 
   @Mapping(target = ".", source = "userIntent")
   @Mapping(target = "nodeSpec", source = "userIntent")
+  @Mapping(target = "dedicatedNodes", source = "userIntent.dedicatedNodes")
   @Mapping(target = "networkingSpec", source = "userIntent")
   @Mapping(target = "providerSpec", source = "userIntent")
   @Mapping(target = "placementSpec", source = "placementInfo")
@@ -37,6 +46,17 @@ public interface ClusterMapper {
   @Mapping(target = "gflags", source = "userIntent")
   @Mapping(target = "partitionsSpec", source = "partitions")
   ClusterSpec toV2ClusterSpec(Cluster v1Cluster);
+
+  @AfterMapping
+  default void setProviderSpecs(Cluster v1Cluster, @MappingTarget ClusterSpec clusterSpec) {
+    if (v1Cluster.userIntent != null && v1Cluster.userIntent.isMulticloudSupport()) {
+      // Legacy providerSpec is built from userIntent.provider, which is unset in this schema.
+      clusterSpec.setProviderSpec(null);
+      clusterSpec.setProviderSpecs(
+          UserIntentMapper.INSTANCE.providerSpecificationsToClusterPerProviderSpecs(
+              v1Cluster.userIntent.providerSpecifications));
+    }
+  }
 
   @Mapping(target = "userIntent", source = ".")
   @Mapping(target = "placementInfo", source = "placementSpec")
@@ -90,30 +110,47 @@ public interface ClusterMapper {
     return v1Clusters;
   }
 
+  @Mapping(target = "userIntent", source = ".")
+  Cluster toV1ClusterFromUniverseUpdateProxyConfigClustersInner(
+      UniverseUpdateProxyConfigClustersInner source, @MappingTarget Cluster v1Cluster);
+
+  default List<Cluster> toV1ClustersFromUniverseUpdateProxyConfigClustersInner(
+      List<UniverseUpdateProxyConfigClustersInner> updateClusters,
+      @MappingTarget List<Cluster> v1Clusters) {
+    if (updateClusters == null) {
+      return v1Clusters;
+    }
+    for (UniverseUpdateProxyConfigClustersInner updateCluster : updateClusters) {
+      Cluster v1Cluster = findCluster(v1Clusters, updateCluster.getUuid());
+      toV1ClusterFromUniverseUpdateProxyConfigClustersInner(updateCluster, v1Cluster);
+    }
+    return v1Clusters;
+  }
+
+  // Used when RR/async clusters inherit unset fields from primary. Placement, partitions, and
+  // nodeSpec (incl. AZ instance-type overrides) stay cluster-specific and must not be copied.
   @BeanMapping(nullValueCheckStrategy = NullValueCheckStrategy.ALWAYS)
   @Mapping(target = "placementSpec", ignore = true)
   @Mapping(target = "partitionsSpec", ignore = true)
-  ClusterSpec deepCopyClusterSpecWithoutPlacementSpec(
-      ClusterSpec source, @MappingTarget ClusterSpec target);
+  @Mapping(target = "nodeSpec", ignore = true)
+  // These two fields are related to placement.
+  @Mapping(target = "replicationFactor", ignore = true)
+  @Mapping(target = "numNodes", ignore = true)
+  ClusterSpec deepCopyInheritableClusterSpec(ClusterSpec source, @MappingTarget ClusterSpec target);
 
   @BeanMapping(nullValueCheckStrategy = NullValueCheckStrategy.ALWAYS)
   ClusterSpec deepCopyClusterSpec(ClusterSpec source, @MappingTarget ClusterSpec target);
-
-  @BeanMapping(nullValueCheckStrategy = NullValueCheckStrategy.ALWAYS)
-  @Mapping(target = "placementSpec", ignore = true)
-  @Mapping(target = "partitionsSpec", ignore = true)
-  ClusterEditSpec deepCopyClusterEditSpecWithoutPlacementSpec(
-      ClusterSpec source, @MappingTarget ClusterEditSpec target);
-
-  @BeanMapping(nullValueCheckStrategy = NullValueCheckStrategy.ALWAYS)
-  ClusterEditSpec deepCopyClusterEditSpec(
-      ClusterEditSpec source, @MappingTarget ClusterEditSpec target);
 
   @Mapping(target = "userIntent", source = ".")
   @Mapping(target = "placementInfo", source = "placementSpec")
   @Mapping(target = "partitions", source = "partitionsSpec")
   Cluster overwriteClusterAddSpec(
       ClusterAddSpec clusterAddSpec, @MappingTarget Cluster newReadReplica);
+
+  // null check is required here to avoid overwriting the auto generated uuid with null
+  @Mapping(target = "uuid", nullValueCheckStrategy = NullValueCheckStrategy.ALWAYS)
+  UniverseDefinitionTaskParams.PartitionInfo toV1PartitionInfo(
+      ClusterPartitionSpec clusterPartitionSpec);
 
   // used implicitly in above mapping
   @Mapping(target = "numNodesInAZ", source = "numNodesInAz")
@@ -123,7 +160,19 @@ public interface ClusterMapper {
   @InheritInverseConfiguration
   PlacementAZ toV2PlacementAZ(PlacementInfo.PlacementAZ placementAZ);
 
+  PlacementInfo toV1PlacementInfo(ClusterPlacementSpec clusterPlacementSpec);
+
   @ValueMappings(@ValueMapping(target = "ASYNC", source = "READ_REPLICA"))
   UniverseDefinitionTaskParams.ClusterType toV1ClusterType(
       ClusterAddSpec.ClusterTypeEnum v2ClusterType);
+
+  default Cluster findCluster(List<Cluster> v1Clusters, UUID clusterUUID) {
+    return v1Clusters.stream()
+        .filter(c -> c.uuid.equals(clusterUUID))
+        .findAny()
+        .orElseThrow(
+            () ->
+                new PlatformServiceException(
+                    NOT_FOUND, "Cluster " + clusterUUID + " is not found"));
+  }
 }

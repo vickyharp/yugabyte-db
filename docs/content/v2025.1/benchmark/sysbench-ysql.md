@@ -20,12 +20,6 @@ sysbench is a popular tool for benchmarking databases like PostgreSQL and MySQL,
 
 To ensure the recommended hardware requirements are met and the database is correctly configured before benchmarking, review the [deployment checklist](../../deploy/checklist/).
 
-Make sure you have the [YSQL shell](../../api/ysqlsh/) `ysqlsh` exported to the `PATH` variable.
-
-```sh
-$ export PATH=$PATH:/path/to/ysqlsh
-```
-
 ### Install sysbench
 
 Install sysbench on a machine which satisfies the Prerequisites using one of the following options:
@@ -169,7 +163,7 @@ sysbench <workload> \
 
 ## Expected results
 
-The following results are for a 3-node cluster running YBDB version {{< yb-version version="stable" format="short">}}, with each node running on a c5.2xlarge AWS instance (8 cores, 16 GiB of RAM), all in the same AZ, with a replication factor of 3 and TLS enabled.
+The following results are for a 3-node cluster running YBDB version {{< yb-version version="v2025.1" format="short">}}, with each node running on a c5.2xlarge AWS instance (8 cores, 16 GiB of RAM), all in the same AZ, with a replication factor of 3 and TLS enabled.
 
 ### 10 tables each with 100k rows
 

@@ -333,7 +333,7 @@ HybridScanChoices::HybridScanChoices(
 
       VLOG_WITH_FUNC(4)
           << "Column: " << idx << "/" << col_id << " range: "
-          << (lower_inclusive ? "[" : "(") << lower.ToString() << "-" << upper.ToString()
+          << (lower_inclusive ? "[" : "(") << lower.ToDebugString() << "-" << upper.ToDebugString()
           << (upper_inclusive ? "]" : ")");
       current_options.emplace_back(
           lower,
@@ -668,7 +668,7 @@ Result<bool> HybridScanChoices::SkipTargetsUpTo(Slice new_target) {
   if (is_options_done_ && bloom_filter_options_.mode() == BloomFilterMode::kVariable) {
     finished_ = true;
   }
-  RETURN_NOT_OK(UpdateUpperBound(nullptr));
+  RETURN_NOT_OK(SyncIteratorToScanTarget(nullptr));
   return true;
 }
 
@@ -812,12 +812,13 @@ std::vector<OptionRange> HybridScanChoices::TEST_GetCurrentOptions() {
 // Method called when the scan target is done being used
 Result<bool> HybridScanChoices::DoneWithCurrentTarget(bool current_row_skipped, bool not_found) {
   bool result = false;
-  if (schema_num_keys_ == scan_options_.size() ||
-      (prefix_length_ > 0 && !current_row_skipped) ||
+  // A skipped (e.g. deleted) row may be followed by live rows with the same distinct prefix.
+  const auto skip_prefix = prefix_length_ > 0 && !current_row_skipped;
+  if (schema_num_keys_ == scan_options_.size() || skip_prefix ||
       (not_found && iterator_bound_scope_)) {
     auto incr_idx = not_found
         ? num_bloom_filter_cols_ - 1
-        : (prefix_length_ ? prefix_length_ : current_scan_target_ranges_.size()) - 1;
+        : (skip_prefix ? prefix_length_ : current_scan_target_ranges_.size()) - 1;
     RETURN_NOT_OK(IncrementScanTargetAtOptionList(incr_idx));
     result = true;
   }
@@ -847,7 +848,7 @@ Result<bool> HybridScanChoices::DoneWithCurrentTarget(bool current_row_skipped, 
   }
 
   if (result) {
-    RETURN_NOT_OK(UpdateUpperBound(nullptr));
+    RETURN_NOT_OK(SyncIteratorToScanTarget(nullptr));
   }
 
   VLOG_WITH_FUNC(3)
@@ -911,7 +912,7 @@ Result<bool> HybridScanChoices::PrepareIterator(IntentAwareIterator& iter, Slice
   }
 
   VLOG_WITH_FUNC(3) << "current_scan_target: " << scan_target_.ToString();
-  RETURN_NOT_OK(UpdateUpperBound(&iter));
+  RETURN_NOT_OK(SyncIteratorToScanTarget(&iter));
   return true;
 }
 
@@ -980,7 +981,7 @@ Result<bool> HybridScanChoices::AdvanceToNextRow(
   return true;
 }
 
-Status HybridScanChoices::UpdateUpperBound(IntentAwareIterator* iter) {
+Status HybridScanChoices::SyncIteratorToScanTarget(IntentAwareIterator* iter) {
   if (finished_) {
     return Status::OK();
   }
@@ -998,8 +999,14 @@ Status HybridScanChoices::UpdateUpperBound(IntentAwareIterator* iter) {
              scan_target_.num_columns(), num_bloom_filter_cols_));
   auto bloom_filter_key = scan_target_.SliceUpToColumn(num_bloom_filter_cols_ - 1);
 
+  // Bloom filter and upper bound updates are required in the following cases:
+  // 1) It is the first call, so update is required as a part of initialization
+  // 2) scan_target_ was relocated, so all references to it was invalidated.
+  // 3) bloom filter key actually changed.
   auto need_update =
-      !iterator_bound_scope_ || bloom_filter_key != upper_bound_.AsSlice().WithoutSuffix(1);
+      !iterator_bound_scope_ ||
+      bloom_filter_start_ != scan_target_.AsSlice().cdata() ||
+      bloom_filter_key != upper_bound_.AsSlice().WithoutSuffix(1);
 
   VLOG_WITH_FUNC(4)
       << "has iter: " << (iter != nullptr) << ", current_scan_target: "
@@ -1011,6 +1018,7 @@ Status HybridScanChoices::UpdateUpperBound(IntentAwareIterator* iter) {
   }
 
   iter->UpdateFilterKey(scan_target_.AsSlice(), scan_target_.AsSlice());
+  bloom_filter_start_ = scan_target_.AsSlice().cdata();
   upper_bound_.Reset(bloom_filter_key);
   upper_bound_.AppendKeyEntryType(KeyEntryType::kHighest);
   if (iterator_bound_scope_) {

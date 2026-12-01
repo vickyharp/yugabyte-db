@@ -36,9 +36,12 @@
 #include <string>
 
 #include "yb/client/client_fwd.h"
+#include "yb/client/request_id_allocator.h"
 
+#include "yb/common/cdr_metadata.h"
 #include "yb/common/common_fwd.h"
 #include "yb/common/common_types.pb.h"
+#include "yb/common/origination_info.h"
 #include "yb/common/pgsql_protocol.pb.h"
 #include "yb/common/pgsql_protocol.messages.h"
 
@@ -118,8 +121,6 @@ class YBOperation {
     return !read_only() || isolation_level == IsolationLevel::SERIALIZABLE_ISOLATION;
   }
 
-  virtual void SetHashCode(uint16_t hash_code) = 0;
-
   const scoped_refptr<internal::RemoteTablet>& tablet() const {
     return tablet_;
   }
@@ -129,16 +130,16 @@ class YBOperation {
   // Resets tablet, so it will be re-resolved on applying this operation.
   void ResetTablet();
 
-  std::optional<RetryableRequestId> request_id() const {
-    return request_id_;
+  const internal::RequestIdAllocation& retryable_request() const {
+    return retryable_request_;
   }
 
-  void set_request_id(RetryableRequestId id) {
-    request_id_ = id;
+  void set_retryable_request(const internal::RequestIdAllocation& request) {
+    retryable_request_ = request;
   }
 
-  void reset_request_id() {
-    request_id_.reset();
+  void reset_retryable_request() {
+    retryable_request_ = {};
   }
 
   // Returns the partition key of the operation.
@@ -176,9 +177,10 @@ class YBOperation {
 
   std::optional<PartitionListVersion> partition_list_version_;
 
-  // Persist retryable request ID across internal retries within the same YBSession
-  // to prevent duplicate writes due to internal retries.
-  std::optional<RetryableRequestId> request_id_;
+  // The retryable request the op was sent with, kept across the internal retries of the session,
+  // so that a retry is sent with the same id and the server rejects the duplicate. The batcher
+  // that owns the op finishes it.
+  internal::RequestIdAllocation retryable_request_;
 
   DISALLOW_COPY_AND_ASSIGN(YBOperation);
 };
@@ -233,12 +235,9 @@ class YBRedisOp : public YBOperationBase<LWRedisResponsePB> {
 
   virtual size_t space_used_by_request() const = 0;
 
-  uint16_t hash_code() const { return hash_code_; }
+  virtual uint16_t hash_code() const = 0;
 
   virtual std::string_view GetKey() const = 0;
-
- protected:
-  uint16_t hash_code_ = 0;
 };
 
 class YBRedisWriteOp : public YBRedisOp {
@@ -260,8 +259,7 @@ class YBRedisWriteOp : public YBRedisOp {
   bool read_only() const override { return false; }
   bool succeeded() const override { return false; } // TODO(dtxn) implement
 
-  // Set the hash key in the WriteRequestPB.
-  void SetHashCode(uint16_t hash_code) override;
+  uint16_t hash_code() const override;
 
   std::string_view GetKey() const override;
 
@@ -292,8 +290,7 @@ class YBRedisReadOp : public YBRedisOp {
   bool read_only() const override { return true; }
   bool succeeded() const override { return false; } // TODO(dtxn) implement
 
-  // Set the hash key in the ReadRequestPB.
-  void SetHashCode(uint16_t hash_code) override;
+  uint16_t hash_code() const override;
 
   std::string_view GetKey() const override;
 
@@ -344,8 +341,6 @@ class YBqlWriteOp : public YBqlOp {
   std::string ToString() const override;
 
   bool read_only() const override { return false; };
-
-  void SetHashCode(uint16_t hash_code) override;
 
   uint16_t GetHashCode() const;
 
@@ -416,8 +411,6 @@ class YBqlReadOp : public YBqlOp {
   std::string ToString() const override;
 
   bool read_only() const override { return true; };
-
-  void SetHashCode(uint16_t hash_code) override;
 
   // Returns the partition key of the read request if it exists.
   // Also sets the hash_code and max_hash_code in the request.
@@ -508,8 +501,6 @@ class YBPgsqlWriteOp : public YBPgsqlOpSidecarBase {
 
   bool read_only() const override { return false; };
 
-  void SetHashCode(uint16_t hash_code) override;
-
   void set_is_single_row_txn(bool is_single_row_txn) {
     is_single_row_txn_ = is_single_row_txn;
   }
@@ -517,8 +508,11 @@ class YBPgsqlWriteOp : public YBPgsqlOpSidecarBase {
   const HybridTime& write_time() const { return write_time_; }
   void SetWriteTime(const HybridTime& value) { write_time_ = value; }
 
-  uint32_t XreplOriginId() const { return xrepl_origin_id_; }
-  void SetXreplOriginId(uint32_t value) { xrepl_origin_id_ = value; }
+  const CdrMetadata& cdr_metadata() const { return cdr_metadata_; }
+  void SetCdrMetadata(const CdrMetadata& value) { cdr_metadata_ = value; }
+
+  const OriginationInfo& origination_info() const { return origination_info_; }
+  void SetOriginationInfo(const OriginationInfo& value) { origination_info_ = value; }
 
   Status GetPartitionKey(std::string* partition_key) const override;
 
@@ -541,7 +535,8 @@ class YBPgsqlWriteOp : public YBPgsqlOpSidecarBase {
   // Else could be distributed transaction (or non-transactional) depending on target table type.
   bool is_single_row_txn_ = false;
   HybridTime write_time_;
-  uint32_t xrepl_origin_id_ = 0;
+  CdrMetadata cdr_metadata_;
+  OriginationInfo origination_info_;
 };
 
 class YBPgsqlReadOp : public YBPgsqlOpSidecarBase {
@@ -564,8 +559,6 @@ class YBPgsqlReadOp : public YBPgsqlOpSidecarBase {
 
   bool read_only() const override { return true; };
 
-  void SetHashCode(uint16_t hash_code) override;
-
   YBConsistencyLevel yb_consistency_level() {
     return yb_consistency_level_;
   }
@@ -573,6 +566,9 @@ class YBPgsqlReadOp : public YBPgsqlOpSidecarBase {
   void set_yb_consistency_level(const YBConsistencyLevel yb_consistency_level) {
     yb_consistency_level_ = yb_consistency_level;
   }
+
+  bool force_snapshot_read() const { return force_snapshot_read_; }
+  void set_force_snapshot_read() { force_snapshot_read_ = true; }
 
   std::vector<ColumnSchema> MakeColumnSchemasFromRequest() const;
 
@@ -583,6 +579,10 @@ class YBPgsqlReadOp : public YBPgsqlOpSidecarBase {
 
   Status GetPartitionKey(std::string* partition_key) const override;
 
+  // Table behind request_->index_request(); resolved only when the request is being traced.
+  void set_index_table(const YBTablePtr& table) { index_table_ = table; }
+  const YBTablePtr& index_table() const { return index_table_; }
+
  protected:
   Type type() const override { return PGSQL_READ; }
   OpGroup group() const override;
@@ -591,9 +591,11 @@ class YBPgsqlReadOp : public YBPgsqlOpSidecarBase {
   LWPgsqlReadRequestPB* request_;
   bool own_request_;
   YBConsistencyLevel yb_consistency_level_ = YBConsistencyLevel::STRONG;
+  bool force_snapshot_read_ = false;
   ReadHybridTime used_read_time_;
   // The tablet that served this operation.
   TabletId used_tablet_;
+  YBTablePtr index_table_;
 };
 
 class YBPgsqlLockOp : public YBPgsqlOp {
@@ -603,7 +605,6 @@ class YBPgsqlLockOp : public YBPgsqlOp {
   bool read_only() const override { return false; };
   std::string ToString() const override;
 
-  void SetHashCode(uint16_t hash_code) override;
   Status GetPartitionKey(std::string* partition_key) const override;
 
   LWPgsqlLockRequestPB* mutable_request() { return &request_; }
@@ -637,7 +638,7 @@ class YBNoOp {
 
 Status InitPartitionKey(
     const Schema& schema, const dockv::PartitionSchema& partition_schema,
-    const TablePartitionList& partitions, LWPgsqlReadRequestPB* request);
+    LWPgsqlReadRequestPB* request);
 
 Status InitPartitionKey(
     const Schema& schema, const dockv::PartitionSchema& partition_schema,
@@ -656,16 +657,5 @@ Status GetRangePartitionBounds(
     dockv::KeyEntryValues* upper_bound);
 
 bool IsTolerantToPartitionsChange(const YBOperation& op);
-
-Result<const PartitionKey&> TEST_FindPartitionKeyByUpperBound(
-    const TablePartitionList& partitions, const PgsqlReadRequestPB& request);
-
-template <typename Req>
-inline bool AreBoundsHashCode(const Req& request) {
-  return (request.has_lower_bound() &&
-          dockv::PartitionSchema::IsValidHashPartitionKeyBound(request.lower_bound().key())) ||
-         (request.has_upper_bound() &&
-          dockv::PartitionSchema::IsValidHashPartitionKeyBound(request.upper_bound().key()));
-}
 
 }  // namespace yb::client

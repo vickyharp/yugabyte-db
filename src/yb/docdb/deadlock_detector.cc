@@ -30,6 +30,8 @@
 #include "yb/rpc/rpc.h"
 #include "yb/rpc/rpc_fwd.h"
 
+#include "yb/server/clock.h"
+
 #include "yb/tserver/tserver_service.pb.h"
 
 #include "yb/util/atomic.h"
@@ -43,14 +45,14 @@
 #include "yb/util/shared_lock.h"
 #include "yb/util/status_format.h"
 #include "yb/util/strongly_typed_uuid.h"
+#include "yb/util/sync_point.h"
 #include "yb/util/unique_lock.h"
 #include "yb/util/yb_pg_errcodes.h"
 
 using namespace std::literals;
 using namespace std::placeholders;
 
-DEFINE_UNKNOWN_int32(
-    clear_active_probes_older_than_seconds, 60,
+DEFINE_UNKNOWN_int32(clear_active_probes_older_than_seconds, 60,
     "Interval with which to clear active probes tracked at a deadlock detector. This ensures that "
     "the memory used to track both created and forwarded probes does not grow unbounded. If this "
     "is too low, we may remove entries too aggressively and end up failing to report deadlocks.");
@@ -241,12 +243,12 @@ class LocalProbeProcessor : public std::enable_shared_from_this<LocalProbeProces
     auto& blocker_id = info.blocker_txn_info.id;
     auto& blocker_status_tablet = info.blocker_txn_info.status_tablet;
     auto& blocking_subtxn_set = info.blocker_txn_info.blocking_subtxn_set;
-    handles_.push_back(rpcs_->Prepare());
-    auto handle = handles_.back();
+    auto handle = rpcs_->Prepare();
     if (handle == rpcs_->InvalidHandle()) {
       LOG_WITH_PREFIX_AND_FUNC(WARNING) << "Shutting down. Cannot send probe.";
       return;
     }
+    handles_.push_back(handle);
 
     tserver::ProbeTransactionDeadlockRequestPB req;
     req.set_detector_id(origin_detector_id_.data(), origin_detector_id_.size());
@@ -1154,6 +1156,10 @@ class DeadlockDetector::Impl : public std::enable_shared_from_this<DeadlockDetec
     auto local_processor = std::make_shared<LocalProbeProcessor>(
         log_prefix_, detector_id, probe_num, req.min_probe_num(), probe_origin_txn_id, &rpcs_,
         &client(), nullptr /* probe_latency */);
+
+    TEST_SYNC_POINT_CALLBACK(
+        "DeadlockDetector::GetProbesToForward:BeforeAddBlockers",
+        const_cast<TabletId*>(&status_tablet_));
 
     for (const auto& blockers : blockers_per_ts) {
       local_processor->CaptureSharedBlockingDataPtr(blockers);

@@ -585,6 +585,16 @@ typedef struct ResultRelInfo
 	 * currently supported only for the DO NOTHING clause.
 	 */
 	bool		ri_ybUseIndexOnlyScanForIocRead;
+
+	/*
+	 * YB: should INSERT ON CONFLICT resolution be pushed to DocDB for this
+	 * execution? This combines plan-time eligibility with the current
+	 * pushdown GUC setting for the ON CONFLICT action.
+	 */
+	bool		ri_ybUseIocPushdown;
+
+	bool		ri_ybUpsertModeChecked; /* YbCanUseUpsertMode() has run */
+	bool		ri_ybUpsertModeAllowed; /* YbCanUseUpsertMode() result */
 } ResultRelInfo;
 
 /*
@@ -772,6 +782,11 @@ typedef struct EState
 	 * FK relation. Used by YBCBuildYBTupleIdDescriptor().
 	 */
 	List	   *yb_es_pk_proutes;
+
+	/* YB: Indicates that execution state allows nodes to apply read ahead optimization (if any) */
+	bool yb_read_ahead_allowed;
+
+	bool		yb_dist_trace_has_node_spans;
 } EState;
 
 /*
@@ -1213,6 +1228,12 @@ typedef struct PlanState
 	bool		outeropsset;
 	bool		inneropsset;
 	bool		resultopsset;
+
+	/*
+	 * YB : handle to this node's live span; kept across calls so scope can be
+	 * pushed/popped per call - one span per node, not per tuple
+	 */
+	YbcOtelNodeSpan yb_dist_trace_node_span;
 } PlanState;
 
 /* ----------------
@@ -1427,8 +1448,14 @@ typedef struct ModifyTableState
 	double		mt_merge_deleted;
 
 	/* YB specific attributes. */
-	bool		yb_fetch_target_tuple;	/* Perform initial scan to populate
-										 * the ybctid. */
+
+	/*
+	 * YB: Skip the initial scan that fetches the target tuple and its
+	 * ybctid.  Set only for single-row UPDATE/DELETE plans on YB relations,
+	 * so false (the makeNode default) is the safe state.
+	 */
+	bool		yb_skip_fetch_target_tuple;
+
 	/*
 	 * YB: If enabled, execution seeks to optimize secondary index updates,
 	 * constraint checks etc. This field is set to false for single row txns.
@@ -1448,6 +1475,23 @@ typedef struct ModifyTableState
 	 * the ModifyTable plan.
 	 */
 	struct YbInsertOnConflictBatchState *yb_ioc_state;
+
+	/*
+	 * YB: true if this INSERT uses upsert mode (yb_enable_upsert_mode).  Set
+	 * at executor startup instead of in the plan, because a cached plan is
+	 * reused after the setting changes.
+	 */
+	bool		yb_use_upsert_mode;
+
+	/*
+	 * YB: INSERT ON CONFLICT read batch size for this statement, taken from
+	 * yb_insert_on_conflict_read_batch_size at executor startup; 0 means no
+	 * read batching.  The setting can change while the statement runs (for
+	 * example, set_config() in an expression), so the batch arrays, the
+	 * full-batch check, and each partition's batching decision use this saved
+	 * value.
+	 */
+	int			yb_ioc_batch_size;
 } ModifyTableState;
 
 /* ----------------
@@ -1621,6 +1665,7 @@ typedef struct YbSeqScanState
 	Size		pscan_len;		/* size of parallel heap scan descriptor */
 	List	   *aggrefs;		/* aggregate pushdown information */
 	struct YBParallelPartitionKeysData *pscan;	/* parallel scan data */
+	MemoryContext pushdown_cxt;	/* see YbInstantiateScanPushdownExprs */
 } YbSeqScanState;
 
 /* ----------------
@@ -1726,6 +1771,7 @@ typedef struct IndexScanState
 	/* YB specific attributes. */
 	bool		yb_iss_might_recheck;
 	List	   *yb_iss_aggrefs;
+	MemoryContext yb_iss_pushdown_cxt;	/* see YbInstantiateScanPushdownExprs */
 } IndexScanState;
 
 /* ----------------
@@ -1780,6 +1826,7 @@ typedef struct IndexOnlyScanState
 	int			yb_ioss_num_decoded_pk_cols;		/* number of decoded PK columns */
 	AttrNumber *yb_ioss_decoded_pk_base_attnums;	/* base table attnums */
 	Oid		   *yb_ioss_decoded_pk_typids;			/* column type OIDs */
+	MemoryContext yb_ioss_pushdown_cxt;	/* see YbInstantiateScanPushdownExprs */
 } IndexOnlyScanState;
 
 /* ----------------
@@ -1845,6 +1892,7 @@ typedef struct YbBitmapIndexScanState
 	Relation	biss_RelationDesc;
 	struct IndexScanDescData *biss_ScanDesc;
 	bool		biss_might_recheck;
+	MemoryContext biss_pushdown_cxt;	/* see YbInstantiateScanPushdownExprs */
 } YbBitmapIndexScanState;
 
 /* ----------------
@@ -1971,6 +2019,7 @@ typedef struct YbBitmapTableScanState
 	size_t		average_ybctid_bytes;
 	int			skipped_tuples;
 	List	   *aggrefs;		/* aggregate pushdown information */
+	MemoryContext pushdown_cxt;	/* see YbInstantiateScanPushdownExprs */
 } YbBitmapTableScanState;
 
 /* ----------------
@@ -1994,6 +2043,7 @@ typedef struct TidScanState
 	ItemPointerData *tss_TidList;
 	HeapTupleData tss_htup;
 	List	   *yb_tss_aggrefs;
+	MemoryContext yb_tss_pushdown_cxt;	/* see YbInstantiateScanPushdownExprs */
 } TidScanState;
 
 /* ----------------
@@ -2309,9 +2359,9 @@ typedef struct YbBatchedNestLoopState
 
 	bool		is_first_batch_done;
 	int			batch_size;
+	int			first_batch_size;	/* LIMIT-trimmed first batch, 0 = full */
 
-	bool		bnl_needs_sorting;
-	bool		bnl_is_sorted;
+	bool		bnl_is_sorted;	/* current batch sorted, rows being returned */
 	Tuplesortstate *bnl_tuple_sort;
 	int64		bound;
 
@@ -2335,6 +2385,8 @@ typedef struct YbBatchedNestLoopState
 	FmgrInfo   *innerHashFunctions;
 	int			numLookupAttrs;
 	AttrNumber *innerAttrs;
+	ExprState **innerKeyExprs;	/* per key: inner expression, or NULL when the
+								 * key is the inner column innerAttrs[i] */
 	ExprState  *ht_lookup_fn;
 
 	/* Function pointers to local join methods */
@@ -3038,6 +3090,21 @@ typedef struct SetOpState
 	TupleHashIterator hashiter; /* for iterating through hash table */
 } SetOpState;
 
+typedef struct YbLockRowsStateInfo {
+	bool are_row_marks_for_yb_rels;	/* lr_arowMarks relates to YB * relations */
+	TupleTableSlot *result_slot;	/* Slot returned to callers.
+									   In the same format as slot returned by the outer plan */
+	TupleTableSlot *minimal_tuple_slot;	/* Intermediate slot for tuplestore retrieval */
+	Tuplestorestate *buffered_slots;
+	uint16_t buffered_slots_capacity;
+	uint16_t buffered_slot_index;
+	YbcIsExplicitlyLockedRowSkippedCheckHandleOptional *check_handles;
+	bool bounded;
+	uint64_t bound;
+	uint64_t rows_fetched;
+	bool end_reached;
+} YbLockRowsStateInfo;
+
 /* ----------------
  *	 LockRowsState information
  *
@@ -3050,8 +3117,7 @@ typedef struct LockRowsState
 	List	   *lr_arowMarks;	/* List of ExecAuxRowMarks */
 	EPQState	lr_epqstate;	/* for evaluating EvalPlanQual rechecks */
 
-	bool		yb_are_row_marks_for_yb_rels;	/* lr_arowMarks relates to YB
-												 * relations */
+	YbLockRowsStateInfo yb_info;
 } LockRowsState;
 
 /* ----------------
@@ -3099,7 +3165,7 @@ typedef struct LimitState
  *	 YbInsertOnConflictBatchState information
  *
  *		INSERT ... ON CONFLICT read batching state for Yugabyte relations.  The
- *		batch size is taken from GUC yb_insert_on_conflict_read_batch_size.
+ *		batch size is ModifyTableState.yb_ioc_batch_size.
  * ----------------
  */
 typedef struct YbInsertOnConflictBatchState

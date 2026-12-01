@@ -11,6 +11,8 @@ menu:
     parent: back-up-restore-universes
     identifier: configure-backup-storage
     weight: 10
+rightNav:
+  hideH4: true
 type: docs
 ---
 
@@ -21,6 +23,10 @@ Depending on your environment, you can save your YugabyteDB universe data to a v
 ## Amazon S3
 
 You can configure AWS S3 and S3-compatible storage as your backup target.
+
+{{< note title="Not for OCI Object Storage" >}}
+Do not use this Amazon S3 configuration for Oracle Cloud Infrastructure Object Storage. Create an [Oracle Cloud](#oracle-cloud-infrastructure) storage configuration instead.
+{{< /note >}}
 
 ### Prerequisites
 
@@ -149,54 +155,15 @@ To create a GCP backup configuration, do the following:
 
 1. Click **Save**.
 
-## Network File System
-
-You can configure Network File System (NFS) as your backup target, as follows:
-
-1. Navigate to **Integrations > Backup > Network File System**.
-
-1. Click **Create NFS Backup** to access the configuration form shown in the following illustration:
-
-    ![NFS Configuration](/images/yp/cloud-provider-configuration-backup-nfs.png)
-
-1. Use the **Configuration Name** field to provide a meaningful name for your storage configuration.
-
-1. Complete the **NFS Storage Path** field by entering `/backup` or another directory that provides read, write, and access permissions to the SSH user of the YugabyteDB Anywhere instance.
-
-1. Click **Save**.
-
-{{< warning title="Prevent back up failure due to NFS unmount on cloud VM restart" >}}
-To avoid potential backup and restore errors, add the NFS mount to `/etc/fstab` on the nodes of universes using the backup configuration. When a cloud VM is restarted, the NFS mount may get unmounted if its entry is not in `/etc/fstab`. This can lead to backup failures, and errors during [backup](../back-up-universe-data/) or [restore](../restore-universe-data/).
-{{< /warning >}}
-
 ## Azure Storage
 
 You can configure Azure as your backup target.
 
-### Configure storage on Azure
+### Prerequisites
 
-1. Create a storage account in Azure, as follows:
-
-    - Navigate to **Portal > Storage Account** and click **Add** (+).
-    - Complete the mandatory fields, such as **Resource group**, **Storage account name**, and **Location**, as per the following illustration:
-
-        ![Azure storage account creation](/images/yp/cloud-provider-configuration-backup-azure-account.png)
-
-1. Create a blob container, as follows:
-
-    - Open the storage account (for example, **storagetestazure**, as shown in the following illustration).
-    - Navigate to **Blob service > Containers > + Container** and then click **Create**.
-
-        ![Azure blob container creation](/images/yp/cloud-provider-configuration-backup-azure-blob-container.png)
-
-1. Generate an SAS Token, as follows:
-
-    - Navigate to **Storage account > Shared access signature**, as shown in the following illustration. (Note that you must generate the SAS Token on the Storage Account, not the Container. Generating the SAS Token on the container will prevent the configuration from being applied.)
-    - Under **Allowed resource types**, select **Container** and **Object**.
-    - Under **Allowed permissions**, select all options as shown.
-    - Click **Generate SAS and connection string** and copy the SAS token.
-
-        ![Azure Shared Access Signature page](/images/yp/cloud-provider-configuration-backup-azure-generate-token.png)
+- Azure storage account.
+- [Blob container](https://learn.microsoft.com/en-us/azure/storage/blobs/storage-quickstart-blobs-portal#create-a-container).
+- [SAS Token](https://learn.microsoft.com/en-us/azure/storage/common/storage-sas-overview?toc=/azure/storage/blobs/toc.json&bc=/azure/storage/blobs/breadcrumb/toc.json) or [Managed identity (IAM)](#azure-managed-identity-authentication).
 
 ### Create an Azure storage configuration
 
@@ -210,9 +177,7 @@ In YugabyteDB Anywhere:
 
 1. Use the **Configuration Name** field to provide a meaningful name for your storage configuration.
 
-1. Enter the **Container URL** of the container you created. You can obtain the container URL in Azure by navigating to **Container > Properties**, as shown in the following illustration:
-
-    ![Azure container properties](/images/yp/cloud-provider-configuration-backup-azure-container-properties.png)
+1. Enter the **Container URL** of the container you created. You can obtain the container URL in Azure by navigating to **Container > Properties**.
 
 1. Provide the **SAS Token** you generated. You can copy the SAS Token directly from **Shared access signature** page in Azure.
 
@@ -220,7 +185,7 @@ In YugabyteDB Anywhere:
 
 ### Azure Managed Identity authentication
 
-{{<tags/feature/ea idea="986">}}YugabyteDB Anywhere supports Azure Managed Identity (IAM) authentication for backup storage configurations, providing an alternative to SAS tokens.
+{{<tags/feature/ea idea="986">}}YugabyteDB Anywhere supports Azure Managed Identity (IAM) authentication for backup storage configurations, providing an alternative to SAS tokens. (Available in v2025.2.1.0 and later.)
 
 Note that this feature is currently supported only for VM-based universes and via API.
 
@@ -236,18 +201,13 @@ Before configuring Azure IAM authentication, ensure the following:
 
 - **YugabyteDB Anywhere VM**. Ensure the YugabyteDB Anywhere VM has _one_ of the following:
 
-  - Managed Identity enabled:
-    - In the Azure Portal, navigate to your YugabyteDB Anywhere VM.
-    - Go to **Identity** in the left menu.
-    - Under **System assigned**, set **Status** to **On** and save.
+  - Managed Identity enabled. YugabyteDB Anywhere supports system- and user-assigned managed identity.
 
-    For detailed steps, see [Configure managed identities on Azure virtual machines](https://learn.microsoft.com/en-us/azure/active-directory/managed-identities-azure-resources/qs-configure-portal-windows-vm) in the Azure documentation.
+    For more information, refer to [Configure managed identities on Azure virtual machines](https://learn.microsoft.com/en-us/azure/active-directory/managed-identities-azure-resources/qs-configure-portal-windows-vm) in the Azure documentation.
 
-  - App registration (Service Principal) configured:
-    - In Azure Portal, navigate to **Azure Active Directory > App registrations**.
-    - Create a new app registration or use an existing one.
-    - Note the **Application (client) ID**, **Directory (tenant) ID**, and create a **Client secret**.
-    - Set the following environment variables on the YugabyteDB Anywhere VM:
+  - App registration (Service Principal) configured.
+
+    Ensure the following environment variables are set on the YugabyteDB Anywhere VM:
 
       ```sh
       AZURE_TENANT_ID=<tenant-id>
@@ -255,13 +215,13 @@ Before configuring Azure IAM authentication, ensure the following:
       AZURE_CLIENT_SECRET=<client-secret>
       ```
 
-    For detailed steps, see [Register a Microsoft Entra app and create a service principal](https://learn.microsoft.com/en-us/azure/active-directory/develop/howto-create-service-principal-portal) in the Azure documentation.
+    For more information, refer to [Register a Microsoft Entra app and create a service principal](https://learn.microsoft.com/en-us/azure/active-directory/develop/howto-create-service-principal-portal) in the Azure documentation.
 
 - **Database nodes**. Ensure your database nodes are hosted on Azure VMs with one of the following:
 
   - Managed Identity enabled.
 
-    For each database node VM, follow the same steps as for the YugabyteDB Anywhere VM to enable system-assigned managed identity.
+    For each database node VM, enable system- or user-assigned managed identity.
 
     This is the recommended approach as it requires no additional credentials.
 
@@ -275,18 +235,9 @@ Before configuring Azure IAM authentication, ensure the following:
       AZURE_CLIENT_SECRET=<client-secret>
       ```
 
-- **Azure IAM role and permissions**. Assign the **Storage Blob Data Contributor** role (or a stricter role) on the target storage account/container to the Managed Identity or Service Principal:
+- **Azure IAM role and permissions**. Assign the **Storage Blob Data Contributor** role (or a stricter role) on the target storage account/container to the Managed Identity or Service Principal.
 
-  - In Azure Portal, navigate to your **Storage account**.
-  - Go to **Access control (IAM)**.
-  - Click **Add > Add role assignment**.
-  - Select **Storage Blob Data Contributor** role.
-  - Assign access to either:
-    - **Managed Identity**: Select the VM(s) or the system-assigned managed identity.
-    - **Service Principal**: Select the app registration (Service Principal) you created.
-  - Click **Save**.
-
-  For detailed steps, see [Assign Azure roles using the Azure portal](https://learn.microsoft.com/en-us/azure/role-based-access-control/role-assignments-portal) in the Azure documentation.
+  For more information, refer to [Assign Azure roles using the Azure portal](https://learn.microsoft.com/en-us/azure/role-based-access-control/role-assignments-portal) in the Azure documentation.
 
 #### Configure Azure storage with IAM using the API
 
@@ -393,6 +344,162 @@ For multi-region backup configurations with IAM enabled, you do not need to prov
    - No SAS tokens are required for any region when IAM is enabled.
 
 1. Click **Save**. -->
+
+## Oracle Cloud Infrastructure
+
+You can configure OCI Object Storage as your backup target. YugabyteDB Anywhere supports two authentication modes; they are mutually exclusive:
+
+- **S3-compatible credentials**, using a Customer Secret Key and the S3-compatible Object Storage endpoint. Path-style access is always enabled for this mode.
+- **OCI IAM**, using instance principal. The YugabyteDB Anywhere host and all universe nodes must belong to a dynamic group with object-storage access.
+
+Do not use an OCI API signing key (User OCID, fingerprint, and PEM) as static storage credentials. Those fields apply to the [OCI provider](../../configure-yugabyte-platform/oci/) and [OCI KMS](../../security/create-kms-config/oci-kms/), not backup storage. Do not use an [Amazon S3](#amazon-s3) storage configuration for OCI Object Storage.
+
+### Prerequisites
+
+- An Object Storage bucket in the compartment you will use for backups.
+- For S3-compatible mode, a Customer Secret Key (Access Key and Secret) for a user that can manage objects in the bucket. In the OCI Console, create the key under **Identity > Users > Customer Secret Keys**. See [Customer Secret Keys](https://docs.oracle.com/en-us/iaas/Content/Identity/Tasks/managingcredentials.htm#create-secret-key) in the OCI documentation.
+- For IAM mode, instance principal on the YugabyteDB Anywhere host and on every universe node. Refer to [Permissions to back up and restore](../../prepare/cloud-permissions/cloud-permissions-storage/).
+
+The Object Storage namespace is required for IAM mode. When you use a native HTTPS backup location, the namespace must match the `/n/<namespace>/` segment in the URL. In S3-compatible mode the namespace is optional, but if you set it, it must match that segment.
+
+### Create an OCI backup configuration
+
+To configure OCI Object Storage, do the following:
+
+1. Navigate to **Integrations > Backup > Oracle Cloud**.
+
+1. Click **Create OCI Backup**.
+
+1. Use the **Configuration Name** field to provide a meaningful name for your storage configuration.
+
+1. In the **Backup Location** field, enter the bucket in one of the following forms:
+
+    - S3-compatible: `s3://<bucket>[/<path>]`
+    - Native HTTPS: `https://objectstorage.<region>.oraclecloud.com/n/<namespace>/b/<bucket>[/<path>]`
+
+    Native HTTPS also works on government (`objectstorage.<region>.oraclegovcloud.com`) and dedicated (`objectstorage.<region>.oci.customer-oci.com`) realms. An `s3://` location with IAM still uses the public OC1 endpoint (`objectstorage.<region>.oraclecloud.com`).
+
+    Do not use `/o/<object>` paths. Do not use Pre-Authenticated Request (PAR) URLs; a location that contains `/p/<token>/` is parsed, but the token is ignored.
+
+1. In the **OCI Region** field, enter the region of the bucket (for example, `us-sanjose-1`). For S3-compatible credentials this is also used as the signing region.
+
+1. Enable **Use OCI IAM** to authenticate with instance principal instead of a Customer Secret Key.
+
+1. If **Use OCI IAM** is enabled, enter the **OCI Namespace**.
+
+1. If **Use OCI IAM** is disabled, enter values for the **Access Key**, **Access Secret**, and **S3 Host Base** fields.
+
+    The S3 Host Base is the S3-compatible endpoint, in the form `<namespace>.compat.objectstorage.<region>.oraclecloud.com`. Path-style access is required and is applied automatically for OCI.
+
+1. Click **Save**.
+
+### Multi-region backup configuration (API)
+
+Currently, you can only configure multi-region OCI storage using the [YugabyteDB Anywhere API](../../anywhere-automation/anywhere-api/). Each `REGION_LOCATIONS` entry must include `LOCATION` and `REGION`. `REGION` is the universe placement region. For S3-compatible mode, each region location must also include `OCI_S3_HOST_BASE`.
+
+To create a storage configuration for multiple OCI regions with IAM:
+
+```bash
+curl -X POST \
+  'https://<yba-ip>/api/v1/customers/<customer-uuid>/configs' \
+  -H 'Content-Type: application/json' \
+  -H 'X-AUTH-YW-API-TOKEN: <api-token>' \
+  -d '{
+    "configName": "oci-multi-region-iam",
+    "type": "STORAGE",
+    "name": "OCI",
+    "data": {
+      "BACKUP_LOCATION": "https://objectstorage.us-sanjose-1.oraclecloud.com/n/mytenancy/b/backup-sjc",
+      "OCI_REGION": "us-sanjose-1",
+      "OCI_NAMESPACE": "mytenancy",
+      "USE_OCI_IAM": true,
+      "REGION_LOCATIONS": [
+        {
+          "REGION": "us-sanjose-1",
+          "LOCATION": "https://objectstorage.us-sanjose-1.oraclecloud.com/n/mytenancy/b/backup-sjc"
+        },
+        {
+          "REGION": "us-ashburn-1",
+          "LOCATION": "https://objectstorage.us-ashburn-1.oraclecloud.com/n/mytenancy/b/backup-iad"
+        }
+      ]
+    }
+  }'
+```
+
+To create a storage configuration for multiple OCI regions with S3-compatible credentials:
+
+```bash
+curl -X POST \
+  'https://<yba-ip>/api/v1/customers/<customer-uuid>/configs' \
+  -H 'Content-Type: application/json' \
+  -H 'X-AUTH-YW-API-TOKEN: <api-token>' \
+  -d '{
+    "configName": "oci-multi-region-s3",
+    "type": "STORAGE",
+    "name": "OCI",
+    "data": {
+      "BACKUP_LOCATION": "s3://backup-sjc",
+      "OCI_REGION": "us-sanjose-1",
+      "OCI_S3_ACCESS_KEY_ID": "<access-key>",
+      "OCI_S3_SECRET_ACCESS_KEY": "<secret-key>",
+      "OCI_S3_HOST_BASE": "mytenancy.compat.objectstorage.us-sanjose-1.oraclecloud.com",
+      "USE_OCI_IAM": false,
+      "REGION_LOCATIONS": [
+        {
+          "REGION": "us-sanjose-1",
+          "LOCATION": "s3://backup-sjc",
+          "OCI_S3_HOST_BASE": "mytenancy.compat.objectstorage.us-sanjose-1.oraclecloud.com"
+        },
+        {
+          "REGION": "us-ashburn-1",
+          "LOCATION": "s3://backup-iad",
+          "OCI_S3_HOST_BASE": "mytenancy.compat.objectstorage.us-ashburn-1.oraclecloud.com"
+        }
+      ]
+    }
+  }'
+```
+
+Use the following configuration parameters:
+
+| Parameter | Description |
+| :--- | :--- |
+| `configName` | A meaningful name for your storage configuration. |
+| `type` | Must be `"STORAGE"`. |
+| `name` | Must be `"OCI"`. |
+| `data.BACKUP_LOCATION` | The default bucket in `s3://<bucket>[/<path>]` or native HTTPS form. |
+| `data.OCI_REGION` | Region of the default bucket (signing region for S3-compatible mode). |
+| `data.USE_OCI_IAM` | Set to `true` for instance principal. When `true`, do not include Customer Secret Key fields. |
+| `data.OCI_NAMESPACE` | Required when `USE_OCI_IAM` is `true`. |
+| `data.OCI_S3_ACCESS_KEY_ID`, `data.OCI_S3_SECRET_ACCESS_KEY`, `data.OCI_S3_HOST_BASE` | Required when `USE_OCI_IAM` is `false`. |
+| `data.REGION_LOCATIONS` | Optional. Array of region-specific locations. Each entry contains `REGION` (universe placement region) and `LOCATION`. For S3-compatible mode, each entry must also include `OCI_S3_HOST_BASE`. |
+
+{{< note title="Mutually exclusive authentication" >}}
+You cannot use both Customer Secret Keys and OCI IAM in the same configuration. When `USE_OCI_IAM` is `true`, do not include `OCI_S3_ACCESS_KEY_ID`, `OCI_S3_SECRET_ACCESS_KEY`, or `OCI_S3_HOST_BASE`.
+{{< /note >}}
+
+For more information on the S3-compatible API, see [Amazon S3 Compatibility API](https://docs.oracle.com/en-us/iaas/Content/Object/Tasks/s3compatibleapi.htm) in the OCI documentation.
+
+## Network File System
+
+You can configure Network File System (NFS) as your backup target, as follows:
+
+1. Navigate to **Integrations > Backup > Network File System**.
+
+1. Click **Create NFS Backup** to access the configuration form shown in the following illustration:
+
+    ![NFS Configuration](/images/yp/cloud-provider-configuration-backup-nfs.png)
+
+1. Use the **Configuration Name** field to provide a meaningful name for your storage configuration.
+
+1. Complete the **NFS Storage Path** field by entering `/backup` or another directory that provides read, write, and access permissions to the SSH user of the YugabyteDB Anywhere instance.
+
+1. Click **Save**.
+
+{{< warning title="Prevent back up failure due to NFS unmount on cloud VM restart" >}}
+To avoid potential backup and restore errors, add the NFS mount to `/etc/fstab` on the nodes of universes using the backup configuration. When a cloud VM is restarted, the NFS mount may get unmounted if its entry is not in `/etc/fstab`. This can lead to backup failures, and errors during [backup](../back-up-universe-data/) or [restore](../restore-universe-data/).
+{{< /warning >}}
 
 ## Local storage
 

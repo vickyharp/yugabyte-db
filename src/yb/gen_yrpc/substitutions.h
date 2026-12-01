@@ -20,7 +20,7 @@
 
 #include "yb/rpc/lightweight_message.pb.h"
 
-#include "yb/util/status.h"
+#include "yb/util/status_fwd.h"
 
 namespace yb {
 namespace gen_yrpc {
@@ -45,6 +45,10 @@ class FileSubstitutions {
 
   std::string forward() const {
     return path_no_extension_ + ".fwd";
+  }
+
+  std::string trace() const {
+    return path_no_extension_ + ".trace";
   }
 
  private:

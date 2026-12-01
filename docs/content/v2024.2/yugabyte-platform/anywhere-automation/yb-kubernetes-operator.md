@@ -22,7 +22,7 @@ The Operator establishes `ybuniverse` as a Custom Resource (CR) in Kubernetes, a
 
 ## YugabyteDB Kubernetes Operator CRDs
 
-The Yugabyte Operator provides additional Custom Resource Definitions (CRDs) to manage the day 2 operations of a YBA universe, including the following:
+The YugabyteDB Operator provides additional Custom Resource Definitions (CRDs) to manage the day 2 operations of a YBA universe, including the following:
 
 - Release CRD - run multiple releases of YugabyteDB and upgrade the software in a YBA universe
 - Support Bundle CRD - collect logs when a universe fails
@@ -168,7 +168,7 @@ For information on installing YBA and creating universes using the YugabyteDB Ku
 Use the following CRD to create a universe using the `kubectl apply` command:
 
 ```sh
-kubectl apply universedemo.yaml -n yb-platform
+kubectl apply -f universedemo.yaml -n yb-platform
 ```
 
 ```yaml
@@ -213,7 +213,7 @@ Any modifications to the universe can be done by modifying the CRD using `kubect
 Use the release CRD to add a different software release of YugabyteDB:
 
 ```sh
-kubectl apply updaterelease.yaml -n yb-platform
+kubectl apply -f updaterelease.yaml -n yb-platform
 ```
 
 ```yaml
@@ -229,7 +229,7 @@ spec:
       http:
         paths:
           helmChart: "https://charts.yugabyte.com/yugabyte-2.20.1.tgz"
-          x86_64: "https://downloads.yugabyte.com/releases/2.20.1.3/yugabyte-2.20.1.3-b3-linux-x86_64.tar.gz"
+          x86_64: "https://software.yugabyte.com/releases/2.20.1.3/yugabyte-2.20.1.3-b3-linux-x86_64.tar.gz"
 ```
 
 ### Backup and restore
@@ -237,7 +237,7 @@ spec:
 Specify a storage configuration CRD to configure backup storage, and perform backup and restore of your YBA universes as per the following example:
 
 ```sh
-kubectl apply backuprestore.yaml -n yb-platform
+kubectl apply -f backuprestore.yaml -n yb-platform
 ```
 
 ```yaml
@@ -272,7 +272,7 @@ spec:
   actionType: RESTORE
   universe:  <name of universe>
   backup: <name of backup to restore>
-  keyspace: <keyspace overide>
+  keyspace: <keyspace override>
 ```
 
 ### Support bundle
@@ -280,7 +280,7 @@ spec:
 Use the following CRD to create a [support bundle](../../troubleshoot/universe-issues/#use-support-bundles):
 
 ```sh
-kubectl apply supportbundle.yaml -n yb-platform
+kubectl apply -f supportbundle.yaml -n yb-platform
 ```
 
 ```yaml

@@ -97,6 +97,10 @@ set_vars_for_cxx_test() {
   if [[ -n $cxx_test_name ]]; then
     make_targets+=( "$cxx_test_name" )
   fi
+  if [[ -n $cxx_benchmark_name ]]; then
+    set_cxx_benchmark_program_name
+    make_targets+=( "$cxx_benchmark_program_name" )
+  fi
 
   # This is necessary to avoid failures if we are just building one test.
   test_existence_check=false
@@ -144,9 +148,6 @@ print_report() {
       print_report_line "%s" "Build architecture" "${YB_TARGET_ARCH}"
       print_report_line "%s" "Build directory" "${BUILD_ROOT:-undefined}"
       print_report_line "%s" "Third-party dir" "${YB_THIRDPARTY_DIR:-undefined}"
-      if using_linuxbrew; then
-        print_report_line "%s" "Linuxbrew dir" "${YB_LINUXBREW_DIR:-undefined}"
-      fi
 
       set +u
       local make_targets_str="${make_targets[*]}"
@@ -158,6 +159,7 @@ print_report() {
       report_time "C++ compilation"                     make
       report_time "Java compilation"                    java_build
       report_time "C++ (one test program)"              cxx_test
+      report_time "C++ (one benchmark program)"         cxx_benchmark
       report_time "ctest (multiple C++ test programs)"  ctest
       report_time "Collecting Java tests"               collect_java_tests
       report_time "Java tests"                          java_tests
@@ -194,9 +196,6 @@ build_root: "$BUILD_ROOT"
 compiler_type: "$YB_COMPILER_TYPE"
 thirdparty_dir: "${YB_THIRDPARTY_DIR:-$YB_SRC_ROOT/thirdparty}"
 EOT
-    if using_linuxbrew; then
-      echo "linuxbrew_dir: \"${YB_LINUXBREW_DIR:-}\"" >>"$build_descriptor_path"
-    fi
     log "Created a build descriptor file at '$build_descriptor_path'"
   fi
 }
@@ -494,6 +493,53 @@ run_cxx_test() {
   fi
 }
 
+# Sets cxx_benchmark_program_name, the program --cxx-benchmark builds and runs. In an LTO build
+# that is <name>-lto, the statically linked, whole-program-optimized variant ADD_YB_BENCHMARK adds
+# next to each benchmark (it is not part of the default build, so it has to be requested by name).
+# With --skip-final-lto-link that target does not exist, so the dynamically linked program is used.
+set_cxx_benchmark_program_name() {
+  cxx_benchmark_program_name=$cxx_benchmark_name
+  if [[ ${YB_LINKING_TYPE:-dynamic} == *-lto && ${YB_SKIP_FINAL_LTO_LINK:-0} != "1" ]]; then
+    cxx_benchmark_program_name+="-lto"
+  fi
+}
+
+run_cxx_benchmark() {
+  set_cxx_benchmark_program_name
+  # ADD_YB_BENCHMARK puts each benchmark in a benchmarks-<dir> directory of the build root.
+  local benchmark_paths=( "$BUILD_ROOT"/benchmarks-*/"$cxx_benchmark_program_name" )
+  if [[ ! -x ${benchmark_paths[0]} ]]; then
+    fatal "Could not find benchmark program '$cxx_benchmark_program_name' in" \
+          "$BUILD_ROOT/benchmarks-*. Only programs added with ADD_YB_BENCHMARK are placed there."
+  fi
+  # In a prof_gen (PGO-instrumented) build, collect the profile under the build root instead of
+  # the current directory, in a subdirectory named after the instrumentation type (ir or csir), and
+  # show how to merge it for a later --pgo-data-path build. %m keeps the executable and each
+  # instrumented shared library in their own raw file, as clang's default pattern does; previous
+  # raw files of this benchmark are removed so the merge sees one run.
+  local pgo_profile_dir=""
+  if [[ $build_type == "prof_gen" ]]; then
+    pgo_profile_dir=$BUILD_ROOT/pgo-profiles/$pgo_instrument_type
+    mkdir -p "$pgo_profile_dir"
+    rm -f "$pgo_profile_dir/$cxx_benchmark_name"-*.profraw
+  fi
+  (
+    set_sanitizer_runtime_options
+    if [[ -n $pgo_profile_dir ]]; then
+      export LLVM_PROFILE_FILE=$pgo_profile_dir/$cxx_benchmark_name-%p-%m.profraw
+    fi
+    set +u  # "set -u" fails on an empty benchmark_args with bash < 4.4 (macOS /bin/bash).
+    set -x
+    "${benchmark_paths[0]}" "${benchmark_args[@]}"
+  )
+  if [[ -n $pgo_profile_dir ]]; then
+    log "PGO profile written to $pgo_profile_dir. To merge it for a --pgo-data-path build:"
+    log "  ${YB_LLVM_TOOLCHAIN_DIR:-<llvm toolchain>}/bin/llvm-profdata merge" \
+        "-o $pgo_profile_dir/$cxx_benchmark_name.profdata" \
+        "$pgo_profile_dir/$cxx_benchmark_name-*.profraw"
+  fi
+}
+
 register_file_to_rebuild() {
   expect_num_args 1 "$@"
   local file_name=${1%.o}
@@ -647,6 +693,13 @@ parse_yb_build_cmd_line "${original_args[@]}"
 # Finished parsing command-line arguments, post-processing them.
 # -------------------------------------------------------------------------------------------------
 
+# org.yb.yugabyted tests start the cluster with "yugabyted --ui=true", and yugabyted silently
+# starts without the UI when $BUILD_ROOT/gobin/yugabyted-ui is missing, so those tests only fail
+# with a refused connection. Jenkins gets that binary from the package build step.
+if [[ -n ${java_test_name} && ${java_test_name} == org.yb.yugabyted.* ]]; then
+  build_yugabyted_ui=true
+fi
+
 if is_apple_silicon && [[ -z ${YB_TARGET_ARCH:-} ]]; then
   # Use arm64 by default on an Apple Silicon machine.
   YB_TARGET_ARCH=arm64
@@ -745,6 +798,10 @@ if [[ ${should_run_ctest} == "true" ]]; then
   if [[ $run_java_tests == "false" ]]; then
     build_java=false
   fi
+fi
+
+if [[ ${#benchmark_args[@]} -gt 0 && -z $cxx_benchmark_name ]]; then
+  fatal "--benchmark-args is only used with --cxx-benchmark"
 fi
 
 if [[ $num_test_repetitions -lt 1 ]]; then
@@ -951,7 +1008,15 @@ fi
 find_or_download_ysql_snapshots
 activate_virtualenv
 set_pythonpath
+verify_thirdparty_not_stale
 find_or_download_thirdparty
+# Records the use of a downloaded thirdparty version for build-support/clean_old_thirdparty.sh on
+# macOS, where APFS updates access times only on the first read after a change. CI does not run it.
+if is_mac && ! is_jenkins && [[ $YB_THIRDPARTY_DIR == "$LOCAL_THIRDPARTY_DIR_PARENT"/* &&
+      ! -L $YB_THIRDPARTY_DIR ]]; then
+  # umask 0 lets other users update the file once it exists.
+  ( umask 0; touch "$YB_THIRDPARTY_DIR/.last_used" ) 2>/dev/null || true
+fi
 detect_toolchain
 find_make_or_ninja_and_update_cmake_opts
 find_compiler_by_type
@@ -1026,8 +1091,24 @@ if [[ $build_type == "prof_gen" ]]; then
   cmake_opts+=( "-DYB_PGO_INSTRUMENT_TYPE=$pgo_instrument_type" )
 fi
 
+# The profile path lives in CMakeCache.txt once cmake has seen it, and a build root keeps it until a
+# different one is given: later invocations without --pgo-data-path (the release pipeline's initdb
+# step, test runs) must not change how the root is compiled. So re-run cmake only when a different
+# profile is given explicitly, and say so when a cached profile is in effect.
+cached_pgo_data_path=""
+if [[ -f $BUILD_ROOT/CMakeCache.txt ]]; then
+  cached_pgo_data_path=$(sed -n 's/^YB_PGO_DATA_PATH:[A-Z]*=//p' "$BUILD_ROOT/CMakeCache.txt")
+fi
 if [[ $pgo_data_path != "" ]]; then
   cmake_opts+=( "-DYB_PGO_DATA_PATH=$pgo_data_path" )
+  if [[ -n $cached_pgo_data_path && $cached_pgo_data_path != "$pgo_data_path" &&
+        ${force_no_run_cmake} == "false" ]]; then
+    log "PGO profile changed from '${cached_pgo_data_path}' to '${pgo_data_path}', re-running CMake"
+    force_run_cmake=true
+  fi
+elif [[ -n $cached_pgo_data_path ]]; then
+  log "Using the PGO profile recorded in this build root: ${cached_pgo_data_path}" \
+      "(use a different build root, or --clean, to build without it)"
 fi
 
 if [[ $bolt_enabled == "true" ]]; then
@@ -1040,16 +1121,20 @@ if [[ ${build_cxx} == "true" ]]; then
       "(YB_REMOTE_COMPILATION=${YB_REMOTE_COMPILATION:-undefined})"
 fi
 
-add_brew_bin_to_path
-
 create_build_descriptor_file
 
 create_build_root_file
 
 if [[ ${#make_targets[@]} -eq 0 && -n $java_test_name ]]; then
   # Build only a subset of targets when we're only trying to run a Java test.
-  make_targets+=( yb-master yb-tserver gen_auto_flags_json postgres update_ysql_conn_mgr_template
-      update_ysql_migrations )
+  # yugabyted and yb-admin-driven tests run yb-admin/yb-ts-cli; a stale one crashes against
+  # rebuilt protobuf libraries.
+  make_targets+=( yb-master yb-tserver yb-admin yb-ts-cli gen_auto_flags_json postgres
+      initial_sys_catalog_snapshot update_ysql_conn_mgr_template update_ysql_migrations )
+  # yb-ysql-conn-mgr tests launch bin/odyssey, so it must be part of the subset.
+  if [[ "${build_odyssey:-}" == "true" ]]; then
+    make_targets+=( odyssey )
+  fi
 fi
 
 if [[ $build_type == "compilecmds" ]]; then
@@ -1118,6 +1203,23 @@ if [[ ${build_java} == "true" ]]; then
     # and in general we don't need them when running tests, so skip them in the most common
     # development workflow when running a single test.
     java_build_opts+=( "-Dassembly.skipAssembly=true" )
+    # Source jars (-sources.jar / -test-sources.jar) are only useful for IDEs and publishing, never
+    # for running a test. Building them is a few seconds per module (plus extra forked
+    # generate-sources lifecycle runs), so skip them when running a single test.
+    java_build_opts+=( "-Dmaven.source.skip=true" )
+  fi
+
+  # When building for a single Java test, scope the Maven build to that test's module and its
+  # dependencies (mvn -pl <module> --also-make), so we don't build unrelated modules. We skip this
+  # when resolving all Java dependencies, which intentionally needs the full reactor.
+  if [[ ${scope_java_build_to_test_module} == "true" &&
+        ${run_java_tests} == "true" && -n $java_test_name &&
+        ${resolve_java_dependencies} != "true" ]]; then
+    resolve_java_test "$java_test_name"
+    log "Scoping Java build to module '$resolved_java_test_module' and its dependencies for test" \
+        "'$java_test_name' (use --no-scoped-java-build to build all modules)."
+    java_build_opts+=( --projects "$resolved_java_test_module" --also-make )
+    unset resolved_java_test_module resolved_java_test_module_dir resolved_java_test_name
   fi
 
   if [[ ${resolve_java_dependencies} == "true" ]]; then
@@ -1156,6 +1258,12 @@ if [[ ${ran_tests_remotely} != "true" ]]; then
     capture_sec_timestamp cxx_test_start
     run_cxx_test
     capture_sec_timestamp cxx_test_end
+  fi
+
+  if [[ -n $cxx_benchmark_name ]]; then
+    capture_sec_timestamp cxx_benchmark_start
+    run_cxx_benchmark
+    capture_sec_timestamp cxx_benchmark_end
   fi
 
   capture_sec_timestamp java_test_start

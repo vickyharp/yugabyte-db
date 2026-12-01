@@ -17,7 +17,6 @@ import com.yugabyte.yw.commissioner.tasks.UniverseTaskBase;
 import com.yugabyte.yw.forms.UniverseDefinitionTaskParams.Cluster;
 import com.yugabyte.yw.forms.UniverseTaskParams;
 import com.yugabyte.yw.models.AvailabilityZone;
-import com.yugabyte.yw.models.Provider;
 import com.yugabyte.yw.models.Region;
 import com.yugabyte.yw.models.Universe;
 import com.yugabyte.yw.models.helpers.NodeDetails;
@@ -40,7 +39,7 @@ import org.yb.CommonNet.PlacementInfoPB;
 import org.yb.CommonNet.ReplicationInfoPB;
 import org.yb.client.AbstractModifyMasterClusterConfig;
 import org.yb.client.ProtobufHelper;
-import org.yb.client.YBClient;
+import org.yb.client.YBClientApi;
 import org.yb.master.CatalogEntityInfo;
 
 @Slf4j
@@ -76,7 +75,7 @@ public class UpdatePlacementInfo extends UniverseTaskBase {
   @Override
   public void run() {
     Universe universe = Universe.getOrBadRequest(taskParams().getUniverseUUID());
-    try (YBClient client = ybService.getUniverseClient(universe)) {
+    try (YBClientApi client = ybService.getUniverseClient(universe)) {
       log.info("Running {}: masterAddresses={}.", getName(), universe.getMasterAddresses());
 
       ModifyUniverseConfig modifyConfig =
@@ -119,7 +118,7 @@ public class UpdatePlacementInfo extends UniverseTaskBase {
     final List<Cluster> targetClusterStates;
 
     public ModifyUniverseConfig(
-        YBClient client,
+        YBClientApi client,
         UUID universeUUID,
         Set<String> blacklistNodes,
         List<Cluster> targetClusterStates) {
@@ -150,11 +149,10 @@ public class UpdatePlacementInfo extends UniverseTaskBase {
     public static void mapToCloudInfoPB(
         PlacementInfo placementInfo, BiConsumer<PlacementAZ, CloudInfoPB> callback) {
       for (PlacementCloud placementCloud : placementInfo.cloudList) {
-        Provider cloud = Provider.find.byId(placementCloud.uuid);
         for (PlacementRegion placementRegion : placementCloud.regionList) {
-          Region region = Region.get(placementRegion.uuid);
+          Region region = Region.getOrBadRequest(placementRegion.uuid);
           for (PlacementAZ placementAz : placementRegion.azList) {
-            AvailabilityZone az = AvailabilityZone.find.byId(placementAz.uuid);
+            AvailabilityZone az = AvailabilityZone.getOrBadRequest(placementAz.uuid);
             // Create the cloud info object.
             CloudInfoPB.Builder ccb = CloudInfoPB.newBuilder();
             ccb.setPlacementCloud(placementCloud.code)

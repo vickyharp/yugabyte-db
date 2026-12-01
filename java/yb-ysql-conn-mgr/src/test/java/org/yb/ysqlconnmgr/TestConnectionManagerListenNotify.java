@@ -22,7 +22,9 @@ import java.util.Map;
 import org.junit.Before;
 import org.junit.Test;
 import org.junit.runner.RunWith;
+import org.yb.YBTestRunner;
 import org.yb.minicluster.MiniYBClusterBuilder;
+import org.yb.util.RequiresLinux;
 import org.yb.pgsql.BasePgListenNotifyTest;
 import org.yb.pgsql.ConnectionEndpoint;
 
@@ -31,7 +33,8 @@ import org.yb.pgsql.ConnectionEndpoint;
  * backends, multi-route pool off) so {@link #testListenNotifySurvivesPoolChurn} can force backend
  * reuse;
  */
-@RunWith(value = YBTestRunnerYsqlConnMgr.class)
+@RequiresLinux
+@RunWith(value = YBTestRunner.class)
 public class TestConnectionManagerListenNotify extends BaseYsqlConnMgr {
   private static final String CHANNEL = "test_channel";
   private static final String PAYLOAD = "test_payload";
@@ -92,9 +95,9 @@ public class TestConnectionManagerListenNotify extends BaseYsqlConnMgr {
 
         listenerStmt.execute("LISTEN " + CHANNEL);
 
-        assertTrue("Listener should be sticky after LISTEN",
+        assertTrue("LISTEN should not count as a sticky object",
             verifySessionParameterValue(listenerStmt,
-                "ysql_conn_mgr_sticky_object_count", "1"));
+                "ysql_conn_mgr_sticky_object_count", "0"));
         assertTrue("Other connection should not be affected by LISTEN on listener",
             verifySessionParameterValue(otherStmt,
                 "ysql_conn_mgr_sticky_object_count", "0"));

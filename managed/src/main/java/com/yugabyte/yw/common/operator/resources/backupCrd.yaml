@@ -65,7 +65,10 @@ spec:
                   description: Boolean indicating if backup is to be taken table by table.
                   type: boolean
                 keyspace:
-                  description: Name of keyspace to be backed up.
+                  description: >
+                    Name of the YSQL database or YCQL keyspace to back up.
+                    Omit to back up all databases (YSQL) or all keyspaces (YCQL)
+                    of backupType. A named value backs up that one database/keyspace only.
                   type: string
                 timeBeforeDelete:
                   description: Time before backup is deleted from storage in milliseconds.
@@ -76,8 +79,21 @@ spec:
                     Base backup Custom Resource name. Operator will add an incremental backup
                     to the existing chain of backups at the last.
                   type: string
+                useTablespaces:
+                  description: Include tablespace information in the backup.
+                  type: boolean
+                  default: false
+                useRoles:
+                  description: Backup global YSQL roles.
+                  type: boolean
+                  default: false
+                usePrivileges:
+                  description: >
+                    Backup privileges for roles.
+                    If false, --no-privileges will be added to the backup command.
+                  type: boolean
+                  default: true
               required:
-              - keyspace
               - backupType
               - storageConfig
               - universe

@@ -20,7 +20,7 @@
 #include "yb/docdb/ql_rowwise_iterator_interface.h"
 #include "yb/docdb/ql_storage_interface.h"
 
-#include "yb/util/status.h"
+#include "yb/util/status_fwd.h"
 
 namespace yb {
 namespace docdb {
@@ -75,6 +75,7 @@ class QLRocksDBStorage : public YQLStorageIf {
       const ReadOperationData& read_operation_data,
       const dockv::DocKey& start_doc_key,
       std::reference_wrapper<const ScopedRWOperation> pending_op,
+      SkipSeek skip_seek,
       YQLRowwiseIteratorIf::UniPtr* iter) const override;
 
   Result<std::unique_ptr<YQLRowwiseIteratorIf>> GetIteratorForYbctid(

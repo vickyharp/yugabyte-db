@@ -2,6 +2,7 @@ import * as Yup from 'yup';
 import { values } from 'lodash';
 import { FaultToleranceType, ResilienceType } from '../../resilence-regions/dtos';
 import { ValidationArgs, ValidationMetrics } from './common';
+import { validateOnPremFreeNodesPerAz } from './onPrem';
 
 type GuidedValidationArgs = ValidationArgs & {
   metrics: ValidationMetrics;
@@ -12,6 +13,7 @@ export function validateGuidedRules({
   availabilityZones,
   path,
   createError,
+  onPremContext,
   resilienceAndRegionsProps,
   metrics,
   useDedicatedNodes
@@ -62,6 +64,21 @@ export function validateGuidedRules({
     }
   }
 
+  // Region-level: exactly one AZ per selected region (nodes may be >1 on that AZ).
+  if (faultToleranceType === FaultToleranceType.REGION_LEVEL) {
+    const regionsWithExtraAzs = values(availabilityZones).filter(
+      (zones) => (zones?.length ?? 0) > 1
+    );
+    if (regionsWithExtraAzs.length > 0) {
+      fieldErrors.push(
+        createError({
+          path,
+          message: 'errMsg.regionLevelOneAzPerRegion'
+        })
+      );
+    }
+  }
+
   if (
     faultToleranceType === FaultToleranceType.NODE_LEVEL &&
     metrics.nodeCounts < metrics.faultToleranceNeeded
@@ -73,6 +90,16 @@ export function validateGuidedRules({
       })
     );
   }
+
+  fieldErrors.push(
+    ...validateOnPremFreeNodesPerAz({
+      availabilityZones,
+      path,
+      createError,
+      onPremContext,
+      resilienceAndRegionsProps
+    })
+  );
 
   return fieldErrors;
 }

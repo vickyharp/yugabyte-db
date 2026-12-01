@@ -2,22 +2,24 @@ import { FC } from 'react';
 import { useForm } from 'react-hook-form';
 import { useTranslation } from 'react-i18next';
 import { useQueryClient } from 'react-query';
-import { toast } from 'react-toastify';
-import { mui, yba, YBInputField } from '@yugabyte-ui-library/core';
+import { mui, yba, YBCheckboxField, YBInputField } from '@yugabyte-ui-library/core';
 import { getGetUniverseQueryKey, useDeleteCluster } from '@app/v2/api/universe/universe';
 import { createErrorMessage } from '@app/utils/ObjectUtils';
 import { useDispatch } from 'react-redux';
 import { showTaskInDrawer } from '@app/actions/tasks';
+import { useYBToast } from '../../create-universe/helpers/ToastUtils';
 
 const { Box, Typography } = mui;
 const { YBModal } = yba;
 
 type DeleteReadReplicaFormValues = {
   universeName: string | null;
+  forceDelete: boolean;
 };
 
 const DEFAULT_VALUES: DeleteReadReplicaFormValues = {
-  universeName: null
+  universeName: null,
+  forceDelete: false
 };
 
 export interface DeleteReadReplicaModalProps {
@@ -39,6 +41,7 @@ export const DeleteReadReplicaModal: FC<DeleteReadReplicaModalProps> = ({
   const queryClient = useQueryClient();
   const deleteClusterMutation = useDeleteCluster();
   const dispatch = useDispatch();
+  const toast = useYBToast();
   const {
     control,
     formState: { isValid },
@@ -55,26 +58,27 @@ export const DeleteReadReplicaModal: FC<DeleteReadReplicaModalProps> = ({
     onClose();
   };
 
-  const handleFormSubmit = handleSubmit(async () => {
+  const handleFormSubmit = handleSubmit(async ({ forceDelete }) => {
     const cUUID = localStorage.getItem('customerId');
     if (!cUUID) return;
 
     try {
-      await deleteClusterMutation.mutateAsync({
-        uniUUID: universeUuid,
-        clsUUID: clusterUuid,
-        params: { isForceDelete: false },
-        cUUID
-      },
-      {
-        onSuccess: (response) => {
-          dispatch(showTaskInDrawer(response.task_uuid));
-          queryClient.invalidateQueries(getGetUniverseQueryKey(universeUuid, cUUID));
-          toast.success(t('universeForm.deleteClusterModal.deletionStarted'));
-          handleClose();
+      await deleteClusterMutation.mutateAsync(
+        {
+          uniUUID: universeUuid,
+          clsUUID: clusterUuid,
+          params: { isForceDelete: forceDelete },
+          cUUID
+        },
+        {
+          onSuccess: (response) => {
+            dispatch(showTaskInDrawer(response.task_uuid));
+            queryClient.invalidateQueries(getGetUniverseQueryKey(universeUuid, cUUID));
+            toast.success(t('universeForm.deleteClusterModal.deletionStarted'));
+            handleClose();
+          }
         }
-      }
-    );
+      );
     } catch (e) {
       toast.error(createErrorMessage(e));
     }
@@ -85,15 +89,24 @@ export const DeleteReadReplicaModal: FC<DeleteReadReplicaModalProps> = ({
   return (
     <YBModal
       open={open}
-      overrideHeight={300}
+      overrideHeight="auto"
       titleSeparator
-      cancelLabel={t('common.cancel')}
+      cancelLabel={t('common.no')}
       submitLabel={t('common.yes')}
       title={t('universeForm.deleteClusterModal.modalTitle', {
         universeName: universeDisplayName
       })}
       onClose={handleClose}
       onSubmit={handleFormSubmit}
+      actionsInfo={
+        <YBCheckboxField
+          sx={{ alignSelf: 'end' }}
+          control={control}
+          name="forceDelete"
+          label={t('universeForm.deleteClusterModal.forceDeleteCheckbox')}
+          dataTestId="delete-read-replica-force-delete"
+        />
+      }
       buttonProps={{
         primary: {
           disabled: !isValid || deleteClusterMutation.isLoading,
@@ -101,11 +114,16 @@ export const DeleteReadReplicaModal: FC<DeleteReadReplicaModalProps> = ({
           loading: deleteClusterMutation.isLoading
         }
       }}
-      dialogContentProps={{ sx: { paddingTop: '20px' } }}
+      dialogContentProps={{ sx: { paddingTop: '24px !important' } }}
       submitTestId="submit-delete-cluster"
       cancelTestId="close-delete-cluster"
     >
-      <Box display="flex" width="100%" flexDirection="column" data-testid="delete-read-replica-modal">
+      <Box
+        display="flex"
+        width="100%"
+        flexDirection="column"
+        data-testid="delete-read-replica-modal"
+      >
         <Typography variant="body2">
           {t('universeForm.deleteClusterModal.deleteRRMessage')}
         </Typography>
@@ -113,7 +131,7 @@ export const DeleteReadReplicaModal: FC<DeleteReadReplicaModalProps> = ({
           <Typography variant="body1">
             {t('universeForm.deleteClusterModal.enterUniverseName')}
           </Typography>
-          <Box mt={1}>
+          <Box mt={1} mb={1}>
             <YBInputField
               fullWidth
               dataTestId="delete-read-replica-universe-name-input"

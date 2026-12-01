@@ -73,7 +73,7 @@ int yb_log_server_conn_count(od_route_t *route, void **argv)
 	od_instance_t *instance = (od_instance_t *)argv[0];
 	od_log(&instance->logger, "warmup", NULL, NULL,
 	       "Total number of server connections in the %s pool are %d",
-	       (route->rule->pool->routing == OD_RULE_POOL_INTERVAL) ?
+	       (yb_is_control_pool(route)) ?
 		       "control connection" :
 		       "global",
 	       route->server_pool.count_active + route->server_pool.count_idle);
@@ -470,6 +470,21 @@ static inline od_retcode_t od_system_server_start(od_system_t *system,
 			free(server);
 			return NOT_OK_RESPONSE;
 		}
+
+		/*
+		 * YB: like the postmaster, refuse to start conn mgr if be_tls_init()
+		 * rejects the TLS settings.
+		 * od_error() only queues to the logger thread; sleep so it can write
+		 * the error before exit().
+		 */
+		char yb_err[512];
+		if (yb_machine_tls_validate_server_context(
+			    server->tls, yb_err, sizeof(yb_err)) == -1) {
+			od_error(&instance->logger, "server", NULL, NULL,
+				 "could not create SSL context: %s", yb_err);
+			machine_sleep(1000);
+			exit(1);
+		}
 	}
 
 	/* create server io */
@@ -531,7 +546,7 @@ static inline od_retcode_t od_system_server_start(od_system_t *system,
 			rc = chmod(saddr_un.sun_path, mode);
 			if (rc == -1) {
 				od_error(&instance->logger, "server", NULL,
-					 NULL, "chmod(%s, %d) failed",
+					 NULL, "chmod(%s, %s) failed",
 					 saddr_un.sun_path,
 					 instance->config.unix_socket_mode);
 			}

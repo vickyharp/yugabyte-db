@@ -43,7 +43,6 @@
 #include "utils/syscache.h"
 
 /* YB includes */
-#include "access/yb_scan.h"
 #include "catalog/catalog.h"
 #include "catalog/namespace.h"
 #include "catalog/pg_namespace.h"
@@ -595,7 +594,7 @@ CatCacheRemoveCTup(CatCache *cache, CatCTup *ct)
 	else
 	{
 		cache->yb_cc_size_bytes -=
-			sizeof(CatCTup) + MAXIMUM_ALIGNOF + ct->tuple.t_len;
+			MAXALIGN(sizeof(CatCTup)) + ct->tuple.t_len;
 		if (need_to_free_ybctid)
 			cache->yb_cc_size_bytes -= VARSIZE(HEAPTUPLE_YBCTID(&ct->tuple));
 	}
@@ -1899,27 +1898,55 @@ YbSetAdditionalNegCacheIds(List *neg_cache_ids)
 }
 
 /*
-* Function returns true in some special cases where we allow negative caches:
-* 1. pg_cast (CASTSOURCETARGET) to avoid master lookups during parsing.
-*    TODO: reconsider this now that we support CREATE CAST.
-* 2. pg_statistic (STATRELATTINH), pg_statistic_ext
-*    (STATEXTNAMENSP and STATEXTOID) and pg_statistic_ext_data
-*    (STATEXTDATASTXOID) to avoid redundant lookups for the entries that may
-*    not exist during query planning.
-* 3. pg_class (RELNAMENSP), pg_type (TYPENAMENSP)
-*    but only for system tables since users cannot create system tables in YSQL.
-*    This is violated in YSQL upgrade, but doing so will force cache refresh.
-* 4. Caches within temporary namespaces as data in this namespaces can be
-*    changed by current session only.
-* 5. pg_attribute as `ALTER TABLE` is used to add new columns and it increments
-*    catalog version.
-* 6. pg_type (TYPEOID and TYPENAMENSP) to avoid redundant master lookups while
-*    parsing functions that are checked to be possible type coercions.
-* 7. pg_namespace (NAMESPACEOID and NAMESPACENAME) to avoid lookups while
-*    recomputeNamespacePath. The CREATE SCHEMA stmt increments catalog version.
-*
-*  implicit_prefetch_entries: flag enable heap scan for certain catalogs with
-*    negative caching enabled.
+* Decide whether a negative cache miss may be cached for `cache_id`.
+ *
+ * Safety contract: every entry below must be a catalog where *every* DDL
+ * that adds, modifies, or removes a row reliably increments the YB catalog
+ * version. Otherwise a stale negative entry from one session could survive
+ * after another session creates the row. In practice this means either
+ *   (a) `yb_always_increment_catalog_version_on_ddl` is on (the default), or
+ *   (b) the specific DDLs for the catalog are known to bump unconditionally
+ *       (see `YbGetDdlMode` in pg_yb_utils.c).
+ * Adding a new catalog here without verifying this is a correctness bug.
+ *
+ * Always allowed (returns true):
+ *   - pg_amop (AMOPOPID, AMOPSTRATEGY) and pg_amproc (AMPROCNUM):
+ *       mutated only by CREATE/ALTER/DROP OPERATOR CLASS / FAMILY, all of
+ *       which bump catalog version (see T_CreateOpClass/FamilyStmt and
+ *       T_AlterOpFamilyStmt in YbGetDdlMode).
+ *   - pg_operator (OPERNAMENSP, OPEROID):
+ *       CREATE/ALTER/DROP OPERATOR and ALTER OPERATOR SET SCHEMA all bump.
+ *   - pg_range (RANGETYPE):
+ *       CREATE TYPE AS RANGE / ALTER TYPE / DROP TYPE / SET SCHEMA all bump.
+ *   - pg_cast (CASTSOURCETARGET):
+ *       Avoids master lookups during parsing. TODO: revisit now that we
+ *       support CREATE CAST.
+ *   - pg_statistic (STATRELATTINH), pg_statistic_ext (STATEXTNAMENSP,
+ *     STATEXTOID), pg_statistic_ext_data (STATEXTDATASTXOID):
+ *       Avoids redundant lookups for entries that may not exist during
+ *       query planning.
+ *
+ * Allowed only when implicit_prefetch_entries is false:
+ *   - pg_attribute (ATTNUM): ALTER TABLE bumps catalog version.
+ *   - pg_type (TYPEOID, TYPENAMENSP): avoids master lookups during type
+ *     coercion checks; CREATE/ALTER/DROP TYPE bumps catalog version.
+ *   - pg_namespace (NAMESPACEOID, NAMESPACENAME): avoids lookups in
+ *     recomputeNamespacePath; CREATE/DROP SCHEMA bumps catalog version.
+ *
+ * Allowed conditionally:
+ *   - pg_class (RELNAMENSP): only for system namespaces, since users
+ *     cannot create system tables in YSQL. Violated during YSQL upgrade,
+ *     but that path forces cache refresh.
+ *   - Any cache_id within a temporary namespace (data is session-local).
+ *   - Any cache_id added at runtime via yb_neg_catcache_ids.
+ *
+ * implicit_prefetch_entries distinguishes the two call sites:
+ *   - true:  caller wants to synthesize a negative entry from preloaded
+ *            state without scanning the heap.
+ *   - false: caller has already scanned the heap (found nothing) and wants
+ *            to persist that miss as a negative cache entry.
+ * Caches that return !implicit_prefetch_entries trust a real scan but
+ * refuse to short-circuit from preload alone.
 */
 static bool
 YbAllowNegativeCacheEntries(int cache_id,
@@ -1938,7 +1965,17 @@ YbAllowNegativeCacheEntries(int cache_id,
 
 	switch (cache_id)
 	{
+		case AMOPOPID:
+			yb_switch_fallthrough();
+		case AMOPSTRATEGY:
+			yb_switch_fallthrough();
 		case CASTSOURCETARGET:
+			yb_switch_fallthrough();
+		case OPERNAMENSP:
+			yb_switch_fallthrough();
+		case OPEROID:
+			yb_switch_fallthrough();
+		case RANGETYPE:
 			yb_switch_fallthrough();
 		case STATRELATTINH:
 			yb_switch_fallthrough();
@@ -2873,16 +2910,20 @@ CatalogCacheCreateEntry(CatCache *cache, HeapTuple ntp, Datum *arguments,
 			dtp = ntp;
 
 		/* Allocate memory for CatCTup and the cached tuple in one go */
-		oldcxt = MemoryContextSwitchTo(CacheMemoryContext);
-
-		ct = (CatCTup *) palloc(sizeof(CatCTup) +
-								MAXIMUM_ALIGNOF + dtp->t_len);
+		ct = (CatCTup *)
+			MemoryContextAlloc(CacheMemoryContext,
+							   MAXALIGN(sizeof(CatCTup)) + dtp->t_len);
 #ifdef CATCACHE_STATS			/* YB added */
-		cache->yb_cc_size_bytes += sizeof(CatCTup) + MAXIMUM_ALIGNOF + dtp->t_len;
+		cache->yb_cc_size_bytes += MAXALIGN(sizeof(CatCTup)) + dtp->t_len;
 #endif
 		ct->tuple.t_len = dtp->t_len;
 		ct->tuple.t_self = dtp->t_self;
-		HEAPTUPLE_COPY_YBCTID(dtp, &ct->tuple);
+		{
+			MemoryContext oldcxt = MemoryContextSwitchTo(CacheMemoryContext);
+
+			HEAPTUPLE_COPY_YBCTID(dtp, &ct->tuple);
+			MemoryContextSwitchTo(oldcxt);
+		}
 #ifdef CATCACHE_STATS			/* YB added */
 		/* HEAPTUPLE_COPY_YBCTID makes allocation for ybctid. */
 		bool		allocated_ybctid = (IsYugaByteEnabled() &&
@@ -2893,12 +2934,11 @@ CatalogCacheCreateEntry(CatCache *cache, HeapTuple ntp, Datum *arguments,
 #endif
 		ct->tuple.t_tableOid = dtp->t_tableOid;
 		ct->tuple.t_data = (HeapTupleHeader)
-			MAXALIGN(((char *) ct) + sizeof(CatCTup));
+			(((char *) ct) + MAXALIGN(sizeof(CatCTup)));
 		/* copy tuple contents */
 		memcpy((char *) ct->tuple.t_data,
 			   (const char *) dtp->t_data,
 			   dtp->t_len);
-		MemoryContextSwitchTo(oldcxt);
 
 		if (dtp != ntp)
 			heap_freetuple(dtp);
@@ -3229,6 +3269,107 @@ YbCatCListIteratorFree(YbCatCListIterator *iterator)
 	ReleaseCatCacheList(iterator->list);
 }
 
+/*
+ * Return true if SearchCatCache() with the given full key would be answered
+ * without reading the catalog: a live positive or negative entry exists, or
+ * the cache is fully loaded and a miss would become a negative entry.
+ */
+static bool
+YbCatCacheIsLookupLocal(CatCache *cache, Datum *arguments, uint32 hashValue)
+{
+	dlist_iter	iter;
+	dlist_head *bucket;
+
+	if (cache->yb_cc_is_fully_loaded &&
+		YbAllowNegativeCacheEntries(cache->id, DatumGetObjectId(arguments[1]),
+									true /* implicit negative entry */ ))
+		return true;
+
+	bucket = &cache->cc_bucket[HASH_INDEX(hashValue, cache->cc_nbuckets)];
+	dlist_foreach(iter, bucket)
+	{
+		CatCTup    *ct = dlist_container(CatCTup, cache_elem, iter.cur);
+
+		if (!ct->dead && ct->hash_value == hashValue &&
+			CatalogCacheCompareTuple(cache, cache->cc_nkeys, ct->keys,
+									 arguments))
+			return true;
+	}
+	return false;
+}
+
+/*
+ * YbCatCachePrefetchList
+ *
+ * Make lookups of the given full keys local with one list lookup on their
+ * shared leading key v1.  Does nothing if they are all local already.
+ * Otherwise the list lookup caches every row matching v1, and each full key
+ * it did not find gets a negative entry, as SearchCatCacheMiss() would add.
+ *
+ * full_keys holds nfull_keys keys of cc_nkeys Datums each, all starting
+ * with v1.
+ */
+void
+YbCatCachePrefetchList(CatCache *cache, Datum v1, int nfull_keys,
+					   const Datum *full_keys)
+{
+	Datum		arguments[CATCACHE_MAXKEYS];
+	uint32	   *hashValues;
+	bool		all_local = true;
+	CatCList   *list;
+	int			i;
+
+	if (unlikely(cache->cc_tupdesc == NULL))
+		CatalogCacheInitializeCache(cache);
+
+	hashValues = palloc(nfull_keys * sizeof(uint32));
+	memset(arguments, 0, sizeof(arguments));
+	for (i = 0; i < nfull_keys; i++)
+	{
+		memcpy(arguments, &full_keys[i * cache->cc_nkeys],
+			   cache->cc_nkeys * sizeof(Datum));
+		Assert(arguments[0] == v1);
+		hashValues[i] = CatalogCacheComputeHashValue(cache, cache->cc_nkeys,
+													 arguments[0],
+													 arguments[1],
+													 arguments[2],
+													 arguments[3]);
+		if (all_local)
+			all_local = YbCatCacheIsLookupLocal(cache, arguments,
+												hashValues[i]);
+	}
+
+	if (!all_local)
+	{
+		list = SearchCatCacheList(cache, 1, v1, 0, 0);
+		ReleaseCatCacheList(list);
+
+		/*
+		 * Nothing from the list lookup up to here may accept invalidation
+		 * messages: one that reports a new row for a missing key would leave
+		 * its negative entry below stale.
+		 */
+		if (!IsBootstrapProcessingMode())
+		{
+			for (i = 0; i < nfull_keys; i++)
+			{
+				memcpy(arguments, &full_keys[i * cache->cc_nkeys],
+					   cache->cc_nkeys * sizeof(Datum));
+				if (YbCatCacheIsLookupLocal(cache, arguments, hashValues[i]) ||
+					!YbAllowNegativeCacheEntries(cache->id,
+												 DatumGetObjectId(arguments[1]),
+												 false /* implicit negative entry */ ))
+					continue;
+				CatalogCacheCreateEntry(cache, NULL, arguments, hashValues[i],
+										HASH_INDEX(hashValues[i],
+												   cache->cc_nbuckets));
+			}
+		}
+	}
+
+	pfree(hashValues);
+}
+
 void
 YbHandleLogCatcacheStatsInterrupt(void)
 {
@@ -3311,4 +3452,24 @@ yb_log_catcache_stats(PG_FUNCTION_ARGS)
 	}
 
 	PG_RETURN_BOOL(true);
+}
+
+/*
+ * Like CatalogCacheFlushCatalog, but without calling the syscache callbacks,
+ * so that the next lookups read the catalog again without making the
+ * callbacks' owners, such as an output plugin, rebuild what they derived from
+ * it.
+ */
+void
+YbCatalogCacheFlushCatalogWithoutCallbacks(Oid catId)
+{
+	slist_iter	iter;
+
+	slist_foreach(iter, &CacheHdr->ch_caches)
+	{
+		CatCache   *cache = slist_container(CatCache, cc_next, iter.cur);
+
+		if (cache->cc_reloid == catId)
+			ResetCatalogCache(cache, false);
+	}
 }

@@ -21,6 +21,7 @@
 #include "yb/client/transaction.h"
 #include "yb/client/transaction_pool.h"
 
+#include "yb/common/ddl_mode-test-util.h"
 #include "yb/tserver/mini_tablet_server.h"
 #include "yb/tserver/tablet_server.h"
 
@@ -43,14 +44,12 @@ DECLARE_bool(enable_wait_queues);
 DECLARE_bool(pg_client_use_shared_memory);
 DECLARE_bool(ysql_enable_auto_analyze);
 DECLARE_string(ysql_pg_conf_csv);
-DECLARE_bool(enable_object_locking_for_table_locks);
 
 DECLARE_string(placement_cloud);
 DECLARE_string(placement_region);
 DECLARE_string(placement_zone);
 DECLARE_bool(TEST_track_last_transaction);
 DECLARE_bool(enable_tablespace_based_transaction_placement);
-DECLARE_bool(ysql_yb_ddl_transaction_block_enabled);
 
 namespace yb::pgwrapper {
 namespace {
@@ -99,8 +98,11 @@ class PgFKeyTest : public PgMiniTestBase {
     ANNOTATE_UNPROTECTED_WRITE(FLAGS_ysql_enable_auto_analyze) = false;
     AppendPgConfOption(MaxQueryLayerRetriesConf(0));
     // Tests assert for expected rpc counts from ysql which change with object locking enabled.
-    ANNOTATE_UNPROTECTED_WRITE(FLAGS_enable_object_locking_for_table_locks) = false;
+    ToggleDDLMode(/* use_legacy = */ true);
     PgMiniTestBase::SetUp();
+    // The tserver-wide Perform metric below would attribute the bootstrap's RPCs to the
+    // statement under test.
+    ASSERT_OK(WaitForListenNotifyBootstrap());
     rpc_count_.emplace(*cluster_->mini_tablet_server(0)->server()->metric_entity());
   }
 
@@ -364,7 +366,7 @@ TEST_F(PgFKeyTest,
 }
 
 // Test checks FK correctness in case of FK check requires type casting.
-// In this case RPC optimization can't be used.
+// RPC optimization is used in this case as well.
 TEST_F(PgFKeyTest, AddFKConstraintWithTypeCast) {
   auto conn = ASSERT_RESULT(Connect());
   ASSERT_OK(PrepareTables(&conn,
@@ -377,7 +379,7 @@ TEST_F(PgFKeyTest, AddFKConstraintWithTypeCast) {
   ASSERT_OK(InsertItems(&conn, kPKTable, 21, 21));
   const auto add_fk_rpc_count = ASSERT_RESULT(rpc_count_->Delta(
       [&conn] { return AddFKConstraint(&conn); })).read;
-  ASSERT_EQ(add_fk_rpc_count, 43);
+  ASSERT_EQ(add_fk_rpc_count, 2);
 }
 
 // Test checks FK check correctness with respect to internal buffering
@@ -786,7 +788,7 @@ class PgFKeyTestRegionLocal : public PgFKeyTestNoFKCache {
   void SetUp() override {
     ANNOTATE_UNPROTECTED_WRITE(FLAGS_TEST_track_last_transaction) = true;
     ANNOTATE_UNPROTECTED_WRITE(FLAGS_enable_tablespace_based_transaction_placement) = false;
-    ANNOTATE_UNPROTECTED_WRITE(FLAGS_ysql_yb_ddl_transaction_block_enabled) = false;
+    ToggleDDLMode(/* use_legacy = */ true);
     PgFKeyTestNoFKCache::SetUp();
   }
 

@@ -71,6 +71,7 @@ public abstract class BaseTablespaceTest extends BasePgSQLTest {
                           Integer.toString(MASTER_REFRESH_TABLESPACE_INFO_SECS));
     builder.addMasterFlag("auto_create_local_transaction_tables", "true");
     builder.addMasterFlag("TEST_name_transaction_tables_with_tablespace_id", "true");
+    builder.addMasterFlag("catalog_manager_check_ts_count_for_create_table", "false");
 
     // We wait for the load balancer whenever it gets triggered anyways, so there's
     // no concerns about the load balancer taking too many resources.
@@ -299,6 +300,22 @@ public abstract class BaseTablespaceTest extends BasePgSQLTest {
     for (LocatedTablet tablet : tabletLocations) {
       verifyTabletPlacement(tablet, tablespace);
     }
+  }
+
+  /**
+   * Waits until the table's placement matches the tablespace. Use after ALTER ... SET TABLESPACE
+   * instead of waitForLoadBalancer(): the load balancer can go active and idle before the master
+   * refreshes its tablespace info and sees the new placement.
+   */
+  void waitForTablePlacement(final String table, Tablespace tablespace) throws Exception {
+    TestUtils.waitFor(() -> {
+      try {
+        verifyTablePlacement(table, tablespace);
+        return true;
+      } catch (AssertionError e) {
+        return false;
+      }
+    }, MASTER_LOAD_BALANCER_WAIT_TIME_MS);
   }
 
   private void verifyTabletPlacement(LocatedTablet tablet, Tablespace tablespace) {

@@ -12,8 +12,6 @@
 
 #include "yb/tserver/tserver_cgroup_manager.h"
 
-#ifdef __linux__
-
 #include <algorithm>
 #include <chrono>
 #include <thread>
@@ -21,15 +19,19 @@
 #include "yb/gutil/sysinfo.h"
 
 #include "yb/util/cgroups.h"
-#include "yb/util/flags.h"
 #include "yb/util/flag_validators.h"
+#include "yb/util/flags.h"
+#include "yb/util/format.h"
 #include "yb/util/html_print_helper.h"
 #include "yb/util/metrics.h"
 #include "yb/util/os-util.h"
+#include "yb/util/status_log.h"
 #include "yb/util/thread.h"
 #include "yb/util/url-coding.h"
 
 DECLARE_bool(enable_qos);
+
+#ifdef __linux__
 
 DEFINE_RUNTIME_double(qos_max_db_cpu_percent, 100.0,
     "Maximum per-database CPU as a percentage of the @capped-pool budget "
@@ -92,11 +94,11 @@ DEFINE_validator(qos_evaluation_window_us,
     // Linux requires cfs_period_us to be between 1ms and 1s.
     FLAG_RANGE_VALIDATOR(1'000, 1'000'000),
     FLAG_DELAYED_OK_VALIDATOR(yb::Cgroup::CheckMaxCpuValidForPeriod(
-        FLAGS_qos_max_db_cpu_percent / 100.0, _value)));
+        FINAL_FLAG_VALUE(qos_max_db_cpu_percent) / 100.0, _value)));
 DEFINE_validator(qos_max_db_cpu_percent,
     FLAG_RANGE_VALIDATOR(0.0, 100.0),
     FLAG_DELAYED_OK_VALIDATOR(yb::Cgroup::CheckMaxCpuValidForPeriod(
-        _value / 100.0, FLAGS_qos_evaluation_window_us)));
+        _value / 100.0, FINAL_FLAG_VALUE(qos_evaluation_window_us))));
 DEFINE_validator(qos_system_high_cpu_reserved_percent,
     FLAG_RANGE_VALIDATOR(0.0, 100.0));
 DEFINE_validator(qos_system_high_cpu_max_percent,
@@ -182,22 +184,8 @@ REGISTER_CALLBACK(qos_system_high_cpu_max_percent, "qos cpu limit update", Apply
 REGISTER_CALLBACK(qos_capped_pool_cpu_weight, "qos cpu limit update", ApplyQosCpuLimits);
 REGISTER_CALLBACK(qos_system_med_cpu_max_percent, "qos cpu limit update", ApplyQosCpuLimits);
 
-Result<Cgroup&> GetOrCreateDbCgroup(PgOid db_oid) {
-  auto* root = RootCgroup();
-  SCHECK(root, IllegalState, "Cgroup management not initialized");
-  auto& capped_pool = VERIFY_RESULT_REF(root->CreateOrLoadChild("@capped-pool"));
-  auto& normal = VERIFY_RESULT_REF(capped_pool.CreateOrLoadChild("@normal"));
-  return VERIFY_RESULT_REF(normal.CreateOrLoadChild(Format("db_$0", db_oid)));
-}
-
-Result<Cgroup&> SetupCgroupForDb(PgOid db_oid, double per_db_cpu_fraction) {
-  auto& cgroup = VERIFY_RESULT_REF(GetOrCreateDbCgroup(db_oid));
-  RETURN_NOT_OK(cgroup.UpdateCpuLimits(per_db_cpu_fraction, FLAGS_qos_evaluation_window_us));
-  return cgroup;
-}
-
 std::string FormatNanoseconds(int64_t ns) {
-  return StringPrintf("%.3f", static_cast<double>(ns) / 1e9);
+  return FixedPoint(static_cast<double>(ns) / 1e9, 3);
 }
 
 void CgroupThreadsToHtml(Cgroup& cgroup, HtmlPrintHelper& helper, std::ostream& out) {
@@ -212,10 +200,29 @@ void CgroupThreadsToHtml(Cgroup& cgroup, HtmlPrintHelper& helper, std::ostream& 
         {HtmlTableCellAlignment::Right, HtmlTableCellAlignment::Left, HtmlTableCellAlignment::Right,
          HtmlTableCellAlignment::Right, HtmlTableCellAlignment::Right});
 
+    std::ranges::sort(*thread_ids);
     for (int64_t thread_id : *thread_ids) {
       auto& row = printer.AddRow();
       row.AddColumn(AsString(thread_id));
-      row.AddColumn(AsString(Thread::ThreadName(thread_id)));
+      auto name = Thread::ThreadName(thread_id);
+      if (name.ok() && *name == "postgres") {
+        // Postgres processes do not set thread name via /proc/<tid>/comm. Instead, they override
+        // the process cmdline (/proc/<pid>/cmdline) for all subprocesses. The postmaster is
+        // the exception, which uses a normal cmdline (/path/to/postgres arg1 arg2 ...).
+        auto cmdline = GetProcfsProcessCmdline(thread_id, /*max_length=*/1024);
+        if (cmdline.ok()) {
+          if (cmdline->starts_with("postgres: ")) {
+            // Non-postmaster postgres process.
+            // /proc/<tid>/cmdline separates arguments with null bytes, and we read all of that into
+            // a std::string. Here we truncate at first null byte, getting us just "argv[0]".
+            name = std::string(cmdline->c_str());
+          } else {
+            // Postmaster process.
+            name = "postgres: postmaster"s;
+          }
+        }
+      }
+      row.AddColumn(EscapeForHtmlToString(AsString(name)));
 
       ThreadStats stats;
       auto status = GetThreadStats(thread_id, &stats);
@@ -234,6 +241,44 @@ void CgroupThreadsToHtml(Cgroup& cgroup, HtmlPrintHelper& helper, std::ostream& 
 }
 
 } // namespace
+
+Cgroup* TServerCgroupManager::system_high_cgroup_ = nullptr;
+Cgroup* TServerCgroupManager::capped_pool_cgroup_ = nullptr;
+Cgroup* TServerCgroupManager::system_med_cgroup_ = nullptr;
+Cgroup* TServerCgroupManager::normal_pool_cgroup_ = nullptr;
+
+Status TServerCgroupManager::CgroupManagementInit(bool is_tserver) {
+  return SetupCgroupManagement(
+      ClearChildCgroups{is_tserver},
+      /*default_cgroup_init=*/[](Cgroup& root) -> Result<Cgroup&> {
+        // The Cgroup hierarchy:
+        // $ROOT_CGROUP
+        //   - @system-high  (latency-sensitive: reactors, consensus, WAL, network)
+        //   - @capped-pool  (cap = 100% - reserved%; contains tenant and background work)
+        //     - @system-med  (hard cap -- background: compaction, flushes, maintenance,
+        //                     and all uncategorized threads)
+        //     - @normal      (uncapped within @capped-pool; groups tenant work so that
+        //                     @system-med's weight share stays constant as DBs come and go)
+        //       - db_$DBOID  (per-database query processing threads; individually capped)
+        //
+        // Protection model (configured via gflags, both mechanisms compose):
+        //   Cap:    qos_system_high_cpu_max_percent < 100 => hard ceiling on @system-high.
+        //   Weight: qos_capped_pool_cpu_weight vs @system-high (default weight)
+        //           => proportional CPU split under contention.
+        // @system-med and @normal share @capped-pool's budget: if @system-med is idle,
+        // @normal (and its per-DB children) can use the full @capped-pool budget.
+        system_high_cgroup_ = &VERIFY_RESULT_REF(root.CreateOrLoadChild("@system-high"));
+        capped_pool_cgroup_ = &VERIFY_RESULT_REF(root.CreateOrLoadChild("@capped-pool"));
+        system_med_cgroup_ = &VERIFY_RESULT_REF(
+            capped_pool_cgroup_->CreateOrLoadChild("@system-med"));
+        normal_pool_cgroup_ = &VERIFY_RESULT_REF(capped_pool_cgroup_->CreateOrLoadChild("@normal"));
+
+        // Uncategorized threads default to @system-med.
+        // This keeps the hierarchy simple and ensures all non-tenant, non-latency-sensitive
+        // threads share the same CPU budget and are visible in @system-med metrics.
+        return *system_med_cgroup_;
+      });
+}
 
 TServerCgroupManager::TServerCgroupManager() {
   flag_update_callbacks.Register(this);
@@ -257,37 +302,18 @@ void TServerCgroupManager::Shutdown() {
 }
 
 Status TServerCgroupManager::Init() {
-  // The Cgroup hierarchy:
-  // $ROOT_CGROUP
-  //   - @system-high  (latency-sensitive: reactors, consensus, WAL, network)
-  //   - @capped-pool  (cap = 100% - reserved%; contains tenant and background work)
-  //     - @system-med  (hard cap -- background: compaction, flushes, maintenance,
-  //                     and all uncategorized threads)
-  //     - @normal      (uncapped within @capped-pool; groups tenant work so that
-  //                     @system-med's weight share stays constant as DBs come and go)
-  //       - db_$DBOID  (per-database query processing threads; individually capped)
-  //
-  // Protection model (configured via gflags, both mechanisms compose):
-  //   Cap:    qos_system_high_cpu_max_percent < 100 => hard ceiling on @system-high.
-  //   Weight: qos_capped_pool_cpu_weight vs @system-high (default weight)
-  //           => proportional CPU split under contention.
-  // @system-med and @normal share @capped-pool's budget: if @system-med is idle,
-  // @normal (and its per-DB children) can use the full @capped-pool budget.
-  auto* root = DCHECK_NOTNULL(RootCgroup());
-  system_high_cgroup_ = &VERIFY_RESULT_REF(root->CreateOrLoadChild("@system-high"));
-  capped_pool_cgroup_ = &VERIFY_RESULT_REF(root->CreateOrLoadChild("@capped-pool"));
-  system_med_cgroup_ = &VERIFY_RESULT_REF(capped_pool_cgroup_->CreateOrLoadChild("@system-med"));
-  normal_pool_cgroup_ = &VERIFY_RESULT_REF(capped_pool_cgroup_->CreateOrLoadChild("@normal"));
-
-  // Uncategorized threads default to @system-med rather than a separate @default cgroup.
-  // This keeps the hierarchy simpler and ensures all non-tenant, non-latency-sensitive
-  // threads share the same CPU budget and are visible in @system-med metrics.
-  // Also update the global default so that thread pools without an explicit cgroup
-  // assignment (e.g. CQL reactors, misc infrastructure) land in @system-med.
-  SetDefaultThreadCgroup(system_med_cgroup_);
-  RETURN_NOT_OK(system_med_cgroup_->MoveCurrentThreadToGroup());
-
   return ApplyCpuLimits();
+}
+
+Result<Cgroup&> TServerCgroupManager::GetOrCreateDbCgroup(PgOid db_oid) {
+  SCHECK(normal_pool_cgroup_, IllegalState, "Cgroup management not initialized");
+  return VERIFY_RESULT_REF(normal_pool_cgroup_->CreateOrLoadChild(Format("db_$0", db_oid)));
+}
+
+Result<Cgroup&> TServerCgroupManager::SetupCgroupForDb(PgOid db_oid, double per_db_cpu_fraction) {
+  auto& cgroup = VERIFY_RESULT_REF(GetOrCreateDbCgroup(db_oid));
+  RETURN_NOT_OK(cgroup.UpdateCpuLimits(per_db_cpu_fraction, FLAGS_qos_evaluation_window_us));
+  return cgroup;
 }
 
 double TServerCgroupManager::CappedPoolCpuFraction() const {
@@ -361,6 +387,12 @@ void TServerCgroupManager::RegisterDbName(PgOid db_oid, std::string name) {
   db_names_[db_oid] = std::move(name);
 }
 
+bool TServerCgroupManager::IsDbNameKnown(PgOid db_oid) const {
+  std::lock_guard lock(mutex_);
+  auto it = db_names_.find(db_oid);
+  return it != db_names_.end() && !it->second.empty();
+}
+
 Status TServerCgroupManager::UpdateDbCpuLimits(double max_cpu, int period) {
   std::lock_guard lock(mutex_);
   for (auto& cgroup : db_cgroups_ | std::views::values) {
@@ -407,11 +439,6 @@ Status TServerCgroupManager::RegisterMetrics(MetricRegistry* registry) {
   if (normal_pool_cgroup_) {
     system_cgroup_metrics_.push_back(
         CreateCgroupMetrics(normal_pool_cgroup_, "@normal", registry));
-  }
-  auto* landing_zone = RootCgroup()->child("@default");
-  if (landing_zone) {
-    system_cgroup_metrics_.push_back(
-        CreateCgroupMetrics(landing_zone, "@default", registry));
   }
   return Thread::Create(
       "cgroup", "metrics-collector",
@@ -619,7 +646,7 @@ void TServerCgroupManager::DumpCgroupsToHtml(std::ostream& out, uint64_t sample_
             <td>$3% ($4)</td>
             <td>$5</td>
         )#", depth, depth == 0 ? "Root" : name, throttle_status,
-        StringPrintf("%.3f", (100.0 * cpu_weight) / total_weight), cpu_weight, quota_str,
+        FixedPoint((100.0 * cpu_weight) / total_weight, 3), cpu_weight, quota_str,
         cgroup.is_leaf() ? "expand" : "collapse");
 
     if (current_stats.ok()) {
@@ -638,7 +665,7 @@ void TServerCgroupManager::DumpCgroupsToHtml(std::ostream& out, uint64_t sample_
           FormatNanoseconds(current_stats->usage_sys_ns),
           FormatNanoseconds(current_stats->usage_ns),
           FormatNanoseconds(current_stats->throttled_time_ns),
-          StringPrintf("%.3f", throttled_percentage),
+          FixedPoint(throttled_percentage, 3),
           current_stats->nr_throttled,
           current_stats->nr_periods);
     } else {
@@ -664,6 +691,8 @@ void TServerCgroupManager::DumpCgroupsToHtml(std::ostream& out, uint64_t sample_
           </tr>
           )#";
     }
+  }, /*sort=*/[](std::span<Cgroup*> cgroups) {
+    std::ranges::sort(cgroups, /*comp=*/{}, /*proj=*/[](Cgroup* cgroup) { return cgroup->name(); });
   });
 
   out << R"#(
@@ -678,12 +707,16 @@ void TServerCgroupManager::DumpCgroupsToHtml(std::ostream& out, uint64_t sample_
 
 namespace yb::tserver {
 
-bool TServerCgroupManagementEnabled() {
+bool TServerCgroupManagementEnabled(bool enable_qos) {
 #ifdef __linux__
-  return FLAGS_enable_qos;
+  return enable_qos;
 #else
   return false;
 #endif
+}
+
+bool TServerCgroupManagementEnabled() {
+  return TServerCgroupManagementEnabled(FLAGS_enable_qos);
 }
 
 } // namespace yb::tserver

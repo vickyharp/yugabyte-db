@@ -21,6 +21,80 @@ rightNav:
 
 ### 2026
 
+#### November 2, 2026
+
+##### New features
+
+- {{<tags/feature/ga>}}[Multi-account](../managed-security/manage-accounts/) support. Create multiple accounts for your organization, each with its own access control. For example, you might create separate accounts for different environments, such as development, staging, and production.
+- Support for [exporting logs and metrics](../cloud-monitor/managed-integrations/) to [Tsuga](https://www.tsuga.com/).
+- Support for [exporting cluster metrics](../cloud-monitor/managed-integrations/) to [Grafana Mimir](https://grafana.com/docs/mimir/latest/).
+
+##### Database
+
+- Extended track updated to v2025.2.8.0.
+
+#### October 7, 2026
+
+##### New features
+
+- {{<tags/feature/ea>}}Support for autoscaling. Autoscaling adds or removes nodes in a YugabyteDB Aeon cluster as CPU and connection load rise and fall, keeping the cluster sized to match gradual, sustained changes in demand. To try this feature, contact {{% support-cloud %}}.
+- {{<tags/feature/ga idea="1368">}}Support for built-in [YSQL Connection Pooling](../../additional-features/connection-manager-ysql/) is now GA for YugabyteDB v2026.1 and later.
+
+##### Database
+
+- Extended track updated to v2025.2.7.0.
+- Rapid track updated to v2026.1.2.0.
+
+#### August 25, 2026
+
+##### New feature
+
+- {{<tags/feature/ea>}}Support for multitenancy. Safely consolidate many independent YSQL databases on a single YugabyteDB cluster using [Resource Governance](../cloud-clusters/resource-governance/). Resource Governance provides multitenancy for YSQL databases, with predictable CPU allocation during periods of contention, allowing you to increase infrastructure density without introducing noisy-neighbor problems. To try this feature, contact {{% support-cloud %}}.
+
+##### Improvements
+
+- Improved reliability during periods of cloud provider capacity constraints, reducing the likelihood of task failures.
+
+##### Database
+
+- Extended track updated to v2025.2.5.2.
+- Rapid track updated to v2026.1.1.0.
+
+#### July 24, 2026
+
+##### Improvements
+
+- Support for three-region [Replicate across Regions](../cloud-basics/create-clusters/create-clusters-multisync/) clusters that are resilient to 2 availability zone failures. This configuration requires a minimum of 5 nodes, across 5 availability zones, across 3 regions: two regions have 2 zones while the third region has a single zone. This [replication factor](/stable/architecture/docdb-replication/replication/#replication-factor) 5 cluster provides quicker failover; with two replicas in the preferred region, when a leader fails, a local follower can be elected as a leader, rather than a follower in a different region. The cluster can be scaled in increments of 2-2-1 nodes per region.
+
+##### Database
+
+- Extended track updated to v2024.2.10.0.
+- Rapid track updated to v2025.2.4.1.
+
+#### June 30, 2026
+
+##### Improvements
+
+- {{<tags/feature/ga>}}Support for [point-in-time recovery](../cloud-clusters/aeon-pitr/) using database clones is now GA. Create a zero-copy, independent writable clone of your database at a point in time for recovery or testing.
+
+##### Database
+
+- Extended track updated to v2024.2.9.1.
+- Rapid track updated to v2025.2.3.2.
+
+#### May 27, 2026
+
+##### New features
+
+- [Release Tracks](../cloud-basics/create-clusters-overview/#yugabytedb-version) simplified. Release tracks have been reduced from four to two new tracks: _Extended_, for mission-critical workloads, and _Rapid_, for early access to the latest YugabyteDB capabilities. Clusters previously on the Innovation and Production tracks are now on Extended; and those on the Early Access and Preview tracks are now on Rapid.
+
+##### Database
+
+- Extended (previously Production) track updated to v2024.2.9.0.
+- Rapid (previously Early Access) track updated to v2025.2.3.0.
+- Innovation migrated to Extended.
+- Preview migrated to Rapid.
+
 #### April 28, 2026
 
 ##### New features
@@ -176,7 +250,7 @@ rightNav:
 
 ##### New features
 
-- YugabyteDB v2.25.0.0 featuring support for PostgreSQL 15 is now available for testing on the Preview database track. To test it out, [create a Sandbox](../cloud-basics/create-clusters/create-clusters-free/) cluster with the Database version set to the Preview track.
+- YugabyteDB v2.25.0.0 featuring support for PostgreSQL 15 is now available for testing on the Preview database track. To test it out, [create a Sandbox](../cloud-basics/create-clusters/#sandbox-clusters) cluster with the Database version set to the Preview track.
   - [YugabyteDB v2.25.0.0 Release Notes](/stable/releases/ybdb-releases/end-of-life/v2.25/)
   - [PostgreSQL 15 features](/stable/api/ysql/pg15-features/)
   - [YugabyteDB Levels Up with PG15 Features](https://www.yugabyte.com/blog/postgresql-compatibility-new-yugabytedb-pg15-features/)

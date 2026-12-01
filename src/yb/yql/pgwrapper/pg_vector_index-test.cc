@@ -11,31 +11,24 @@
 // under the License.
 //
 
-#include <queue>
-
-#include "yb/client/client_error.h"
-#include "yb/client/client_fwd.h"
-#include "yb/client/meta_cache.h"
-#include "yb/client/snapshot_test_util.h"
-#include "yb/client/table.h"
-
 #include "yb/consensus/consensus.h"
-#include "yb/consensus/log.h"
 
 #include "yb/docdb/doc_read_context.h"
 #include "yb/docdb/doc_vector_index.h"
 
-#include "yb/docdb/docdb_util.h"
-#include "yb/integration-tests/cluster_itest_util.h"
+#include "yb/dockv/partition.h"
+
+#include "yb/fs/fs_manager.h"
+
+#include "yb/master/catalog_entity_info.h"
 
 #include "yb/qlexpr/index.h"
 
-#include "yb/rocksdb/db/db_impl.h"
-#include "yb/rocksdb/db/filename.h"
-#include "yb/rocksdb/sst_dump_tool.h"
+#include "yb/rpc/messenger.h"
+#include "yb/rpc/rpc_introspection.pb.h"
 
-#include "yb/tablet/kv_formatter.h"
 #include "yb/tablet/tablet.h"
+#include "yb/tablet/tablet_metadata.h"
 #include "yb/tablet/tablet_peer.h"
 #include "yb/tablet/tablet_vector_indexes.h"
 
@@ -46,591 +39,74 @@
 #include "yb/tserver/tablet_server.h"
 
 #include "yb/util/backoff_waiter.h"
-#include "yb/util/path_util.h"
+#include "yb/util/countdown_latch.h"
+#include "yb/util/metrics.h"
+#include "yb/util/status_log.h"
+#include "yb/util/sync_point.h"
 #include "yb/util/test_thread_holder.h"
 
-#include "yb/vector_index/distance.h"
-#include "yb/vector_index/usearch_include_wrapper_internal.h"
+#include "yb/vector_index/vector_lsm.h"
 
-#include "yb/yql/pgwrapper/pg_mini_test_base.h"
+#include "yb/yql/pgwrapper/pg_test_utils.h"
+#include "yb/yql/pgwrapper/pg_vector_index_test_base.h"
 
-DECLARE_bool(TEST_skip_process_apply);
-DECLARE_bool(TEST_use_custom_varz);
-DECLARE_bool(TEST_vector_index_exact);
+METRIC_DECLARE_histogram(handler_latency_yb_tserver_PgClientService_Perform);
+METRIC_DECLARE_histogram(handler_latency_yb_tserver_TabletServerService_Read);
+
+DECLARE_bool(enable_automatic_tablet_splitting);
+DECLARE_bool(pg_client_use_shared_memory);
 DECLARE_bool(vector_index_enable_compactions);
+DECLARE_bool(vector_index_enable_pk_routing);
+DECLARE_bool(vector_index_include_into_post_split_compaction);
 DECLARE_bool(vector_index_no_deletions_skip_filter_check);
-DECLARE_string(vector_index_backend);
-DECLARE_bool(ysql_enable_packed_row);
-DECLARE_bool(ysql_enable_auto_analyze);
-DECLARE_bool(ysql_enable_auto_analyze_infra);
-DECLARE_bool(ysql_use_packed_row_v2);
+DECLARE_bool(vector_index_store_payload);
+DECLARE_bool(ysql_enable_cdr_metadata);
+DECLARE_bool(ysql_yb_ddl_transaction_block_enabled);
+DECLARE_bool(yb_enable_read_committed_isolation);
+DECLARE_bool(TEST_vector_index_exact);
 DECLARE_double(TEST_transaction_ignore_applying_probability);
-DECLARE_int32(cleanup_split_tablets_interval_sec);
-DECLARE_int32(rocksdb_level0_file_num_compaction_trigger);
-DECLARE_int32(timestamp_history_retention_interval_sec);
+DECLARE_int32(priority_thread_pool_size);
+DECLARE_int32(ysql_client_read_write_timeout_ms);
+DECLARE_string(vector_index_backend);
 DECLARE_uint32(vector_index_concurrent_reads);
 DECLARE_uint32(vector_index_concurrent_writes);
-DECLARE_uint32(vector_index_num_compactions_limit);
-DECLARE_uint64(vector_index_initial_chunk_size);
+DECLARE_uint32(vector_index_tenant_hash_group_and_range_components);
 DECLARE_uint64(vector_index_max_insert_tasks);
-
-METRIC_DECLARE_histogram(handler_latency_yb_tserver_TabletServerService_Read);
+DECLARE_uint64(vector_index_max_merge_tasks);
+DECLARE_uint64(vector_index_task_size);
 
 namespace yb::docdb {
 
 extern bool TEST_vector_index_filter_allowed;
 extern size_t TEST_vector_index_max_checked_entries;
 
-}
+} // namespace yb::docdb
 
 namespace yb::tablet {
 
-extern bool TEST_block_after_backfilling_first_vector_index_chunks;
+extern bool TEST_block_after_backfilling_first_vector_index_batch;
 extern bool TEST_fail_on_seq_scan_with_vector_indexes;
 
-}
+} // namespace yb::tablet
 
 namespace yb::vector_index {
 
 extern MonoDelta TEST_sleep_during_flush;
 
-}
+} // namespace yb::vector_index
 
 namespace yb::pgwrapper {
 
-YB_STRONGLY_TYPED_BOOL(AddFilter);
-YB_STRONGLY_TYPED_BOOL(Backfill);
-
-using FloatVector = std::vector<float>;
-const std::string kVectorIndexName = "vi";
-
-const unum::usearch::byte_t* VectorToBytePtr(const FloatVector& vector) {
-  return pointer_cast<const unum::usearch::byte_t*>(vector.data());
-}
-
-YB_DEFINE_ENUM(VectorIndexEngine, (kUsearch)(kYbHnswUsearch)(kHnswlib)(kYbHnswHnswlib));
-YB_DEFINE_ENUM(PackingMode, (kNone)(kV1)(kV2));
-
-////////////////////////////////////////////////////////
-// PgVectorIndexTestBase
-////////////////////////////////////////////////////////
-
-class PgVectorIndexTestBase : public PgMiniTestBase {
- protected:
-  virtual bool IsColocated() const = 0;
-  virtual VectorIndexEngine Engine() const = 0;
-  virtual PackingMode GetPackingMode() const = 0;
-
-  virtual int GetFileNumCompactionTrigger() {
-    return 5;
-  }
-
-  void SetUp() override {
-    ANNOTATE_UNPROTECTED_WRITE(FLAGS_TEST_use_custom_varz) = true;
-    ANNOTATE_UNPROTECTED_WRITE(FLAGS_TEST_vector_index_exact) = true;
-    ANNOTATE_UNPROTECTED_WRITE(FLAGS_vector_index_enable_compactions) = true;
-    ANNOTATE_UNPROTECTED_WRITE(FLAGS_vector_index_num_compactions_limit) = 0;
-    auto packing_mode = GetPackingMode();
-    ANNOTATE_UNPROTECTED_WRITE(FLAGS_ysql_enable_packed_row) = packing_mode != PackingMode::kNone;
-    ANNOTATE_UNPROTECTED_WRITE(FLAGS_ysql_use_packed_row_v2) = packing_mode == PackingMode::kV2;
-    switch (Engine()) {
-      case VectorIndexEngine::kUsearch:
-        ANNOTATE_UNPROTECTED_WRITE(FLAGS_vector_index_backend) = "usearch";
-        break;
-      case VectorIndexEngine::kYbHnswUsearch:
-        ANNOTATE_UNPROTECTED_WRITE(FLAGS_vector_index_backend) = "yb_hnsw";
-        break;
-      case VectorIndexEngine::kHnswlib:
-        ANNOTATE_UNPROTECTED_WRITE(FLAGS_vector_index_backend) = "hnswlib";
-        break;
-      case VectorIndexEngine::kYbHnswHnswlib:
-        ANNOTATE_UNPROTECTED_WRITE(FLAGS_vector_index_backend) = "yb_hnsw_hnswlib";
-        break;
-    }
-
-    // Make sure compaction has predictable trigger threshold.
-    ANNOTATE_UNPROTECTED_WRITE(FLAGS_rocksdb_level0_file_num_compaction_trigger) =
-        GetFileNumCompactionTrigger();
-
-    // Disable auto analyze in this test suite because auto analyze runs
-    // analyze which can violate the check used in this test suite:
-    // !TEST_fail_on_seq_scan_with_vector_indexes || pgsql_read_request.has_ybctid_column_value()
-    ANNOTATE_UNPROTECTED_WRITE(FLAGS_ysql_enable_auto_analyze) = false;
-    // (Auto-Analyze #28666)
-    ANNOTATE_UNPROTECTED_WRITE(FLAGS_ysql_enable_auto_analyze_infra) = false;
-    itest::SetupQuickSplit(1_KB);
-
-    PgMiniTestBase::SetUp();
-
-    tablet::TEST_fail_on_seq_scan_with_vector_indexes = true;
-  }
-
-  std::string DbName() {
-    return IsColocated() ? "colocated_db" : "yugabyte";
-  }
-
-  Result<PGConn> Connect() const override {
-    return IsColocated() ? ConnectToDB("colocated_db") : PgMiniTestBase::Connect();
-  }
-
-  Result<PGConn> MakeTable(size_t dimensions = 3) {
-    auto colocated = IsColocated();
-    auto conn = VERIFY_RESULT(PgMiniTestBase::Connect());
-    std::string create_suffix;
-    if (colocated) {
-      create_suffix = " WITH (COLOCATED = 1)";
-      RETURN_NOT_OK(conn.ExecuteFormat("CREATE DATABASE colocated_db COLOCATION = true"));
-      conn = VERIFY_RESULT(Connect());
-    } else if (num_pre_split_tablets_) {
-      create_suffix += Format("SPLIT INTO $0 TABLETS", num_pre_split_tablets_);
-    }
-    RETURN_NOT_OK(conn.Execute("CREATE EXTENSION vector"));
-    RETURN_NOT_OK(conn.ExecuteFormat(
-        "CREATE TABLE test (id bigserial PRIMARY KEY, embedding vector($0))$1",
-        dimensions, create_suffix));
-
-    dimensions_ = dimensions;
-    return conn;
-  }
-
-  Status CreateIndex(
-       PGConn& conn, const std::string& index_name = kVectorIndexName,
-       std::optional<vector_index::DistanceKind> distance_kind = std::nullopt,
-       const std::string& column = std::string()) {
-    return conn.ExecuteFormat(
-        "CREATE INDEX $1 ON test USING ybhnsw ($2 $0) "
-            "WITH (ef_construction = 256, m = 32, m0 = 128)",
-        VectorOpsName(distance_kind.value_or(distance_kind_)), index_name,
-        column.empty() ? "embedding" : column);
-  }
-
-  Result<PGConn> MakeIndex(size_t dimensions = 3, bool table_exists = false) {
-    auto conn =  VERIFY_RESULT(table_exists ? Connect() : MakeTable(dimensions));
-    RETURN_NOT_OK(CreateIndex(conn));
-    return conn;
-  }
-
-  Result<PGConn> MakeIndexAndFill(
-      size_t num_rows, Backfill backfill = Backfill::kFalse, bool keep_vectors = false);
-  Result<PGConn> MakeIndexAndFillRandom(size_t num_rows);
-  Status InsertRows(PGConn& conn, size_t start_row, size_t end_row, bool keep_vectors = false);
-  Status InsertRandomRows(PGConn& conn, size_t num_rows);
-
-  void VerifyRead(PGConn& conn, size_t limit, AddFilter add_filter);
-  void VerifyRows(
-      PGConn& conn, AddFilter add_filter, const std::vector<std::string>& expected,
-      int64_t limit = -1);
-  void VerifyRows(
-      PGConn& conn, const std::string& filter, const std::vector<std::string>& expected,
-      int64_t limit = -1);
-  [[nodiscard]] bool RowsMatch(
-      PGConn& conn, const std::string& filter, const std::vector<std::string>& expected,
-      int64_t limit = -1);
-
-  // Returns number of vectors actually returned by the search.
-  template <typename IdxExtractor>
-  Result<size_t> FetchAndVerifyOrder(
-      PGConn& conn, const FloatVector& query_vector, size_t limit, IdxExtractor&& extractor);
-
-  Result<size_t> FetchAndVerifyOrder(PGConn& conn, const FloatVector& query_vector, size_t limit) {
-    return FetchAndVerifyOrder(
-        conn, query_vector, limit, [](auto key) -> Result<size_t> { return key; });
-  }
-
-  FloatVector Vector(int64_t id) {
-    CHECK_GT(dimensions_, 0);
-    FloatVector vector(dimensions_);
-    std::ranges::generate(vector, [id, n{1LL}]() mutable { return id * n++; });
-    return vector;
-  }
-
-  FloatVector RandomVector() {
-    if (real_dimensions_ == 0) {
-      return RandomFloatVector(dimensions_, distribution_, &rng_);
-    }
-
-    if (shuffle_vector_.empty()) {
-      shuffle_vector_.resize(dimensions_);
-      for (size_t i = 0; i != shuffle_vector_.size(); ++i) {
-        shuffle_vector_[i] = i % real_dimensions_;
-      }
-      std::shuffle(shuffle_vector_.begin(), shuffle_vector_.end(), rng_);
-    }
-    auto real_vector = RandomFloatVector(real_dimensions_, distribution_, &rng_);
-    decltype(real_vector) result(dimensions_);
-    for (size_t j = 0; j != dimensions_; ++j) {
-      result[j] = real_vector[shuffle_vector_[j]];
-    }
-    return result;
-  }
-
-  std::string BuildRow(int64_t id, const std::string& value) {
-    return Format("$0, $1", id, value);
-  }
-
-  std::string ExpectedRow(int64_t id) {
-    return BuildRow(id, AsString(Vector(id)));
-  }
-
-  std::vector<std::string> ExpectedRows(size_t limit) {
-    std::vector<std::string> expected;
-    for (size_t i = 1; i <= limit; ++i) {
-      expected.push_back(ExpectedRow(i));
-    }
-    return expected;
-  }
-
-  const char* VectorOpsName() const {
-    using vector_index::DistanceKind;
-    return VectorOpsName(distance_kind_);
-  }
-
-  static const char* VectorOpsName(vector_index::DistanceKind distance_kind) {
-    using vector_index::DistanceKind;
-    switch (distance_kind) {
-      case DistanceKind::kL2Squared:
-        return "vector_l2_ops";
-      case DistanceKind::kInnerProduct:
-        return "vector_ip_ops";
-      case DistanceKind::kCosine:
-        return "vector_cosine_ops";
-    }
-    FATAL_INVALID_ENUM_VALUE(DistanceKind, distance_kind);
-  }
-
-  const char* VectorOp() const {
-    using vector_index::DistanceKind;
-    switch (distance_kind_) {
-      case DistanceKind::kL2Squared:
-        return "<->";
-      case DistanceKind::kInnerProduct:
-        return "<#>";
-      case DistanceKind::kCosine:
-        return "<=>";
-    }
-    FATAL_INVALID_ENUM_VALUE(DistanceKind, distance_kind_);
-  }
-
-  unum::usearch::metric_kind_t UsearchMetricKind() const {
-    using vector_index::DistanceKind;
-    switch (distance_kind_) {
-      case DistanceKind::kL2Squared:
-        return unum::usearch::metric_kind_t::l2sq_k;
-      case DistanceKind::kInnerProduct:
-        return unum::usearch::metric_kind_t::ip_k;
-      case DistanceKind::kCosine:
-        return unum::usearch::metric_kind_t::cos_k;
-    }
-    FATAL_INVALID_ENUM_VALUE(DistanceKind, distance_kind_);
-  }
-
-  template <class Vector>
-  std::string DistanceToQuery(const Vector& vector) const {
-    return Format("embedding $0 '$1'", VectorOp(), vector);
-  }
-
-  template <class Vector>
-  std::string IndexQuerySuffix(const Vector& vector, size_t limit) const {
-    return Format(" ORDER BY $0 LIMIT $1", DistanceToQuery(vector), limit);
-  }
-
-  Status RunSstDump(tablet::KVFormatter& formatter, const std::string& db_path) {
-    SCHECK(!db_path.empty(), InvalidArgument, "");
-
-    std::vector<std::string> input_args = {
-      "./sst_dump", Format("--file=$0", db_path),
-      "--output_format=decoded_regulardb", "--command=scan",
-    };
-
-    std::vector<char*> args;
-    for (auto& arg : input_args) {
-      args.push_back(arg.data());
-    }
-
-    rocksdb::SSTDumpTool tool(&formatter);
-    testing::internal::CaptureStdout();
-    auto ret = tool.Run(narrow_cast<int>(args.size()), args.data());
-    testing::internal::GetCapturedStdout();
-    return !ret ? Status::OK() : STATUS(RuntimeError, Format("sst_dump failed with $0", ret));
-  }
-
-  Status WaitNoBackgroundInserts();
-
-  std::vector<FloatVector> vectors_;
-  std::uniform_real_distribution<> distribution_;
-  std::mt19937_64 rng_{42};
-  vector_index::DistanceKind distance_kind_ = vector_index::DistanceKind::kL2Squared;
-  size_t dimensions_ = 0;
-  size_t real_dimensions_ = 0;
-  std::vector<size_t> shuffle_vector_;
-  size_t num_pre_split_tablets_ = 0;
-};
-
-Status PgVectorIndexTestBase::WaitNoBackgroundInserts() {
-  auto cond = [this]() -> Result<bool> {
-    auto peers = ListTabletPeers(cluster_.get(), ListPeersFilter::kAll);
-    for (const auto& peer : peers) {
-      auto list = VERIFY_RESULT(peer->shared_tablet())->vector_indexes().List();
-      if (!list) {
-        continue;
-      }
-      for (const auto& index : *list) {
-        if (index->TEST_HasBackgroundInserts()) {
-          LOG(INFO) << "Index " << index->ToString() << " has background inserts";
-          return false;
-        }
-      }
-    }
-    return true;
-  };
-  return WaitFor(cond, 30s * kTimeMultiplier, "Wait no background inserts");
-}
-
-Status PgVectorIndexTestBase::InsertRows(
-    PGConn& conn, size_t start_row, size_t end_row, bool keep_vectors) {
-  SCHECK_GE(end_row, start_row, InvalidArgument, "");
-
-  if (keep_vectors) {
-    vectors_.reserve(vectors_.capacity() + end_row - start_row + 1);
-  }
-
-  RETURN_NOT_OK(conn.StartTransaction(IsolationLevel::SNAPSHOT_ISOLATION));
-  for (auto i = start_row; i <= end_row; ++i) {
-    auto vector = Vector(i);
-    RETURN_NOT_OK(conn.ExecuteFormat(
-        "INSERT INTO test VALUES ($0, '$1')", i, AsString(vector)));
-    VLOG_WITH_FUNC(2) << "Inserted: " << AsString(vector);
-    if (keep_vectors) {
-      vectors_.push_back(std::move(vector));
-    }
-  }
-  return conn.CommitTransaction();
-}
-
-Status PgVectorIndexTestBase::InsertRandomRows(PGConn& conn, size_t num_rows) {
-  RETURN_NOT_OK(conn.StartTransaction(IsolationLevel::SNAPSHOT_ISOLATION));
-  for (size_t i = 0; i != num_rows; ++i) {
-    auto vector = RandomVector();
-    RETURN_NOT_OK(conn.ExecuteFormat(
-       "INSERT INTO test VALUES ($0, '$1')", vectors_.size(), AsString(vector)));
-    vectors_.push_back(std::move(vector));
-  }
-  return conn.CommitTransaction();
-}
-
-Result<PGConn> PgVectorIndexTestBase::MakeIndexAndFill(
-    size_t num_rows, Backfill backfill, bool keep_vectors) {
-  auto conn = VERIFY_RESULT(MakeTable());
-  if (backfill) {
-    ANNOTATE_UNPROTECTED_WRITE(FLAGS_vector_index_initial_chunk_size) = num_rows / 5 + 1;
-    RETURN_NOT_OK(InsertRows(conn, 1, num_rows, keep_vectors));
-    std::future<void> future;
-    if (tablet::TEST_block_after_backfilling_first_vector_index_chunks) {
-      future = std::async([this] {
-        std::this_thread::sleep_for(1s);
-        CHECK_OK(cluster_->mini_tablet_server(1)->Restart());
-        ANNOTATE_UNPROTECTED_WRITE(tablet::TEST_block_after_backfilling_first_vector_index_chunks)
-            = false;
-        std::this_thread::sleep_for(5s * kTimeMultiplier);
-      });
-    }
-    RETURN_NOT_OK(CreateIndex(conn));
-    if (future.valid()) {
-      future.get();
-    }
-  } else {
-    RETURN_NOT_OK(CreateIndex(conn));
-    RETURN_NOT_OK(InsertRows(conn, 1, num_rows, keep_vectors));
-  }
-  return conn;
-}
-
-Result<PGConn> PgVectorIndexTestBase::MakeIndexAndFillRandom(size_t num_rows) {
-  auto conn = VERIFY_RESULT(MakeIndex(dimensions_));
-  RETURN_NOT_OK(InsertRandomRows(conn, num_rows));
-  return conn;
-}
-
-bool PgVectorIndexTestBase::RowsMatch(
-    PGConn& conn, const std::string& filter, const std::vector<std::string>& expected,
-    int64_t limit) {
-  if (limit >= 0 && make_unsigned(limit) < expected.size()) {
-    std::vector<std::string> new_expected(expected.begin(), expected.begin() + limit);
-    return RowsMatch(conn, filter, new_expected, limit);
-  }
-  auto query = Format(
-      "SELECT * FROM test AS t $0$1", filter,
-      IndexQuerySuffix("[0.0, 0.0, 0.0]", limit < 0 ? expected.size() : make_unsigned(limit)));
-  LOG_WITH_FUNC(INFO) << "   Query: " << AsString(query);
-  auto result = CHECK_RESULT((conn.FetchRows<RowAsString>(query)));
-  LOG_WITH_FUNC(INFO) << "  Result: " << AsString(result);
-  LOG_WITH_FUNC(INFO) << "Expected: " << AsString(expected);
-  bool ok = true;
-  if (result.size() != expected.size()) {
-    LOG_WITH_FUNC(INFO)
-        << "Wrong number of results: " << result.size() << ", while " << expected.size()
-        << " expected";
-    ok = false;
-  }
-  for (size_t i = 0; i != std::min(result.size(), expected.size()); ++i) {
-    if (result[i] != expected[i]) {
-      LOG_WITH_FUNC(INFO)
-          << "Wrong row " << i << ": " << result[i] << " instead of " << expected[i];
-      ok = false;
-    }
-  }
-  return ok;
-}
-
-void PgVectorIndexTestBase::VerifyRows(
-    PGConn& conn, const std::string& filter, const std::vector<std::string>& expected,
-    int64_t limit) {
-  ASSERT_TRUE(RowsMatch(conn, filter, expected, limit));
-}
-
-void PgVectorIndexTestBase::VerifyRows(
-    PGConn& conn, AddFilter add_filter, const std::vector<std::string>& expected, int64_t limit) {
-  VerifyRows(conn, add_filter ? "WHERE id + 3 <= 5" : "", expected, limit);
-}
-
-void PgVectorIndexTestBase::VerifyRead(PGConn& conn, size_t limit, AddFilter add_filter) {
-  VerifyRows(conn, add_filter, ExpectedRows(limit));
-}
-
-template <typename IdxExtractor>
-Result<size_t> PgVectorIndexTestBase::FetchAndVerifyOrder(
-    PGConn& conn, const FloatVector& query_vector, size_t limit, IdxExtractor&& extractor) {
-  SCHECK_GT(vectors_.size(), 0, IllegalState, "Vectors must be filled");
-
-  auto query = "SELECT id FROM test" + IndexQuerySuffix(query_vector, limit);
-  auto result = VERIFY_RESULT(conn.FetchRows<int64_t>(query));
-
-  unum::usearch::metric_punned_t metric(
-      dimensions_, UsearchMetricKind(), unum::usearch::scalar_kind_t::f32_k);
-
-  std::vector<typename unum::usearch::metric_punned_t::result_t> distances;
-  distances.reserve(result.size());
-  const auto* query_byte_vector = VectorToBytePtr(query_vector);
-  for (auto key : result) {
-    size_t idx = VERIFY_RESULT(extractor(key));
-    const auto* byte_vector = VectorToBytePtr(vectors_[idx]);
-    distances.push_back(metric(query_byte_vector, byte_vector));
-  }
-
-  LOG_WITH_FUNC(INFO) << "Requested: " << limit << ", found: " << result.size();
-  VLOG_WITH_FUNC(2) << "   Result: " << AsString(result);
-  VLOG_WITH_FUNC(2) << "Distances: " << AsString(distances);
-
-  bool is_ordered = std::ranges::is_sorted(distances);
-  SCHECK(is_ordered, InternalError, "Order does not match");
-
-  return result.size();
-}
-
-////////////////////////////////////////////////////////
-// PgVectorIndexTestParamsDecorator
-////////////////////////////////////////////////////////
-
-template <typename TestParam>
-struct TestParamTraits {
-  // Expected interface of specializations:
-  using ParamType = TestParam;
-  static bool IsColocated(const ParamType& param);
-  static VectorIndexEngine Engine(const ParamType& param);
-  static PackingMode GetPackingMode(const ParamType& param);
-  static auto TestParamGenerator();
-  static auto TestParamNameGenerator();
-
-  // To prevent accidental creation.
-  TestParamTraits() = delete;
-};
-
-template <typename TestClass, typename TestParam>
-requires(std::is_base_of_v<PgVectorIndexTestBase, TestClass>)
-class PgVectorIndexTestParamsDecoratorBase
-    : public TestClass,
-      public testing::WithParamInterface<TestParam> {
- public:
-  using ParamTraits = TestParamTraits<TestParam>;
-
- protected:
-  bool IsColocated() const override {
-    return ParamTraits::IsColocated(this->GetParam());
-  }
-
-  VectorIndexEngine Engine() const override {
-    return ParamTraits::Engine(this->GetParam());
-  }
-
-  PackingMode GetPackingMode() const override {
-    return ParamTraits::GetPackingMode(this->GetParam());
-  }
-};
-
-#define MAKE_VECTOR_INDEX_PARAM_TEST_SUITE(test_suite_name) \
-        INSTANTIATE_TEST_SUITE_P(, \
-            test_suite_name, \
-            test_suite_name::ParamTraits::TestParamGenerator(), \
-            test_suite_name::ParamTraits::TestParamNameGenerator())
-
-std::string ParamsToString(
-    std::optional<bool> is_colocated, VectorIndexEngine engine, PackingMode packing_mode) {
-  return Format(
-      "$0$1$2",
-      !is_colocated.has_value() ? "" : *is_colocated ? "Colocated" : "Distributed",
-      engine == VectorIndexEngine::kUsearch ? "" : ToString(engine).substr(1),
-      packing_mode == PackingMode::kNone ? "" : "Packing" + ToString(packing_mode).substr(1));
-}
-
-////////////////////////////////////////////////////////
-// PgVectorIndexTest
-////////////////////////////////////////////////////////
-
-using PgVectorIndexTestParam = std::tuple<bool, VectorIndexEngine, PackingMode>;
-
-template <>
-struct TestParamTraits<PgVectorIndexTestParam> {
-  using ParamType = PgVectorIndexTestParam;
-
-  static bool IsColocated(const ParamType& param) {
-    return std::get<0>(param);
-  }
-
-  static VectorIndexEngine Engine(const ParamType& param) {
-    return std::get<1>(param);
-  }
-
-  static PackingMode GetPackingMode(const ParamType& param) {
-    return std::get<2>(param);
-  }
-
-  static auto TestParamGenerator() {
-    return testing::Combine(
-        testing::Bool(),
-        testing::ValuesIn(kVectorIndexEngineArray),
-        testing::ValuesIn(kPackingModeArray));
-  }
-
-  static auto TestParamNameGenerator() {
-    return [](const testing::TestParamInfo<ParamType>& param_info) -> std::string {
-      auto engine = Engine(param_info.param);
-      auto packing_mode = GetPackingMode(param_info.param);
-      return ParamsToString(IsColocated(param_info.param), engine, packing_mode);
-    };
-  }
-};
-
-template <typename TestClass>
-using PgVectorIndexTestParamsDecorator =
-    PgVectorIndexTestParamsDecoratorBase<TestClass, PgVectorIndexTestParam>;
+YB_STRONGLY_TYPED_BOOL(UseSharedMemory);
 
 class PgVectorIndexTest : public PgVectorIndexTestParamsDecorator<PgVectorIndexTestBase> {
  protected:
   void TestSimple(bool table_exists = false);
   void TestManyRows(AddFilter add_filter, Backfill backfill = Backfill::kFalse);
-  void TestRestart(tablet::FlushFlags flush_flags);
   void TestMetric(const std::string& expected);
   void TestRandom();
+  void TestNullVectorsInIntents(bool commit);
+  void TestPerformDeadlineWithStuckLocalWrite(UseSharedMemory use_shared_memory);
 };
 
 MAKE_VECTOR_INDEX_PARAM_TEST_SUITE(PgVectorIndexTest);
@@ -706,6 +182,37 @@ TEST_P(PgVectorIndexTest, Simple) {
   TestSimple();
 }
 
+// A row written while a replication origin is set carries a CDR stamp on its packed value, so the
+// value no longer begins with the packed row marker. The vector index updater finds the packed row
+// by reading that first byte; if it does not decode past the control fields the row never reaches
+// the index and an ANN query silently misses it, with nothing to indicate anything was dropped.
+//
+// Only the packed parameterizations exercise this. Without packing the row is written as loose
+// column entries and the updater takes the column-keyed branch, which never reads a row-level
+// value; those runs pass either way.
+TEST_P(PgVectorIndexTest, StampedRowReachesTheIndex) {
+  ANNOTATE_UNPROTECTED_WRITE(FLAGS_ysql_enable_cdr_metadata) = true;
+  docdb::TEST_vector_index_filter_allowed = false;
+
+  auto conn = ASSERT_RESULT(MakeIndex(3));
+  ASSERT_OK(conn.Fetch("SELECT pg_replication_origin_create('cdr_vector_test')"));
+  ASSERT_OK(conn.Fetch("SELECT pg_replication_origin_session_setup('cdr_vector_test')"));
+
+  // The source commit time as well as the origin. A write is stamped only when both are known, so
+  // attaching the session to an origin and stopping there would leave these rows unstamped and
+  // this test asserting nothing.
+  ASSERT_OK(conn.Execute("BEGIN"));
+  ASSERT_OK(conn.Fetch(
+      "SELECT pg_replication_origin_xact_setup('0/1', '2026-01-01 00:00:00+00'::timestamptz)"));
+  ASSERT_OK(conn.Execute("INSERT INTO test VALUES (1, '[1.0, 0.5, 0.25]')"));
+  ASSERT_OK(conn.Execute("INSERT INTO test VALUES (2, '[0.125, 0.375, 0.25]')"));
+  ASSERT_OK(conn.Execute("COMMIT"));
+
+  auto result = ASSERT_RESULT(conn.FetchAllAsString(
+      "SELECT * FROM test" + IndexQuerySuffix("[1.0, 0.4, 0.3]", 5)));
+  ASSERT_EQ(result, "1, [1, 0.5, 0.25]; 2, [0.125, 0.375, 0.25]");
+}
+
 TEST_P(PgVectorIndexTest, NotApplied) {
   ANNOTATE_UNPROTECTED_WRITE(FLAGS_TEST_transaction_ignore_applying_probability) = 1.0;
   TestSimple();
@@ -728,6 +235,44 @@ TEST_P(PgVectorIndexTest, DropWithFlush) {
         tablet::FlushMode::kAsync, tablet::FlushFlags::kVectorIndexes));
   });
   ASSERT_OK(conn.Execute("DROP INDEX " + kVectorIndexName));
+}
+
+// Regression test for GH#30640: DROP INDEX on a colocated, partitioned table
+// fails with "current transaction is expired or aborted".
+TEST_P(PgVectorIndexTest, DropPartitioned) {
+  tablet::TEST_fail_on_seq_scan_with_vector_indexes = false;
+
+  auto colocated = IsColocated();
+  auto conn = ASSERT_RESULT(PgMiniTestBase::Connect());
+  if (colocated) {
+    ASSERT_OK(conn.Execute("CREATE DATABASE colocated_db COLOCATION = true"));
+    conn = ASSERT_RESULT(Connect());
+  }
+  ASSERT_OK(conn.Execute("CREATE EXTENSION vector"));
+
+  ASSERT_OK(conn.Execute(
+      "CREATE TABLE test (id int, v1 varchar(100), vec_col vector(2), "
+      "PRIMARY KEY (id, v1)) PARTITION BY LIST(v1)"));
+  ASSERT_OK(conn.Execute(
+      "CREATE TABLE test_part_a PARTITION OF test FOR VALUES IN ('cat a')"));
+  ASSERT_OK(conn.Execute(
+      "CREATE TABLE test_part_b PARTITION OF test FOR VALUES IN ('cat b')"));
+  ASSERT_OK(conn.Execute(
+      "CREATE TABLE test_part_default PARTITION OF test DEFAULT"));
+
+  ASSERT_OK(conn.Execute(
+      "INSERT INTO test (id, v1, vec_col) "
+      "SELECT i, "
+      "  CASE WHEN i % 3 = 0 THEN 'cat a' "
+      "       WHEN i % 3 = 1 THEN 'cat b' "
+      "       ELSE 'cat c' END, "
+      "  ('[' || (i % 10)::text || ',' || ((i + 1) % 10)::text || ']')::vector "
+      "FROM generate_series(1, 100) AS s(i)"));
+
+  ASSERT_OK(conn.Execute(
+      "CREATE INDEX vi_part ON test USING ybhnsw (vec_col vector_l2_ops)"));
+
+  ASSERT_OK(conn.Execute("DROP INDEX vi_part"));
 }
 
 void PgVectorIndexTest::TestManyRows(AddFilter add_filter, Backfill backfill) {
@@ -761,25 +306,44 @@ TEST_P(PgVectorIndexTest, ManyRowsWithBackfill) {
   ANNOTATE_UNPROTECTED_WRITE(FLAGS_vector_index_concurrent_writes) = 1;
   ANNOTATE_UNPROTECTED_WRITE(FLAGS_vector_index_max_insert_tasks) = 1;
   TestManyRows(AddFilter::kFalse, Backfill::kTrue);
+
+  auto indexes = ListVectorIndexes(cluster_.get());
+  ASSERT_GT(indexes.size(), 0);
+
+  // Each replica backfills its own data, but CREATE INDEX only waits for the leader. So wait for
+  // every replica's backfill to finish before checking the progress metric, otherwise followers
+  // could still be mid-backfill.
+  for (const auto& index : indexes) {
+    ASSERT_OK(WaitFor(
+        [&index] { return index->BackfillDone(); }, 60s * kTimeMultiplier, "Backfill done"));
+  }
+
+  // backfill_inserted_entries is a table-level metric, so all tablets of the index living on the
+  // same tserver share one counter. Sum the distinct counters and the per-tablet entry counts:
+  // without restarts every entry is backfilled exactly once, so the two totals must match.
+  std::unordered_set<Counter*> counted;
+  size_t total_backfilled = 0;
+  size_t total_entries = 0;
+  for (const auto& index : indexes) {
+    total_entries += ASSERT_RESULT(index->TotalEntries());
+    const auto& counter = index->metrics().backfill_inserted_entries;
+    if (counted.insert(counter.get()).second) {
+      total_backfilled += counter->value();
+    }
+  }
+  LOG(INFO) << "Backfilled entries: " << total_backfilled << ", total entries: " << total_entries;
+  ASSERT_GT(total_backfilled, 0);
+  ASSERT_EQ(total_backfilled, total_entries);
 }
 
 TEST_P(PgVectorIndexTest, ManyRowsWithBackfillAndRestart) {
   num_pre_split_tablets_ = 1;
-  ANNOTATE_UNPROTECTED_WRITE(tablet::TEST_block_after_backfilling_first_vector_index_chunks) = true;
+  ANNOTATE_UNPROTECTED_WRITE(tablet::TEST_block_after_backfilling_first_vector_index_batch) = true;
   TestManyRows(AddFilter::kFalse, Backfill::kTrue);
-  auto peers = ListTabletPeers(cluster_.get(), ListPeersFilter::kAll);
   size_t tablet_entries = 0;
-  for (const auto& peer : peers) {
-    auto tablet = peer->shared_tablet_maybe_null();
-    if (!tablet) {
-      continue;
-    }
-    auto list = tablet->vector_indexes().List();
-    if (!list) {
-      continue;
-    }
-    auto current_entries = ASSERT_RESULT((*list)[0]->TotalEntries());
-    LOG(INFO) << "P " << peer->permanent_uuid() << ": Total entries: " << current_entries;
+  for (const auto& index : ListVectorIndexes(cluster_.get())) {
+    auto current_entries = ASSERT_RESULT(index->TotalEntries());
+    LOG(INFO) << index->ToString() << ": Total entries: " << current_entries;
     if (tablet_entries) {
       ASSERT_EQ(tablet_entries, current_entries);
     } else {
@@ -818,42 +382,278 @@ TEST_P(PgVectorIndexTest, ManyReads) {
   threads.WaitAndStop(5s);
 }
 
-void PgVectorIndexTest::TestRestart(tablet::FlushFlags flush_flags) {
-  constexpr size_t kNumRows = 64;
-  constexpr size_t kQueryLimit = 5;
+// Drives concurrent index writes and searches against a single mutable chunk to reproduce (and,
+// with the fix, guard against) the data race where the lock-free search traversal reads node state
+// a concurrent insert is still publishing. The race was in the usearch backend, which is no longer
+// tested; for hnswlib this doubles as a concurrency stress test.
+TEST_P(PgVectorIndexTest, ConcurrentInsertAndSearch) {
+  // Under sanitizers, a single writer and reader is enough to expose (or, with the fix, clear) the
+  // search-vs-insert race, and the run is kept short because sanitizers are much slower. The vector
+  // index insert/search concurrency is left at its default, which is already capped under
+  // sanitizers (see SanitizerCappedConcurrency); forcing it higher made the sustained, CPU-heavy
+  // insert/search traffic starve the cluster's raft heartbeats into cascading RPC timeouts and grow
+  // the usearch search-context memory until the Postgres backends were OOM-killed -- neither being
+  // the race this test guards against.
+  const size_t kWriters = RegularBuildVsSanitizers<size_t>(4, 1);
+  const size_t kReaders = RegularBuildVsSanitizers<size_t>(8, 1);
+  const auto kRunTime = RegularBuildVsSanitizers<std::chrono::seconds>(180s, 30s);
+  constexpr int64_t kBatchSize = 50;
 
-  auto conn = ASSERT_RESULT(MakeIndex());
-  auto peers = ListTabletPeers(cluster_.get(), ListPeersFilter::kNonLeaders);
-  for (const auto& peer : peers) {
-    auto tablet = peer->shared_tablet_maybe_null();
-    if (tablet->vector_indexes().TEST_HasIndexes()) {
-      tablet->TEST_SleepBeforeApplyIntents(5s * kTimeMultiplier);
+  // The base fixture forces exact (brute force) search, which serializes inserts behind a mutex in
+  // IndexWrapperBase::Insert and never traverses the HNSW graph -- both hide the race. Run against
+  // the real index instead, with one insert task per vector so a single mutable chunk receives many
+  // concurrent writes.
+  ANNOTATE_UNPROTECTED_WRITE(FLAGS_TEST_vector_index_exact) = false;
+  ANNOTATE_UNPROTECTED_WRITE(FLAGS_vector_index_task_size) = 1;
+  // Keep everything in a single tablet (hence a single mutable chunk) so writers and readers hit
+  // the same index.
+  ANNOTATE_UNPROTECTED_WRITE(FLAGS_enable_automatic_tablet_splitting) = false;
+  num_pre_split_tablets_ = 1;
+
+  auto conn = ASSERT_RESULT(MakeTable(/* dimensions= */ 64));
+  ASSERT_OK(CreateIndex(conn));
+
+  // Seed a few rows so concurrent readers always have a non-empty index to traverse.
+  ASSERT_OK(InsertBatch(conn, 1, 100));
+
+  std::atomic<int64_t> next_id{1000};
+  TestThreadHolder threads;
+
+  // Cap the number of inserted rows. For the pure hnswlib backends a chunk's in-memory graph is
+  // never released after it is flushed to disk (DoSaveToFile keeps the original index) and each
+  // chunk additionally reserves its estimated size in the block cache, so tracked memory grows with
+  // every inserted vector, reaching the 6.8GB soft limit somewhere near 1M rows. Past that, writes
+  // are rejected and retried for the whole 10 minute YSQL client timeout, so an insert outlives
+  // kRunTime and wedges the thread holder's JoinAll until the test times out.
+  //
+  // Reaching the cap makes the writers exit, which sets the holder's stop flag. In a regular build
+  // hnswlib does not reach it within kRunTime, so kRunTime bounds the insert-vs-search window and
+  // the cap only bounds memory: at 300K the hnswlib peak stays around 1.9GB, well clear of the soft
+  // limit.
+  constexpr int64_t kMaxId = 300000;
+
+  // Writers: keep inserting multi-row batches until the row cap is reached. With task_size=1 every
+  // batch fans out into many concurrent add() calls on the chunk's index. Ids come from a shared
+  // counter so they stay unique across writers; once a chunk fills it rolls into a new mutable one.
+  for (size_t w = 0; w != kWriters; ++w) {
+    threads.AddThreadFunctor([this, &next_id, &stop_flag = threads.stop_flag()] {
+      auto write_conn = ASSERT_RESULT(Connect());
+      while (!stop_flag.load(std::memory_order_acquire) &&
+             next_id.load(std::memory_order_relaxed) < kMaxId) {
+        ASSERT_OK(InsertBatch(
+            write_conn, next_id.fetch_add(kBatchSize, std::memory_order_relaxed), kBatchSize));
+      }
+    });
+  }
+
+  // Readers: continuously search the (mutable) chunk that writers are filling. Returned rows are
+  // not validated; the test checks that concurrent search neither crashes nor fails.
+  for (size_t r = 0; r != kReaders; ++r) {
+    threads.AddThreadFunctor([this, &stop_flag = threads.stop_flag()] {
+      auto read_conn = ASSERT_RESULT(Connect());
+      while (!stop_flag.load(std::memory_order_acquire)) {
+        auto query = Vector(RandomUniformInt<int64_t>(1, 1000));
+        ASSERT_RESULT(read_conn.FetchAllAsString(
+            "SELECT id FROM test" + IndexQuerySuffix(query, 10)));
+      }
+    });
+  }
+
+  threads.WaitAndStop(kRunTime);
+}
+
+// The test parks a compaction task in that window, drops the table to tear the tablet down (freeing
+// the VectorLSM), then resumes the task so it dereferences the freed object in CompactionTask::Run
+// on the priority thread pool -- matching the issue's stack. A raw heap use-after-free only faults
+// reliably under a sanitizer, so the access is made observable in any build by a check inside
+// VectorLSM::LastSerialNo() (which the resumed task calls): the destructor clears
+// options_.thread_pool, turning the use-after-free into a deterministic CHECK failure. Under ASAN
+// the same access additionally reports a heap-use-after-free.
+//
+// Covers https://github.com/yugabyte/yugabyte-db/issues/30554.
+TEST_P(PgVectorIndexTest, CompactionDuringShutdown) {
+  // Disable background compactions so the only task reaching the sync point is the manual
+  // compaction scheduled below.
+  ANNOTATE_UNPROTECTED_WRITE(FLAGS_vector_index_enable_compactions) = false;
+
+  constexpr size_t kNumRows = 64;
+  auto conn = ASSERT_RESULT(MakeIndexAndFill(kNumRows));
+  ASSERT_OK(cluster_->FlushTablets());
+
+  CountDownLatch task_in_window{1};
+  CountDownLatch lsm_freed{1};
+  std::atomic<bool> fired{false};
+
+  auto* sync_point = SyncPoint::GetInstance();
+  sync_point->SetCallBack(
+      "VectorLSM::CompactionTask::Run:AfterCompleted",
+      [&fired, &task_in_window, &lsm_freed](void*) {
+        if (fired.exchange(true)) {
+          return;  // Only orchestrate the first compaction task.
+        }
+        // The task has deregistered itself (so shutdown can complete and free the VectorLSM) but is
+        // about to dereference it again. Let the tablet be torn down, then resume into the
+        // use-after-free.
+        task_in_window.CountDown();
+        ASSERT_TRUE(lsm_freed.WaitFor(60s * kTimeMultiplier));
+      });
+  sync_point->EnableProcessing();
+
+  // Schedule an asynchronous compaction and keep only a weak reference to the index, so the tablet
+  // owns the only strong references and tearing the tablet down frees the VectorLSM.
+  std::weak_ptr<docdb::DocVectorIndex> weak_index;
+  {
+    auto indexes = ListVectorIndexes(cluster_.get());
+    ASSERT_FALSE(indexes.empty()) << "No tablet with a vector index found";
+    weak_index = indexes.front();
+    ASSERT_OK(indexes.front()->Compact());
+  }
+  ASSERT_FALSE(weak_index.expired());
+
+  ASSERT_TRUE(task_in_window.WaitFor(60s * kTimeMultiplier))
+      << "Compaction task did not reach the post-completion window";
+
+  // Drop the table on another thread to tear down the tablet (and its VectorLSM) while the
+  // compaction task is parked mid-run. The drop runs off the main thread so we can drive the task
+  // even when tablet teardown blocks waiting for the task (which is what a correct fix does).
+  TestThreadHolder threads;
+  threads.AddThreadFunctor([this] {
+    auto drop_conn = ASSERT_RESULT(Connect());
+    ASSERT_OK(drop_conn.Execute("DROP TABLE test"));
+  });
+
+  // Tearing the tablet down must free the VectorLSM out from under the parked compaction task --
+  // that is the bug. Require it: otherwise the use-after-free window was not hit and the resumed
+  // task below would run against a live object and pass silently.
+  ASSERT_OK(WaitFor([&weak_index] { return weak_index.expired(); }, 30s * kTimeMultiplier,
+                    "vector index destruction"));
+
+  // Resume the parked task; on the buggy code it now dereferences the freed VectorLSM.
+  lsm_freed.CountDown();
+
+  // Give the task a moment to surface the use-after-free before the test tears down the cluster.
+  SleepFor(2s * kTimeMultiplier);
+  threads.WaitAndStop(60s * kTimeMultiplier);
+}
+
+// RocksDB flushes/compactions and vector index compactions all run on a single, process-global
+// priority thread pool (TSTabletManager::VectorIndexCompactionToken routes vector index compactions
+// to docdb::GetGlobalPriorityThreadPool, the same pool used for RocksDB flushes when
+// use_priority_thread_pool_for_flushes is on -- which it is for mini-cluster tests). A vector index
+// compaction that occupies a pool worker for its entire (potentially minute-long) duration without
+// yielding to higher priority work starves memtable flushes, including flush-on-shutdown, which
+// then hangs tablet teardown. Pin the pool to a single worker so one compaction occupies the whole
+// pool, making the starvation deterministic.
+class PgVectorIndexCompactionPoolTest : public PgVectorIndexTest {
+ protected:
+  // Keep rocksdb auto compactions from competing for the single pool worker.
+  int GetFileNumCompactionTrigger() override {
+    return 10000;
+  }
+
+  void SetUp() override {
+    // The global priority thread pool size is read once, when the pool is first created during
+    // cluster startup, so it must be set before the base SetUp brings the cluster up.
+    ANNOTATE_UNPROTECTED_WRITE(FLAGS_priority_thread_pool_size) = 1;
+    PgVectorIndexTest::SetUp();
+  }
+};
+
+MAKE_VECTOR_INDEX_PARAM_TEST_SUITE(PgVectorIndexCompactionPoolTest);
+
+// Shutting a tserver down must not hang when another tserver is running a vector index compaction.
+// Reproduces the teardown deadlock from https://github.com/yugabyte/yugabyte-db/issues/31321: the
+// shutting-down tserver flushes its memtables on shutdown, and that flush is a task on the shared,
+// single-worker priority pool -- the same pool a vector index compaction on a *different* tserver
+// is occupying. If the compaction never yields the worker, the flush-on-shutdown is starved and the
+// shutdown hangs. A correct fix makes the compaction honor the suspender so the higher priority
+// flush preempts it.
+TEST_P(PgVectorIndexCompactionPoolTest, ShutdownNotBlockedByCompaction) {
+  // Single-threaded merge so the compaction does its work directly on the pool worker it occupies
+  // (rather than offloading the inserts to the merge thread pool) -- that worker is the one the
+  // flush-on-shutdown also needs.
+  ANNOTATE_UNPROTECTED_WRITE(FLAGS_vector_index_max_merge_tasks) = 0;
+  // We trigger the one compaction manually; no background compactions competing for the worker.
+  ANNOTATE_UNPROTECTED_WRITE(FLAGS_vector_index_enable_compactions) = false;
+  // Run against the real index so a compaction actually merges HNSW graphs.
+  ANNOTATE_UNPROTECTED_WRITE(FLAGS_TEST_vector_index_exact) = false;
+  ANNOTATE_UNPROTECTED_WRITE(FLAGS_enable_automatic_tablet_splitting) = false;
+  num_pre_split_tablets_ = 1;
+
+  constexpr int64_t kBatchSize = 50;
+  constexpr int64_t kBatches = 5;
+
+  auto conn = ASSERT_RESULT(MakeTable(/* dimensions= */ 64));
+  ASSERT_OK(CreateIndex(conn));
+
+  // Build several immutable chunks (one per flushed batch) so a manual full compaction has a real
+  // merge loop to run.
+  for (int64_t b = 0; b != kBatches; ++b) {
+    ASSERT_OK(InsertBatch(conn, 1 + b * kBatchSize, kBatchSize));
+    ASSERT_OK(cluster_->FlushTablets());
+  }
+  // Leave an unflushed memtable on the tablet leader so it actually has to flush on shutdown (the
+  // flush that gets starved). The leader -- where these writes land -- is the tserver we shut down.
+  ASSERT_OK(InsertBatch(conn, 1 + kBatches * kBatchSize, kBatchSize));
+
+  // Pick the vector tablet leader (it holds the unflushed writes above, so its shutdown must flush)
+  // and a follower (we run the pool-hogging compaction there so it keeps holding the worker while
+  // the leader shuts down).
+  auto leader_peers = ListTabletPeersWithVectorIndexes(cluster_.get(), ListPeersFilter::kLeaders);
+  ASSERT_FALSE(leader_peers.empty()) << "No vector tablet leader found";
+  auto leader_uuid = leader_peers.front()->permanent_uuid();
+
+  auto follower_indexes = ListVectorIndexes(cluster_.get(), ListPeersFilter::kNonLeaders);
+  ASSERT_FALSE(follower_indexes.empty()) << "No vector tablet follower found";
+  auto follower_index = follower_indexes.front();
+
+  size_t shutdown_idx = cluster_->num_tablet_servers();
+  for (size_t i = 0; i != cluster_->num_tablet_servers(); ++i) {
+    if (cluster_->mini_tablet_server(i)->server()->permanent_uuid() == leader_uuid) {
+      shutdown_idx = i;
       break;
     }
   }
-  ASSERT_OK(InsertRows(conn, 1, kNumRows));
-  ASSERT_NO_FATALS(VerifyRead(conn, kQueryLimit, AddFilter::kFalse));
-  ASSERT_OK(cluster_->FlushTablets(tablet::FlushMode::kSync, flush_flags));
-  DisableFlushOnShutdown(*cluster_, true);
-  ASSERT_OK(RestartCluster());
-  conn = ASSERT_RESULT(Connect());
-  ASSERT_NO_FATALS(VerifyRead(conn, kQueryLimit, AddFilter::kFalse));
-}
+  ASSERT_LT(shutdown_idx, cluster_->num_tablet_servers());
 
-TEST_P(PgVectorIndexTest, Restart) {
-  TestRestart(tablet::FlushFlags::kAllDbs);
-}
+  // Slow every merge step so the compaction stays in its merge loop -- occupying the single pool
+  // worker -- for the whole window below. SleepFor (not a hard block) so the loop keeps reaching
+  // the suspend point a correct fix relies on. Announce on the first step so we know it is held.
+  CountDownLatch compaction_running{1};
+  std::atomic<bool> slow_merge{true};
+  auto* sync_point = SyncPoint::GetInstance();
+  sync_point->SetCallBack("VectorLSM::DoMerge:Checkpoint", [&](void*) {
+    compaction_running.CountDown();
+    if (slow_merge.load(std::memory_order_acquire)) {
+      SleepFor(1s * kTimeMultiplier);
+    }
+  });
+  sync_point->EnableProcessing();
 
-TEST_P(PgVectorIndexTest, Bootstrap) {
-  TestRestart(tablet::FlushFlags::kRegular);
-}
+  // Compact() schedules the compaction asynchronously on the priority pool.
+  ASSERT_OK(follower_index->Compact());
+  ASSERT_TRUE(compaction_running.WaitFor(60s * kTimeMultiplier))
+      << "Vector index compaction did not start merging";
 
-TEST_P(PgVectorIndexTest, BootstrapFlushedIntentsDB) {
-  TestRestart(tablet::FlushFlags::kIntents);
-}
+  // Shut the leader down on a background thread; it must not block on its flush-on-shutdown.
+  CountDownLatch shutdown_done{1};
+  TestThreadHolder threads;
+  threads.AddThreadFunctor([this, shutdown_idx, &shutdown_done] {
+    cluster_->mini_tablet_server(shutdown_idx)->Shutdown();
+    shutdown_done.CountDown();
+  });
 
-TEST_P(PgVectorIndexTest, BootstrapFlushedVectorIndexes) {
-  TestRestart(tablet::FlushFlags::kVectorIndexes);
+  auto shut_down = shutdown_done.WaitFor(30s * kTimeMultiplier);
+
+  // Release the merge so a hung shutdown can complete (and its thread join) for cleanup; the small
+  // chunks finish merging almost immediately once not slowed, freeing the pool worker for the
+  // starved flush.
+  slow_merge.store(false, std::memory_order_release);
+  sync_point->DisableProcessing();
+  threads.WaitAndStop(120s * kTimeMultiplier);
+
+  ASSERT_TRUE(shut_down)
+      << "tserver shutdown hung: a vector index compaction starved the flush-on-shutdown";
 }
 
 TEST_P(PgVectorIndexTest, DeleteAndUpdate) {
@@ -883,89 +683,227 @@ TEST_P(PgVectorIndexTest, DeleteAndUpdate) {
   ASSERT_NO_FATALS(VerifyRows(conn, AddFilter::kTrue, expected_filtered));
 }
 
-TEST_P(PgVectorIndexTest, RemoteBootstrap) {
+// The backfill indexes rows as of the time the index is added to the tablet, so the index misses
+// vectors deleted or updated after an earlier read time. Such a read must not use the index.
+TEST_P(PgVectorIndexTest, ReadBeforeIndexCreation) {
   constexpr size_t kNumRows = 64;
-  constexpr size_t kQueryLimit = 5;
 
-  auto* mts = cluster_->mini_tablet_server(2);
-  mts->Shutdown();
-  auto conn = ASSERT_RESULT(MakeIndexAndFill(kNumRows));
-  const auto table_id = ASSERT_RESULT(GetTableIDFromTableName("test"));
-  ASSERT_OK(cluster_->FlushTablets());
-  for (const auto& peer : ListTableActiveTabletPeers(cluster_.get(), table_id)) {
-    ASSERT_OK(peer->log()->AllocateSegmentAndRollOver());
-  }
+  auto conn = ASSERT_RESULT(MakeTable());
+  ASSERT_OK(InsertRows(conn, 1, kNumRows));
+  const auto read_time_us = GetCurrentTimeMicros();
+  ASSERT_OK(conn.Execute("DELETE FROM test WHERE id = 1"));
+  ASSERT_OK(conn.Execute("UPDATE test SET embedding = '[100, 500, 9000]' WHERE id = 2"));
+  ASSERT_OK(CreateIndex(conn));
 
-  // Need at least one committed entry after segment to GC this segment.
-  ASSERT_OK(InsertRows(conn, kNumRows + 1, kNumRows * 2));
-
-  ASSERT_OK(cluster_->CleanTabletLogs());
-
-  ASSERT_OK(mts->Start());
-  ASSERT_OK(WaitFor([this, table_id, mts]() -> Result<bool> {
-    auto peers = ListTableActiveTabletPeers(cluster_.get(), table_id);
-    tablet::TabletPeerPtr leader;
-    for (const auto& peer : peers) {
-      bool is_leader =
-          VERIFY_RESULT(peer->GetConsensus())->GetLeaderStatus() ==
-              consensus::LeaderStatus::LEADER_AND_READY;
-      if (peer->permanent_uuid() != mts->fs_manager().uuid()) {
-        if (is_leader) {
-          leader = peer;
-        }
-        continue;
-      }
-      if (is_leader) {
-        return true;
-      }
+  auto check_searches = [this, &conn] {
+    for (int64_t id : {1, 2}) {
+      const auto query = "SELECT * FROM test" + IndexQuerySuffix(Vector(id), 1);
+      ASSERT_TRUE(ASSERT_RESULT(conn.HasIndexScan(query)));
+      ASSERT_NOK_STR_CONTAINS(conn.FetchAllAsString(query), "index birth time");
     }
-    if (leader) {
-      LOG(INFO) << "Step down: " << leader->permanent_uuid();
-      WARN_NOT_OK(StepDown(leader, mts->fs_manager().uuid(), ForceStepDown::kTrue),
-                  "StepDown failed");
-    }
-    return false;
-  }, 60s * kTimeMultiplier, "Wait desired leader"));
-  ASSERT_NO_FATALS(VerifyRead(conn, kQueryLimit, AddFilter::kFalse));
+  };
+
+  // Read the table as of read_time_us, and the catalog as of now, so the index is visible.
+  ASSERT_OK(conn.Execute("SET yb_read_time_skip_catalog = true"));
+  ASSERT_OK(conn.ExecuteFormat("SET yb_read_time TO $0", read_time_us));
+  // The read time is before the delete.
+  ASSERT_EQ(ASSERT_RESULT(conn.FetchRow<int64_t>("SELECT id FROM test WHERE id = 1")), 1);
+  ASSERT_NO_FATALS(check_searches());
+
+  // A follower read right after CREATE INDEX also reads before the index birth time.
+  ASSERT_OK(conn.Execute("SET yb_read_time TO 0"));
+  ASSERT_OK(conn.ExecuteFormat(
+      "SET yb_follower_read_staleness_ms = $0", ToMilliseconds(60s * kTimeMultiplier)));
+  ASSERT_OK(conn.Execute("SET yb_read_from_followers = true"));
+  ASSERT_OK(conn.Execute("SET default_transaction_read_only = true"));
+  ASSERT_NO_FATALS(check_searches());
 }
 
-TEST_P(PgVectorIndexTest, SnapshotSchedule) {
-  constexpr size_t kNumRows = 128;
-  constexpr size_t kQueryLimit = 5;
+// A transaction that picked its read time before creating a vector index can't search it, like a
+// regular index, whose read then needs a read restart. The index of a non-colocated table created
+// by the same transaction is searchable.
+TEST_P(PgVectorIndexTest, SearchInIndexCreatingTransaction) {
+  auto conn = ASSERT_RESULT(MakeTable());
+  ASSERT_OK(InsertRows(conn, 1, 16));
+  // Outside the tablet of the vector indexes, where a sequential scan is a test failure.
+  ASSERT_OK(conn.ExecuteFormat(
+      "CREATE TABLE anchor (k INT PRIMARY KEY)$0",
+      IsColocated() ? " WITH (COLOCATION = false)" : ""));
+  ASSERT_OK(conn.Execute("INSERT INTO anchor VALUES (1)"));
+  const auto query_suffix = IndexQuerySuffix(Vector(1), 1);
+  int num_indexes = 0;
+  // Debug and release builds have different defaults.
+  for (bool ddl_transaction_block : {false, true}) {
+    SCOPED_TRACE(Format("ddl_transaction_block: $0", ddl_transaction_block));
+    ANNOTATE_UNPROTECTED_WRITE(FLAGS_ysql_yb_ddl_transaction_block_enabled) =
+        ddl_transaction_block;
+    ANNOTATE_UNPROTECTED_WRITE(FLAGS_yb_enable_read_committed_isolation) = true;
+    ASSERT_OK(RestartCluster());
 
-  client::SnapshotTestUtil snapshot_util;
-  snapshot_util.SetProxy(&client_->proxy_cache());
-  snapshot_util.SetCluster(cluster_.get());
+    conn = ASSERT_RESULT(Connect());
+    ASSERT_OK(conn.Execute("BEGIN ISOLATION LEVEL REPEATABLE READ"));
+    // Picks the read time of the transaction.
+    ASSERT_OK(conn.FetchRow<int32_t>("SELECT k FROM anchor"));
+    const auto index = Format("vi$0", ++num_indexes);
+    ASSERT_OK(CreateIndex(conn, index));
+    auto query = "SELECT * FROM test" + query_suffix;
+    ASSERT_TRUE(ASSERT_RESULT(conn.HasIndexScan(query)));
+    ASSERT_NOK_STR_CONTAINS(conn.FetchAllAsString(query), "index birth time");
+    ASSERT_OK(conn.Execute("ROLLBACK"));
+    // Without DDL transaction blocks, the index outlives the rollback.
+    ASSERT_OK(conn.ExecuteFormat("DROP INDEX IF EXISTS $0", index));
 
-  auto conn = ASSERT_RESULT(MakeIndexAndFill(kNumRows));
-
-  auto schedule_id = ASSERT_RESULT(snapshot_util.CreateSchedule(
-      nullptr, YQL_DATABASE_PGSQL, DbName(),
-      client::WaitSnapshot::kTrue, 1s * kTimeMultiplier, 60s * kTimeMultiplier));
-
-  ASSERT_NO_FATALS(VerifyRead(conn, kQueryLimit, AddFilter::kFalse));
-
-  auto hybrid_time = cluster_->mini_master(0)->Now();
-  ASSERT_OK(snapshot_util.WaitScheduleSnapshot(schedule_id, hybrid_time));
-
-  ANNOTATE_UNPROTECTED_WRITE(tablet::TEST_fail_on_seq_scan_with_vector_indexes) = false;
-  ASSERT_OK(conn.Execute("DELETE FROM test"));
-  ANNOTATE_UNPROTECTED_WRITE(tablet::TEST_fail_on_seq_scan_with_vector_indexes) = true;
-  ASSERT_NO_FATALS(VerifyRows(conn, AddFilter::kFalse, {}, 10));
-
-  auto snapshot_id = ASSERT_RESULT(snapshot_util.PickSuitableSnapshot(
-      schedule_id, hybrid_time));
-  ASSERT_OK(snapshot_util.RestoreSnapshot(snapshot_id, hybrid_time));
-
-  ASSERT_NO_FATALS(VerifyRead(conn, kQueryLimit, AddFilter::kFalse));
+    const auto table = Format("t$0", ++num_indexes);
+    ASSERT_OK(conn.Execute("BEGIN ISOLATION LEVEL REPEATABLE READ"));
+    ASSERT_OK(conn.FetchRow<int32_t>("SELECT k FROM anchor"));
+    ASSERT_OK(conn.ExecuteFormat(
+        "CREATE TABLE $0 (id BIGINT PRIMARY KEY, embedding vector(3))", table));
+    ASSERT_OK(conn.ExecuteFormat(
+        "INSERT INTO $0 VALUES (1, '$1'), (2, '$2')", table, AsString(Vector(1)),
+        AsString(Vector(2))));
+    ASSERT_OK(conn.ExecuteFormat(
+        "CREATE INDEX ON $0 USING ybhnsw (embedding $1)", table,
+        pgwrapper::VectorOpsName(distance_kind_)));
+    query = Format("SELECT * FROM $0$1", table, query_suffix);
+    ASSERT_TRUE(ASSERT_RESULT(conn.HasIndexScan(query)));
+    // Reads of a table created by the transaction use a later read time, unless the table is
+    // colocated.
+    if (IsColocated()) {
+      ASSERT_NOK_STR_CONTAINS(conn.FetchAllAsString(query), "index birth time");
+    } else {
+      ASSERT_EQ(ASSERT_RESULT(conn.FetchAllAsString(query)), ExpectedRow(1));
+    }
+    ASSERT_OK(conn.Execute("ROLLBACK"));
+  }
 }
 
-uint64_t SumHistograms(const std::vector<const HdrHistogram*>& histograms) {
-  uint64_t result = 0;
-  for (const auto* histogram : histograms) {
-    result += histogram->CurrentSum();
+// The search merges rows from intents with the index results. A row without a vector there must
+// be skipped, and must hide its old vector, which is still in the index.
+void PgVectorIndexTest::TestNullVectorsInIntents(bool commit) {
+  constexpr size_t kNumRows = 64;
+  const std::string kCloseVector = "[0.125, 0.25, 0.375]";
+
+  auto conn = ASSERT_RESULT(MakeIndexAndFill(kNumRows));
+  // So the search finds the filled rows in the index, not in intents.
+  ASSERT_OK(WaitNoBackgroundInserts(WaitForIntents::kTrue, 30s * kTimeMultiplier));
+  if (commit) {
+    // Keep the committed rows in intents.
+    ANNOTATE_UNPROTECTED_WRITE(FLAGS_TEST_transaction_ignore_applying_probability) = 1.0;
   }
-  return result;
+
+  ASSERT_OK(conn.StartTransaction(IsolationLevel::SNAPSHOT_ISOLATION));
+  ASSERT_OK(conn.Execute("INSERT INTO test VALUES (1000, NULL), (1001, NULL)"));
+  ASSERT_OK(conn.Execute("UPDATE test SET embedding = NULL WHERE id = 1"));
+  ASSERT_OK(conn.Execute("UPDATE test SET embedding = NULL WHERE id = 3"));
+  ASSERT_OK(conn.ExecuteFormat("UPDATE test SET embedding = '$0' WHERE id = 10", kCloseVector));
+  if (commit) {
+    ASSERT_OK(conn.CommitTransaction());
+  }
+
+  std::vector<std::string> expected = {
+    BuildRow(10, kCloseVector),
+    ExpectedRow(2),
+    ExpectedRow(4),
+    ExpectedRow(5),
+    ExpectedRow(6),
+  };
+  ASSERT_NO_FATALS(VerifyRows(conn, AddFilter::kFalse, expected));
+  ASSERT_NO_FATALS(VerifyRows(conn, AddFilter::kTrue, {ExpectedRow(2)}));
+}
+
+TEST_P(PgVectorIndexTest, NullVectorsInIntents) {
+  TestNullVectorsInIntents(/* commit= */ false);
+}
+
+TEST_P(PgVectorIndexTest, NullVectorsInNotAppliedIntents) {
+  TestNullVectorsInIntents(/* commit= */ true);
+}
+
+// In skip prefix locks mode a serializable write takes a strong intent on the table's top level
+// key. The search must not take it for a row with intents, neither in the writing transaction nor
+// after the transaction committed but before it was applied (GH#36749). Only a colocated table's
+// scan reaches this key, and skip prefix locks mode requires packed rows. The row packing version
+// and the vector index engine don't matter, so these tests run with the defaults only.
+class PgVectorIndexSkipPrefixLocksTest : public PgVectorIndexTestBase {
+ protected:
+  bool IsColocated() const override {
+    return true;
+  }
+
+  VectorIndexEngine Engine() const override {
+    return VectorIndexEngine::kYbHnswHnswlib;
+  }
+
+  PackingMode GetPackingMode() const override {
+    return PackingMode::kV2;
+  }
+
+  void TestSearchAfterSerializableWrite(bool commit);
+};
+
+void PgVectorIndexSkipPrefixLocksTest::TestSearchAfterSerializableWrite(bool commit) {
+  constexpr size_t kNumRows = 64;
+  const std::string kCloseVector = "[0.125, 0.25, 0.375]";
+  const std::string kCloserVector = "[0.0625, 0.125, 0.1875]";
+
+  auto conn = ASSERT_RESULT(MakeIndexAndFill(kNumRows));
+  // So the search finds the filled rows in the index, not in intents.
+  ASSERT_OK(WaitNoBackgroundInserts(WaitForIntents::kTrue, 30s * kTimeMultiplier));
+  if (commit) {
+    // Keep the committed rows in intents.
+    ANNOTATE_UNPROTECTED_WRITE(FLAGS_TEST_transaction_ignore_applying_probability) = 1.0;
+  }
+
+  ASSERT_OK(conn.StartTransaction(IsolationLevel::SERIALIZABLE_ISOLATION));
+  ASSERT_OK(conn.ExecuteFormat("INSERT INTO test VALUES (1000, '$0')", kCloserVector));
+  ASSERT_OK(conn.ExecuteFormat("UPDATE test SET embedding = '$0' WHERE id = 10", kCloseVector));
+  ASSERT_OK(conn.Execute("DELETE FROM test WHERE id = 1"));
+  if (commit) {
+    ASSERT_OK(conn.CommitTransaction());
+  }
+
+  std::vector<std::string> expected = {
+    BuildRow(1000, kCloserVector),
+    BuildRow(10, kCloseVector),
+    ExpectedRow(2),
+    ExpectedRow(3),
+  };
+  ASSERT_NO_FATALS(VerifyRows(conn, AddFilter::kFalse, expected));
+  ASSERT_NO_FATALS(VerifyRows(conn, AddFilter::kTrue, {ExpectedRow(2)}));
+}
+
+TEST_F(PgVectorIndexSkipPrefixLocksTest, SearchAfterSerializableWrite) {
+  TestSearchAfterSerializableWrite(/* commit= */ false);
+}
+
+TEST_F(PgVectorIndexSkipPrefixLocksTest, SearchAfterCommittedNotAppliedSerializableWrite) {
+  TestSearchAfterSerializableWrite(/* commit= */ true);
+}
+
+TEST_P(PgVectorIndexTest, IndexCheck) {
+  constexpr size_t kNumRows = 64;
+
+  auto conn = ASSERT_RESULT(MakeIndexAndFill(kNumRows));
+  ASSERT_OK(conn.Execute("DELETE FROM test WHERE id = 1"));
+  ASSERT_OK(conn.Execute("UPDATE test SET embedding = '[100, 500, 9000]' WHERE id = 2"));
+  ASSERT_OK(conn.Execute("UPDATE test SET embedding = NULL WHERE id = 3"));
+  ASSERT_OK(conn.Execute("INSERT INTO test VALUES (1000, NULL)"));
+  // The check covers only the applied rows.
+  ASSERT_OK(WaitForAllIntentsApplied(cluster_.get()));
+
+  size_t leader_rows = 0;
+  size_t num_follower_checks = 0;
+  for (const auto& check : ASSERT_RESULT(VerifyVectorIndexes())) {
+    ASSERT_EQ(check.result().inconsistencies_size(), 0) << check.ShortDebugString();
+    if (check.role() == PeerRole::LEADER) {
+      leader_rows += check.result().num_rows();
+    } else {
+      ++num_follower_checks;
+    }
+  }
+  // Rows 1 and 3 and the inserted row have no vector.
+  ASSERT_EQ(leader_rows, kNumRows - 2);
+  ASSERT_GT(num_follower_checks, 0);
 }
 
 void PgVectorIndexTest::TestRandom() {
@@ -1010,8 +948,8 @@ void PgVectorIndexTest::TestRandom() {
         [&metric, &query_vector, &vectors = vectors_](size_t li, size_t ri) {
       const auto& lhs = vectors[li];
       const auto& rhs = vectors[ri];
-      return metric(VectorToBytePtr(query_vector), VectorToBytePtr(lhs)) <
-             metric(VectorToBytePtr(query_vector), VectorToBytePtr(rhs));
+      return vector_index::MetricDistance(metric, query_vector.data(), lhs.data()) <
+             vector_index::MetricDistance(metric, query_vector.data(), rhs.data());
     });
     size_t ep = 0;
     for (int64_t id : rows) {
@@ -1104,11 +1042,11 @@ TEST_P(PgVectorIndexTest, EfSearch) {
   num_pre_split_tablets_ = 1;
   auto conn = ASSERT_RESULT(MakeIndexAndFill(kNumRows));
   ASSERT_NO_FATALS(VerifyRead(conn, 1, AddFilter::kFalse));
-  ASSERT_OK(WaitNoBackgroundInserts());
+  ASSERT_OK(WaitNoBackgroundInserts(WaitForIntents::kFalse, 30s * kTimeMultiplier));
 
   for (int i = 0; i != kIterations; ++i) {
     for (int ef : {kSmallEf, kBigEf}) {
-      ASSERT_OK(conn.ExecuteFormat("SET ybhnsw.ef_search = $0", ef));
+      ASSERT_OK(conn.ExecuteFormat("SET hnsw.ef_search = $0", ef));
       ANNOTATE_UNPROTECTED_WRITE(docdb::TEST_vector_index_max_checked_entries) = ef * 100;
       auto valid = RowsMatch(conn, "", ExpectedRows(1));
       ASSERT_TRUE(valid || ef == kSmallEf);
@@ -1138,20 +1076,6 @@ TEST_P(PgVectorIndexTest, Paging) {
           conn, "INNER JOIN fk as f ON t.id = f.id", expected, limit));
     }
   }
-}
-
-Status CreateEchoFunction(PGConn& conn) {
-  return conn.Execute(R"EOF(
-      CREATE OR REPLACE FUNCTION echo_int(i INT)
-      RETURNS INT
-      LANGUAGE plpgsql
-      VOLATILE
-      AS $$
-      BEGIN
-        RETURN i;
-      END;
-      $$;
-  )EOF");
 }
 
 TEST_P(PgVectorIndexTest, PagingWithFunction) {
@@ -1211,14 +1135,6 @@ TEST_P(PgVectorIndexTest, Options) {
         prev_value = value;
       }
       switch (Engine()) {
-        case VectorIndexEngine::kUsearch:
-          break;
-        case VectorIndexEngine::kYbHnswUsearch:
-          expected_options += " backend: YB_HNSW_USEARCH";
-          break;
-        case VectorIndexEngine::kHnswlib:
-          expected_options += " backend: HNSWLIB";
-          break;
         case VectorIndexEngine::kYbHnswHnswlib:
           expected_options += " backend: YB_HNSW_HNSWLIB";
           break;
@@ -1230,14 +1146,11 @@ TEST_P(PgVectorIndexTest, Options) {
       LOG(INFO) << "Query: " << query;
       ASSERT_OK(conn.Execute(query));
     }
-    auto peers = ListTabletPeers(cluster_.get(), ListPeersFilter::kAll);
+    auto peers = ListTabletPeersWithVectorIndexes(cluster_.get());
     std::unordered_map<TabletId, size_t> checked_tablets;
     for (const auto& peer : peers) {
       auto tablet = peer->shared_tablet_maybe_null();
       auto vector_indexes = tablet->vector_indexes().List();
-      if (!vector_indexes) {
-        continue;
-      }
       if (checked_tablets[peer->tablet_id()] != 0) {
         continue;
       }
@@ -1297,821 +1210,785 @@ TEST_P(PgVectorIndexTest, ReverseColumnOrder) {
   ASSERT_OK(conn.Execute("INSERT INTO test VALUES (1, '[1, 2, 3]', '[4]')"));
 }
 
-////////////////////////////////////////////////////////
-// PgDistributedVectorIndexTest
-////////////////////////////////////////////////////////
-
-using PgDistributedVectorIndexTestParam = std::tuple<VectorIndexEngine, PackingMode>;
-
-template <>
-struct TestParamTraits<PgDistributedVectorIndexTestParam> {
-  using ParamType = PgDistributedVectorIndexTestParam;
-
-  static bool IsColocated(const ParamType& param) {
-    return false;
-  }
-
-  static VectorIndexEngine Engine(const ParamType& param) {
-    return std::get<0>(param);
-  }
-
-  static PackingMode GetPackingMode(const ParamType& param) {
-    return std::get<1>(param);
-  }
-
-  static auto TestParamGenerator() {
-    return testing::Combine(
-        testing::ValuesIn(kVectorIndexEngineArray),
-        testing::ValuesIn(kPackingModeArray));
-  }
-
-  static auto TestParamNameGenerator() {
-    return [](const testing::TestParamInfo<ParamType>& param_info) -> std::string {
-      auto engine = Engine(param_info.param);
-      auto packing_mode = GetPackingMode(param_info.param);
-      if (engine == VectorIndexEngine::kUsearch && packing_mode == PackingMode::kNone) {
-        return "None";
-      }
-      return ParamsToString(std::nullopt, engine, packing_mode);
-    };
-  }
-};
-
-template <typename TestClass>
-using PgDistributedVectorIndexTestParamsDecorator =
-    PgVectorIndexTestParamsDecoratorBase<TestClass, PgDistributedVectorIndexTestParam>;
-
-class PgDistributedVectorIndexTest
-    : public PgDistributedVectorIndexTestParamsDecorator<PgVectorIndexTestBase> {
-  using Base = PgDistributedVectorIndexTestParamsDecorator<PgVectorIndexTestBase>;
-
- protected:
-  void SetUp() override {
-    ANNOTATE_UNPROTECTED_WRITE(FLAGS_cleanup_split_tablets_interval_sec) =
-        GetCleanupSplitTabletsIntervalSec();
-    Base::SetUp();
-  }
-
-  virtual int GetCleanupSplitTabletsIntervalSec() const {
-    return 1;
-  }
-
-  // May return stale partitioning if the table was cached before the split.
-  Result<std::vector<client::internal::RemoteTabletPtr>> LookupAllTabletsWithRetry(
-      const client::YBTablePtr& table, size_t num_retries = 1) {
-    LOG(INFO) << "Lookup tablets for table: " << table->ToString();
-    const auto deadline = CoarseMonoClock::Now() + 30s * kTimeMultiplier;
-    auto result = client_->LookupAllTabletsFuture(table, deadline).get();
-    for (size_t retry = 0; retry < num_retries && !result.ok(); ++retry) {
-      if (client::ClientError(result.status()) !=
-          client::ClientErrorCode::kTablePartitionListIsStale) {
-        break;
-      }
-      LOG(INFO) << "Lookup retry #" << retry << " status: " << result.status();
-      // It is required mark the table partitions as stale, so the next lookup will refresh the
-      // partition list from the master.
-      table->MarkPartitionsAsStale();
-      result = client_->LookupAllTabletsFuture(table, deadline).get();
-    }
-    return result;
-  }
-
-  Result<size_t> LookupNumTabletsWithRetry(
-      const client::YBTablePtr& table, size_t num_retries = 1) {
-    auto result = LookupAllTabletsWithRetry(table, num_retries);
-    RETURN_NOT_OK(result);
-    return result->size();
-  }
-
-  Result<size_t> LookupNumTablets(const client::YBTablePtr& table) {
-    return LookupNumTabletsWithRetry(table, /* num_retries = */ 0);
-  }
-};
-
-MAKE_VECTOR_INDEX_PARAM_TEST_SUITE(PgDistributedVectorIndexTest);
-
-// Use `BaseTable` test name prefix to identify the tests where indexable table split happens
-// before the vector index creation.
-TEST_P(PgDistributedVectorIndexTest, BaseTableManualSplitSimple) {
-  constexpr size_t kNumRows = 20;
-
-  num_pre_split_tablets_ = 1;
-  auto conn = ASSERT_RESULT(MakeTable());
-  ASSERT_OK(InsertRows(conn, 0, kNumRows - 1, /* keep_vectors = */ true));
-
-  // Wait for all intents are applied and flush tablets.
-  ASSERT_OK(WaitForAllIntentsApplied(cluster_.get()));
-  ASSERT_OK(cluster_->FlushTablets());
-
-  // Trigger tablet split.
-  auto peers = ASSERT_RESULT(
-      ListTabletPeersForTableName(cluster_.get(), "test", ListPeersFilter::kLeaders));
-  ASSERT_EQ(peers.size(), 1);
-  ASSERT_OK(InvokeSplitTabletRpcAndWaitForDataCompacted(
-      cluster_.get(), peers.front()->tablet_id()));
-
-  // Create vector index.
-  ASSERT_OK(CreateIndex(conn));
-
-  // Select whole set of vectors and verify.
-  auto query_vector = Vector(RandomUniformInt(0UL, kNumRows - 1));
-  auto num_found = ASSERT_RESULT(FetchAndVerifyOrder(conn, query_vector, kNumRows));
-
-  // It's OK if searching for all vectors returns less number of vectors due to
-  // algorithm's recall factor. We can tolerate 90% of recall.
-  ASSERT_GE(static_cast<float>(num_found), kNumRows * 0.9);
-  ASSERT_LE(num_found, kNumRows);
-
-  // Make sure drop table works fine.
-  ASSERT_OK(conn.Execute("DROP TABLE test"));
-}
-
-TEST_P(PgDistributedVectorIndexTest, ManualSplitSimple) {
-  constexpr size_t kNumRows = 80;
-  num_pre_split_tablets_ = 2;
-  auto conn = ASSERT_RESULT(MakeIndex());
-  ASSERT_OK(InsertRows(conn, /* start_row = */ 0, kNumRows - 1, /* keep_vectors = */ true));
-
-  // Wait for all intents are applied and flush tablets.
-  ASSERT_OK(WaitForAllIntentsApplied(cluster_.get()));
-  ASSERT_OK(cluster_->FlushTablets());
-
-  // Trigger tablet split for the second tablet.
-  auto peers = ASSERT_RESULT(
-      ListTabletPeersForTableName(cluster_.get(), "test", ListPeersFilter::kLeaders));
-  ASSERT_EQ(peers.size(), 2);
-  std::ranges::sort(peers, [](const auto& peer1, const auto& peer2) {
-    const auto& part1 = peer1->tablet_metadata()->partition()->partition_key_start();
-    const auto& part2 = peer2->tablet_metadata()->partition()->partition_key_start();
-    return part1 < part2;
-  });
-
-  LOG(INFO) << "Splitting tablet " << peers.back()->tablet_id();
-  ASSERT_OK(InvokeSplitTabletRpcAndWaitForDataCompacted(
-     cluster_.get(), peers.back()->tablet_id()));
-
-  // Make sure parent tablet got cleaned up.
-  SleepFor(MonoDelta::FromSeconds(
-      2 * ANNOTATE_UNPROTECTED_READ(FLAGS_cleanup_split_tablets_interval_sec)));
-
-  const auto unsplit_tablet = peers.front()->tablet_id();
-  peers = ASSERT_RESULT(
-      ListTabletPeersForTableName(cluster_.get(), "test", ListPeersFilter::kLeaders));
-  ASSERT_EQ(peers.size(), 3);
-
-  // Verify tablet dirs exist.
-  auto* env = Env::Default();
-  for (const auto& peer : peers) {
-    auto tablet = ASSERT_RESULT(peer->shared_tablet());
-    DCHECK_ONLY_NOTNULL(tablet.get());
-    const auto* meta = tablet->metadata();
-    ASSERT_TRUE(env->DirExists(meta->rocksdb_dir()));
-    ASSERT_TRUE(env->DirExists(meta->intents_rocksdb_dir()));
-    ASSERT_TRUE(env->DirExists(meta->snapshots_dir()));
-    auto indexes = tablet->vector_indexes().List();
-    ASSERT_ONLY_NOTNULL(indexes.get());
-    ASSERT_FALSE(indexes->empty());
-    for (const auto& vi : *indexes) {
-      const auto vi_dir = meta->vector_index_dir(vi->options());
-      ASSERT_TRUE(env->DirExists(vi_dir));
-      const auto files = AsString(ASSERT_RESULT(path_utils::GetVectorIndexFiles(*env, vi_dir)));
-      if (unsplit_tablet == tablet->tablet_id()) {
-        const auto expected_files = Format(
-            "[0.meta, vectorindex_1$0]",
-            docdb::GetVectorIndexChunkFileExtension(vi->options()));
-        ASSERT_STR_EQ(files, expected_files);
-      } else {
-        // Wait for compaction is done.
-        ASSERT_OK(
-            LoggedWaitFor([vi]() -> Result<bool> {
-              return vi->TEST_NextManifestFileNo() > 1;
-            }, MonoDelta::FromSeconds(10),
-            Format("Vector index compaction,tablet $0", tablet->tablet_id()))
-        );
-        const auto expected_files = Format(
-            "[0.meta, 1.meta, vectorindex_2$0]",
-            docdb::GetVectorIndexChunkFileExtension(vi->options()));
-        ASSERT_STR_EQ(files, expected_files);
-      }
-    }
-  }
-
-  // Select whole set of vectors and verify.
-  auto query_vector = Vector(RandomUniformInt(0UL, kNumRows - 1));
-  auto num_found = ASSERT_RESULT(FetchAndVerifyOrder(conn, query_vector, kNumRows));
-
-  // It's OK if searching for all vectors returns less number of vectors due to
-  // algorithm's recall factor. We can tolerate 90% of recall.
-  ASSERT_GE(static_cast<float>(num_found), kNumRows * 0.9);
-  ASSERT_LE(num_found, kNumRows);
-
-  // TODO(vector_index): Verify compacted tablets content once GH29378 is fixed.
-}
-
-TEST_P(PgDistributedVectorIndexTest, AnotherVectorIndexCreationAfterManualSplit) {
-  constexpr size_t kNumRows = 80;
-
-  num_pre_split_tablets_ = 1;
-  auto conn = ASSERT_RESULT(MakeTable());
-  ASSERT_OK(InsertRows(conn, 0, kNumRows - 1));
-
-  const auto main_table_id = ASSERT_RESULT(GetTableIDFromTableName("test"));
-  auto main_table = ASSERT_RESULT(client_->OpenTable(main_table_id));
-
-  // Warm meta cache with pre-split layout.
-  auto count = ASSERT_RESULT(conn.FetchAllAsString("SELECT COUNT(*) FROM test"));
-  ASSERT_EQ(kNumRows, std::stoi(count));
-
-  // Keep a stale base-table schema snapshot (without vector indexes) so that
-  // RefreshTablePartitions(base) does not erase vector-index entries from MetaCache.
-  ASSERT_TRUE(main_table->index_map().empty());
-
-  ASSERT_OK(CreateIndex(conn));
-
-  ASSERT_OK(WaitForAllIntentsApplied(cluster_.get()));
-  ASSERT_OK(cluster_->FlushTablets());
-
-  auto peers = ASSERT_RESULT(
-      ListTabletPeersForTableName(cluster_.get(), "test", ListPeersFilter::kLeaders));
-  ASSERT_EQ(peers.size(), 1);
-  ASSERT_OK(InvokeSplitTabletRpcAndWaitForDataCompacted(
-      cluster_.get(), peers.front()->tablet_id()));
-
-  LOG(INFO) << "Creating another index";
-  ASSERT_OK(CreateIndex(conn, "another"));
-
-  ASSERT_OK(conn.Execute("DROP TABLE test"));
-}
-
-TEST_P(PgDistributedVectorIndexTest, MetaCacheBaseTableStaleLookupAfterSplit) {
-  constexpr size_t kNumRows = 40;
-
-  num_pre_split_tablets_ = 1;
-  auto conn = ASSERT_RESULT(MakeTable());
-  ASSERT_OK(InsertRows(conn, 0, kNumRows - 1, /* keep_vectors = */ true));
-
-  const auto main_table_id = ASSERT_RESULT(GetTableIDFromTableName("test"));
-  auto main_table = ASSERT_RESULT(client_->OpenTable(main_table_id));
-
-  // Warm up cache with pre-split tablet layout.
-  ASSERT_EQ(ASSERT_RESULT(LookupNumTablets(main_table)), 1);
-
-  ASSERT_OK(WaitForAllIntentsApplied(cluster_.get()));
-  ASSERT_OK(cluster_->FlushTablets());
-
-  auto peers = ASSERT_RESULT(
-      ListTabletPeersForTableName(cluster_.get(), "test", ListPeersFilter::kLeaders));
-  ASSERT_EQ(peers.size(), 1);
-  ASSERT_OK(InvokeSplitTabletRpcAndWaitForDataCompacted(
-      cluster_.get(), peers.front()->tablet_id()));
-
-  ASSERT_OK(CreateIndex(conn));
-
-  const auto vector_table_id = ASSERT_RESULT(GetTableIDFromTableName(kVectorIndexName));
-  auto vector_table = ASSERT_RESULT(client_->OpenTable(vector_table_id));
-
-  // Vector index lookup should observe post-split partitions.
-  ASSERT_GE(ASSERT_RESULT(LookupNumTabletsWithRetry(vector_table)), 2);
-
-  // The expectation here is to have main table still see stale partition list, because
-  // nothing was triggered for the main table since the split.
-  ASSERT_EQ(1, ASSERT_RESULT(LookupNumTablets(main_table)));
-
-  auto query_vector = Vector(RandomUniformInt(0UL, kNumRows - 1));
-  auto num_found = ASSERT_RESULT(FetchAndVerifyOrder(conn, query_vector, kNumRows));
-  ASSERT_GE(static_cast<float>(num_found), kNumRows * 0.9);
-  ASSERT_LE(num_found, kNumRows);
-
-  ASSERT_OK(conn.Execute("DROP TABLE test"));
-}
-
-TEST_P(PgDistributedVectorIndexTest, MetaCacheLookupAfterDropWithoutReads) {
-  constexpr size_t kNumRows = 20;
-
-  num_pre_split_tablets_ = 1;
-  auto conn = ASSERT_RESULT(MakeTable());
-  ASSERT_OK(InsertRows(conn, 0, kNumRows - 1, /* keep_vectors = */ true));
-
-  // Warm up main table cache before split.
-  const auto main_table_id = ASSERT_RESULT(GetTableIDFromTableName("test"));
-  auto main_table = ASSERT_RESULT(client_->OpenTable(main_table_id));
-  ASSERT_EQ(ASSERT_RESULT(LookupNumTablets(main_table)), 1);
-
-  ASSERT_OK(WaitForAllIntentsApplied(cluster_.get()));
-  ASSERT_OK(cluster_->FlushTablets());
-
-  auto peers = ASSERT_RESULT(
-      ListTabletPeersForTableName(cluster_.get(), "test", ListPeersFilter::kLeaders));
-  ASSERT_EQ(peers.size(), 1);
-  ASSERT_OK(InvokeSplitTabletRpcAndWaitForDataCompacted(
-      cluster_.get(), peers.front()->tablet_id()));
-
-  // Create vector index after the base table split and then drop the table
-  // without running any vector query. The main table may still have stale
-  // partition information in cache at this point.
-  ASSERT_OK(CreateIndex(conn));
-  ASSERT_OK(conn.Execute("DROP TABLE test"));
-}
-
-////////////////////////////////////////////////////////
-// PgVectorIndexSingleServerTestBase
-////////////////////////////////////////////////////////
-
-class PgVectorIndexSingleServerTestBase : public PgVectorIndexTestBase {
- public:
-  PgVectorIndexSingleServerTestBase() {
-    num_pre_split_tablets_ = 1;
-  }
-
- protected:
-  size_t NumTabletServers() override {
-    return 1;
-  }
-};
-
-////////////////////////////////////////////////////////
-// PgVectorIndexSingleServerTest
-////////////////////////////////////////////////////////
-
-class PgVectorIndexSingleServerTest
-    : public PgVectorIndexTestParamsDecorator<PgVectorIndexSingleServerTestBase> {
-};
-
-MAKE_VECTOR_INDEX_PARAM_TEST_SUITE(PgVectorIndexSingleServerTest);
-
-// Expected Key -> Value format:
-// 1) MetaKey(VectorId(uuid), [HT{ ... }]) -> DocKey(...)
-// 2) MetaKey(VectorId(uuid), [HT{ ... }]) -> DEL
-// Value contains only unsigned integer.
-class TestKVFormatter : public tablet::KVFormatter {
-  const std::string kKVDelimiter = " -> ";
-
- public:
-  std::string Format(
-      Slice key, Slice value, docdb::StorageDbType type, const std::string& key_suffix,
-      docdb::AllowEmptyValue allow_empty_value) const override {
-    auto result = tablet::KVFormatter::Format(key, value, type, key_suffix, allow_empty_value);
-    if (!key.starts_with(dockv::KeyEntryTypeAsChar::kVectorIndexMetadata)) {
-      return result;
-    }
-
-    // Parse result into segments and collect entries by HT order.
-    static const std::string kMetaPrefix = "MetaKey(VectorId(";
-    CHECK(result.starts_with(kMetaPrefix));
-
-    // 1. Extract VectorId substring.
-    auto id_end = result.find(")", kMetaPrefix.length());
-    CHECK_NE(id_end, std::string::npos);
-    auto id = result.substr(kMetaPrefix.length(), id_end - kMetaPrefix.length());
-
-    // 2. Extract HT substing.
-    static const std::string kHTPrefix = "HT{";
-    auto ht_start = result.find(kHTPrefix, id_end + 1);
-    CHECK_NE(ht_start, std::string::npos);
-    ht_start += kHTPrefix.length();
-    CHECK_LT(ht_start, result.size());
-    auto ht_end = result.find("}", ht_start + 1);
-    CHECK_NE(ht_end, std::string::npos);
-    auto ht = result.substr(ht_start, ht_end - ht_start);
-
-    // 3. Extract Ybctid or DEL.
-    auto delim_pos = result.find(kKVDelimiter, ht_end + 1);
-    CHECK_NE(delim_pos, std::string::npos);
-    auto ybctid = result.substr(delim_pos + kKVDelimiter.length());
-
-    // 4. Keep inserted data.
-    entries_.emplace_back(
-        Entry{ .vector_id = std::move(id), .ht = std::move(ht), .ybctid = std::move(ybctid) });
-
-    return result;
-  }
-
-  std::string ExtractIdx(const std::string& ybctid) const {
-    // Expected formats of ybctid: "DocKey([], [1])" or "DocKey(0xeda9, [1], [])".
-    static const std::string kDocKeyPrefix = "DocKey(";
-    static const std::string kIdxDigits = "0123456789";
-
-    if (ybctid.rfind(kDocKeyPrefix, 0) != 0) {
-        return {};
-    }
-
-    // Find the first '[' to skip hash part.
-    auto start = ybctid.find('[', kDocKeyPrefix.length() - 1);
-    if (start == std::string::npos) {
-      return {};
-    }
-
-    // Find the first digit after '['.
-    start = ybctid.find_first_of(kIdxDigits, start);
-    if (start == std::string::npos) {
-      return {};
-    }
-
-    // Find where digits stop.
-    auto end = ybctid.find_first_not_of(kIdxDigits, start);
-    return ybctid.substr(start, end - start);
-  }
-
-  std::string FormatYbctid(const std::string& ybctid) const {
-    auto idx = ExtractIdx(ybctid);
-    CHECK(!idx.empty());
-    return yb::Format("ybctid_$0", idx);
-  }
-
-  std::string FormatVectorsMeta() const {
-    // 1. Sort all entries to have a consistent ordered.
-    std::ranges::sort(entries_, Entry::LessByHtAndYbctid);
-
-    // 2. Build vector id to vector label mapping, collecting all unique vector ids keeping
-    //    the order for a particular ybctid.
-    static const std::string kTombstone = "DEL";
-    for (const auto& entry : entries_) {
-      if (entry.ybctid == kTombstone) {
-        continue;
-      }
-
-      auto& vectors = ybctid_vectors_[entry.ybctid];
-      if (!vectors.insert(entry.vector_id).second) {
-        continue;
-      }
-
-      vector_labels_.insert({
-        entry.vector_id,
-        yb::Format("$0_vector_$1", FormatYbctid(entry.ybctid), vectors.size())
-      });
-    }
-
-    // 3. Build output excluding HT.
-    std::stringstream ss;
-    for (const auto& entry : entries_) {
-      ss << vector_labels_.at(entry.vector_id);
-      ss << kKVDelimiter;
-      ss << (entry.ybctid == kTombstone ? entry.ybctid : FormatYbctid(entry.ybctid));
-      ss << std::endl;
-    }
-    return ss.str();
-  }
-
-  void Clear(bool clean_vectors = false) {
-    entries_.clear();
-    if (clean_vectors) {
-      vector_labels_.clear();
-      ybctid_vectors_.clear();
-    }
-  }
-
- private:
-  struct Entry {
-    std::string vector_id;
-    std::string ht;
-    std::string ybctid;
-
-    std::string ToString() const {
-      return yb::Format("{ $0 [$1] => $2 }", vector_id, ht, ybctid);
-    }
-
-    static bool LessByHtAndYbctid(const Entry& a, const Entry& b) {
-      if (&a == &b) {
-        return false; // The same entry.
-      }
-
-      if (a.ht == b.ht) {
-        // Sanity check: some entries may have same HT but vector_id and ybctid should be different.
-        CHECK_NE(a.vector_id, b.vector_id) << "a: " << a.ToString() << ", b: " << b.ToString();
-        CHECK_NE(a.ybctid, b.ybctid) << "a: " << a.ToString() << ", b: " << b.ToString();
-
-        return a.ybctid < b.ybctid;
-      }
-
-      return a.ht < b.ht;
-    }
-  };
-
-  // All vector index reverse mapping entries.
-  mutable std::vector<Entry> entries_;
-
-  // Mapping between vector id and vector label.
-  mutable std::unordered_map<std::string, std::string> vector_labels_;
-
-  // Collection of all vectors per ybctid.
-  mutable std::unordered_map<std::string, std::unordered_set<std::string>> ybctid_vectors_;
-};
-
-TEST_P(PgVectorIndexSingleServerTest, ReverseMappingCleanup) {
-  // Set number of files for background compaction explicitly.
-  constexpr auto kRetentionIntervalSec = 4;
-  ANNOTATE_UNPROTECTED_WRITE(
-      FLAGS_timestamp_history_retention_interval_sec) = kRetentionIntervalSec;
-
-  auto conn = ASSERT_RESULT(MakeIndex());
-
-  // Get tablet and corresponding rocksdb dir.
-  auto table_peers = ASSERT_RESULT(
-      ListTabletPeersForTableName(cluster_.get(), "test", ListPeersFilter::kLeaders));
-  ASSERT_EQ(table_peers.size(), 1);
-  auto tablet = ASSERT_RESULT(table_peers.front()->shared_tablet());
-  const auto rocksdb_dir = tablet->metadata()->rocksdb_dir();
-  auto* db = tablet->regular_db();
-  auto* db_impl = down_cast<rocksdb::DBImpl*>(db);
-
-  // Setup helpers.
-  auto flush_tablet_and_wait = [&tablet, db_impl, cluster = cluster_.get()](
-      const std::string& description) -> Status {
-    RETURN_NOT_OK(WaitForAllIntentsApplied(cluster, 10s));
-    RETURN_NOT_OK(tablet->Flush(
-        tablet::FlushMode::kSync, tablet::FlushFlags::kAllDbs, rocksdb::FlushReason::kTestOnly));
-
-    // Wait for the files are really being flushed.
-    SleepFor(MonoDelta::FromMilliseconds(200));
-    return LoggedWaitFor([db_impl]() -> Result<bool> {
-      return db_impl->TEST_NumRunningFlushes() == 0;
-    }, MonoDelta::FromSeconds(4 * kRetentionIntervalSec), description);
-  };
-
-  auto compact_tablet = [&tablet] {
-    return tablet->ForceManualRocksDBCompact(docdb::SkipFlush::kTrue);
-  };
-
-  auto wait_for_compaction_done = [db_impl](const std::string& description) -> Status {
-    return LoggedWaitFor([db_impl]() -> Result<bool> {
-      return db_impl->TEST_NumBackgroundCompactionsScheduled() == 0 &&
-             db_impl->TEST_NumTotalRunningCompactions() == 0;
-      }, MonoDelta::FromSeconds(4 * kRetentionIntervalSec), description);
-  };
-
-  TestKVFormatter formatter;
-  auto run_sst_dump = [this, db, &formatter] -> Status {
-    formatter.Clear();
-    for (const auto& live_file : db->GetLiveFilesMetaData()) {
-      RETURN_NOT_OK(RunSstDump(formatter, live_file.BaseFilePath()));
-    }
-    return Status::OK();
-  };
-
-  // Initial insert.
-  ASSERT_OK(InsertRows(conn, /* start_row = */ 1, /* end_row = */ 5));
-  ASSERT_OK(flush_tablet_and_wait("Initial flush"));
-
-  // Make some changes to a next SST file.
-  ASSERT_OK(conn.Execute("DELETE FROM test WHERE id = 2"));
-  ASSERT_OK(conn.Execute("UPDATE test SET embedding = '[10, 20, 30]' WHERE id = 4"));
-  ASSERT_OK(flush_tablet_and_wait("Flush for inital updates"));
-
-  // Wait less than retention period and make sure no tombstoned reverse mapping records deleted.
-  SleepFor(MonoDelta::FromSeconds(kRetentionIntervalSec / 4.0));
-  ASSERT_OK(compact_tablet());
-  ASSERT_OK(wait_for_compaction_done("First compaction"));
-  ASSERT_EQ(1, db->GetLiveFilesMetaData().size());
-
-  ASSERT_OK(run_sst_dump());
-  ASSERT_STR_EQ_VERBOSE_TRIMMED(
-      R"#(
-          ybctid_1_vector_1 -> ybctid_1
-          ybctid_2_vector_1 -> ybctid_2
-          ybctid_3_vector_1 -> ybctid_3
-          ybctid_4_vector_1 -> ybctid_4
-          ybctid_5_vector_1 -> ybctid_5
-          ybctid_2_vector_1 -> DEL
-          ybctid_4_vector_1 -> DEL
-          ybctid_4_vector_2 -> ybctid_4
-      )#",
-      formatter.FormatVectorsMeta());
-
-  // Wait enough time to make sure tombstoned records are deleted during full compactions if
-  // they are outside retention period.
-  SleepFor(MonoDelta::FromSeconds(kRetentionIntervalSec));
-  ASSERT_OK(compact_tablet());
-  ASSERT_OK(wait_for_compaction_done("Second compaction"));
-  ASSERT_EQ(1, db->GetLiveFilesMetaData().size());
-  const size_t oldest_file = db->GetLiveFilesMetaData().front().name_id;
-  LOG(INFO) << "Oldest file number [" << oldest_file << "] to be excluded from compaction";
-
-  ASSERT_OK(run_sst_dump());
-  ASSERT_STR_EQ_VERBOSE_TRIMMED(
-      R"#(
-          ybctid_1_vector_1 -> ybctid_1
-          ybctid_3_vector_1 -> ybctid_3
-          ybctid_5_vector_1 -> ybctid_5
-          ybctid_4_vector_2 -> ybctid_4
-      )#",
-      formatter.FormatVectorsMeta());
-
-  // Let's produce more files.
-  ASSERT_OK(conn.Execute("UPDATE test SET embedding = '[11, 21, 31]' WHERE id = 4"));
-  ASSERT_OK(InsertRows(conn, /* start_row = */ 6, /* end_row = */ 7));
-  ASSERT_OK(flush_tablet_and_wait("Flush after update"));
-  ASSERT_OK(conn.Execute("DELETE FROM test WHERE id = 3"));
-  ASSERT_OK(conn.Execute("DELETE FROM test WHERE id = 6"));
-  ASSERT_OK(conn.Execute("UPDATE test SET embedding = '[12, 22, 32]' WHERE id = 4"));
-  ASSERT_OK(InsertRows(conn, /* start_row = */ 8, /* end_row = */ 8));
-  ASSERT_OK(flush_tablet_and_wait("Flush after deletes"));
-
-  // Keep the number of files to understand how many additional files should be produced to let
-  // a background compaction automatically happen. It is expected to have 3 files at this point,
-  // one - after comaction plus two - after two flushes, but in some cases an additional flush of
-  // an unknown nature may happen, producing one more file. That does not break the logic, but it's
-  // good to make additional research to understand where that flush comes from.
-  constexpr size_t kNumFilesExpected = 3;
-  const size_t num_files = db->GetLiveFilesMetaData().size();
-  if (num_files == kNumFilesExpected) {
-    LOG(INFO) << "Current number of files: " << num_files;
-  } else {
-    LOG(WARNING) << "Current number of files: " << num_files << ", expected: " << kNumFilesExpected;
-    ASSERT_GE(num_files, kNumFilesExpected);
-  }
-
-  // Make sure everything expected is seen after the flush.
-  ASSERT_OK(run_sst_dump());
-  ASSERT_STR_EQ_VERBOSE_TRIMMED(
-      R"#(
-          ybctid_1_vector_1 -> ybctid_1
-          ybctid_3_vector_1 -> ybctid_3
-          ybctid_5_vector_1 -> ybctid_5
-          ybctid_4_vector_2 -> ybctid_4
-          ybctid_4_vector_2 -> DEL
-          ybctid_4_vector_3 -> ybctid_4
-          ybctid_6_vector_1 -> ybctid_6
-          ybctid_7_vector_1 -> ybctid_7
-          ybctid_3_vector_1 -> DEL
-          ybctid_6_vector_1 -> DEL
-          ybctid_4_vector_3 -> DEL
-          ybctid_4_vector_4 -> ybctid_4
-          ybctid_8_vector_1 -> ybctid_8
-      )#",
-      formatter.FormatVectorsMeta());
-
-  // Make deletes pass the retention period.
-  SleepFor(MonoDelta::FromSeconds(kRetentionIntervalSec + 1));
-  LOG(INFO) << "Passed enough time to make tombstones be outside retention period";
-
-  // Update exclude SST file functor to exclude exactly the oldest file, to simulate
-  // background compaction for N-1 latest files.
-  auto excluder = std::make_shared<rocksdb::CompactionFileExcluder>(
-      [oldest_file](const rocksdb::FileMetaData& file){
-        bool need_exclude = oldest_file == file.fd.GetNumber();
-        LOG(INFO) << (need_exclude ? "Excluding" : "Keeping") << " file: " << file.fd.ToString();
-        return need_exclude;
-      });
-  db_impl->TEST_SetExcludeFromCompaction(excluder);
-
-  // Need to add more files to trigger background compaction, adding 1 for the excluded file.
-  const size_t need_files = GetFileNumCompactionTrigger() - num_files + 1;
-  LOG(INFO) << "Need " << need_files << " files to trigger background compaction";
-  std::stringstream expected_tail;
-  for (size_t i = 0; i < need_files; ++i) {
-    const size_t key_idx = 9 + i;
-    ASSERT_OK(InsertRows(conn, /* start_row = */ key_idx, /* end_row = */ key_idx));
-    ASSERT_OK(flush_tablet_and_wait(Format("Flush $0 done", i)));
-    expected_tail << Format("ybctid_$0_vector_1 -> ybctid_$0\n", key_idx);
-    LOG(INFO) << "Flushed data to " << i << " out of " << need_files << " files";
-  }
-
-  // Give some time for background compaction to start.
-  SleepFor(MonoDelta::FromSeconds(1));
-  LOG(INFO) << "Background compaction should have been started";
-  ASSERT_OK(wait_for_compaction_done("Final compaction"));
-  ASSERT_EQ(2, db->GetLiveFilesMetaData().size());
-
-  // Check the final state in SST files.
-  ASSERT_OK(run_sst_dump());
-  auto output = formatter.FormatVectorsMeta();
-  LOG(INFO) << "Parsed SST dump output:\n" << output;
-
-  // Data from excluded file
-  // ybctid_1_vector_1 -> ybctid_1
-  // ybctid_3_vector_1 -> ybctid_3
-  // ybctid_5_vector_1 -> ybctid_5
-  // ybctid_4_vector_2 -> ybctid_4
-  //
-  // Other old files:
-  // ybctid_4_vector_2 -> DEL       => outside retention, but should be kept by min_other_ht
-  // ybctid_4_vector_3 -> ybctid_4  => outside retention, should be filtered due to newer value
-  // ybctid_6_vector_1 -> ybctid_6  => outside retention, should be filtered due to delete
-  // ybctid_7_vector_1 -> ybctid_7  => visible
-  // ybctid_3_vector_1 -> DEL       => outside retention, but should be kept by min_other_ht
-  // ybctid_6_vector_1 -> DEL       => outside retention, but should be kept by min_other_ht
-  // ybctid_4_vector_3 -> DEL       => outside retention, but should be kept by min_other_ht
-  // ybctid_4_vector_4 -> ybctid_4  => visible
-  // ybctid_8_vector_1 -> ybctid_8  => outside retention, but should be kept as updates too fresh.
-  //
-  // Fresh files: => fresh data, within retention period.
-  // ybctid_9_vector_1 -> ybctid_9
-  // ...
-  // ybctid_N_vector_3 -> ybctid_N
-  ASSERT_STR_EQ_VERBOSE_TRIMMED(util::TrimWhitespaceFromEveryLine(
-      R"#(
-          ybctid_1_vector_1 -> ybctid_1
-          ybctid_3_vector_1 -> ybctid_3
-          ybctid_5_vector_1 -> ybctid_5
-          ybctid_4_vector_2 -> ybctid_4
-          ybctid_4_vector_2 -> DEL
-          ybctid_7_vector_1 -> ybctid_7
-          ybctid_3_vector_1 -> DEL
-          ybctid_6_vector_1 -> DEL
-          ybctid_4_vector_3 -> DEL
-          ybctid_4_vector_4 -> ybctid_4
-          ybctid_8_vector_1 -> ybctid_8
-      )#" + expected_tail.str()),
-      output);
-}
-
-class PgVectorIndexUtilTest : public PgVectorIndexSingleServerTestBase {
+// Routing does not depend on the vector index engine or the row packing, so these tests run with
+// the defaults only.
+class PgVectorIndexPkRoutingTest : public PgVectorIndexTestBase {
  protected:
   bool IsColocated() const override {
     return false;
   }
 
   VectorIndexEngine Engine() const override {
-    return VectorIndexEngine::kUsearch;
+    return VectorIndexEngine::kYbHnswHnswlib;
+  }
+
+  PackingMode GetPackingMode() const override {
+    return PackingMode::kV2;
+  }
+
+  static constexpr int kNumTenants = 20;
+  static constexpr int kRowsPerTenant = 10;
+  static constexpr int kNumTablets = 4;
+
+  struct QueryStats {
+    std::vector<int32_t> ids;
+    // Partitions searched over all fetch rounds of the query, and the number of rounds.
+    int64_t partitions = 0;
+    uint64_t rounds = 0;
+  };
+
+  Result<QueryStats> Query(PGConn& conn, const std::string& query) {
+    auto [sum_before, count_before] = PartitionsQueried();
+    QueryStats result;
+    result.ids = VERIFY_RESULT(conn.FetchRows<int32_t>(query));
+    auto [sum_after, count_after] = PartitionsQueried();
+    result.partitions = sum_after - sum_before;
+    result.rounds = count_after - count_before;
+    return result;
+  }
+
+  // Embedding of row (tenant, id) is [tenant, id, 0], so the rows of a tenant ordered by distance
+  // to [tenant, 0, 0] are ordered by id.
+  // With backfill the rows are inserted before the index is created.
+  Status CreateAndFill(PGConn& conn, const std::string& table, const std::string& key_columns,
+                       const std::string& primary_key, const std::string& split,
+                       Backfill backfill) {
+    RETURN_NOT_OK(conn.ExecuteFormat(
+        "CREATE TABLE $0 ($1, embedding vector(3), PRIMARY KEY ($2)) $3",
+        table, key_columns, primary_key, split));
+    const auto create_index = Format(
+        "CREATE INDEX ON $0 USING ybhnsw (embedding vector_l2_ops)", table);
+    if (!backfill) {
+      RETURN_NOT_OK(conn.Execute(create_index));
+    }
+    RETURN_NOT_OK(conn.ExecuteFormat(
+        "INSERT INTO $0 SELECT t, i, vector('[' || t || ', ' || i || ', 0]') "
+        "FROM generate_series(0, $1) t, generate_series(0, $2) i",
+        table, kNumTenants - 1, kRowsPerTenant - 1));
+    return backfill ? conn.Execute(create_index) : Status::OK();
+  }
+
+  struct FilterStats {
+    uint64_t checked = 0;
+    uint64_t accepted = 0;
+    // Vectors of deleted rows and replaced vectors.
+    uint64_t removed = 0;
+  };
+
+  // Vectors that the filter of vector index searches checked, over all tablets.
+  FilterStats GetFilterStats() {
+    // Tablets of a table on the same tserver share its metrics.
+    std::unordered_set<EventStats*> checked;
+    std::unordered_set<EventStats*> accepted;
+    std::unordered_set<EventStats*> removed;
+    for (const auto& index : ListVectorIndexes(cluster_.get())) {
+      checked.insert(index->metrics().filter_checked.get());
+      accepted.insert(index->metrics().filter_accepted.get());
+      removed.insert(index->metrics().filter_removed.get());
+    }
+    auto sum = [](const std::unordered_set<EventStats*>& stats) {
+      uint64_t result = 0;
+      for (auto* entry : stats) {
+        result += entry->TotalSum();
+      }
+      return result;
+    };
+    return {.checked = sum(checked), .accepted = sum(accepted), .removed = sum(removed)};
+  }
+
+  struct TenantsOptions {
+    std::string primary_key;
+    std::string split = {};
+    Backfill backfill = Backfill::kFalse;
+    // Creates the table in a colocated database.
+    bool colocated = false;
+    // Splits the single tablet of the table after the first flush. The children keep the chunks
+    // inherited from the parent until they are compacted.
+    bool split_tablet = false;
+  };
+
+  void TestTenants(const TenantsOptions& options);
+
+  static std::string KnnQuery(
+      const std::string& table, const std::string& where, int tenant, int limit) {
+    return Format(
+        "/*+IndexScan($0 $0_embedding_idx)*/ SELECT id FROM $0 WHERE $1 "
+        "ORDER BY embedding <-> '[$2, 0, 0]' LIMIT $3",
+        table, where, tenant, limit);
+  }
+
+  static std::vector<int32_t> Ids(int32_t first, int32_t count) {
+    std::vector<int32_t> result(count);
+    std::iota(result.begin(), result.end(), first);
+    return result;
+  }
+};
+
+TEST_F(PgVectorIndexPkRoutingTest, HashKey) {
+  auto conn = ASSERT_RESULT(Connect());
+  ASSERT_OK(conn.Execute("CREATE EXTENSION vector"));
+  ASSERT_OK(CreateAndFill(
+      conn, "th", "tenant INT, id INT", "(tenant) HASH, id",
+      Format("SPLIT INTO $0 TABLETS", kNumTablets), Backfill::kFalse));
+
+  for (int tenant = 0; tenant != kNumTenants; ++tenant) {
+    SCOPED_TRACE(Format("tenant: $0", tenant));
+    auto stats = ASSERT_RESULT(Query(
+        conn, KnnQuery("th", Format("tenant = $0", tenant), tenant, 5)));
+    ASSERT_EQ(stats.ids, Ids(0, 5));
+    ASSERT_EQ(stats.partitions, 1);
+  }
+
+  // Without a filter on the key, and with routing disabled, every partition is searched.
+  auto stats = ASSERT_RESULT(Query(conn, KnnQuery("th", "id < 3", 4, 3)));
+  ASSERT_EQ(stats.partitions, kNumTablets);
+  {
+    ANNOTATE_UNPROTECTED_WRITE(FLAGS_vector_index_enable_pk_routing) = false;
+    auto stats = ASSERT_RESULT(Query(conn, KnnQuery("th", "tenant = 4", 4, 5)));
+    ANNOTATE_UNPROTECTED_WRITE(FLAGS_vector_index_enable_pk_routing) = true;
+    ASSERT_EQ(stats.ids, Ids(0, 5));
+    ASSERT_EQ(stats.partitions, kNumTablets);
+  }
+
+  // A non-integer cross-type equality isn't routed, but still returns the right rows.
+  stats = ASSERT_RESULT(Query(conn, KnnQuery("th", "tenant = 4.0", 4, 5)));
+  ASSERT_EQ(stats.ids, Ids(0, 5));
+  ASSERT_EQ(stats.partitions, kNumTablets);
+
+  // With several equalities on the key, the one with the fewest values bounds the search.
+  for (const auto* where : {"tenant = 3 AND tenant IN (3, 4)", "tenant IN (3, 4) AND tenant = 3"}) {
+    SCOPED_TRACE(where);
+    stats = ASSERT_RESULT(Query(conn, KnnQuery("th", where, 3, 5)));
+    ASSERT_EQ(stats.ids, Ids(0, 5));
+    ASSERT_EQ(stats.partitions, 1);
+  }
+
+  // IN list: one partition per distinct partition of the tenants.
+  auto hashes = ASSERT_RESULT(conn.FetchRows<int32_t>(Format(
+      "SELECT yb_hash_code(t) FROM generate_series(0, $0) t ORDER BY t", kNumTenants - 1)));
+  std::vector<size_t> partition_of_tenant;
+  for (auto hash : hashes) {
+    partition_of_tenant.push_back(ASSERT_RESULT(HashPartition("th", hash)));
+  }
+  int other_tenant = 1;
+  while (partition_of_tenant[other_tenant] == partition_of_tenant[0]) {
+    ++other_tenant;
+    ASSERT_LT(other_tenant, kNumTenants);
+  }
+  // Fetch every row of both tenants, so a missing partition would lose rows.
+  stats = ASSERT_RESULT(Query(
+      conn, KnnQuery("th", Format("tenant IN (0, $0)", other_tenant), 0, 2 * kRowsPerTenant)));
+  std::ranges::sort(stats.ids);
+  std::vector<int32_t> expected_ids;
+  for (int id = 0; id != kRowsPerTenant; ++id) {
+    expected_ids.insert(expected_ids.end(), {id, id});
+  }
+  ASSERT_EQ(stats.ids, expected_ids);
+  ASSERT_EQ(stats.partitions, 2);
+
+  // Prepared statement with a generic plan: the parameter is bound at execution.
+  ASSERT_OK(conn.Execute("SET plan_cache_mode = force_generic_plan"));
+  ASSERT_OK(conn.Execute(
+      "PREPARE knn(int, vector) AS /*+IndexScan(th)*/ SELECT id FROM th WHERE tenant = $1 "
+      "ORDER BY embedding <-> $2 LIMIT 4"));
+  for (int tenant : {3, 7}) {
+    auto stats = ASSERT_RESULT(Query(
+        conn, Format("EXECUTE knn($0, '[$0, 0, 0]')", tenant)));
+    ASSERT_EQ(stats.ids, Ids(0, 4));
+    ASSERT_EQ(stats.partitions, 1);
+  }
+  ASSERT_OK(conn.Execute("RESET plan_cache_mode"));
+
+  // Nested loop: the inner scan is routed again on each rescan.
+  stats = ASSERT_RESULT(Query(conn,
+      "/*+NestLoop(t th) Leading((t th)) IndexScan(th)*/ "
+      "SELECT x.id FROM (VALUES (2), (9)) t(tenant), LATERAL ("
+      "  SELECT id FROM th WHERE th.tenant = t.tenant "
+      "  ORDER BY embedding <-> '[0, 0, 0]' LIMIT 2) x"));
+  ASSERT_EQ(stats.ids, (std::vector<int32_t>{0, 1, 0, 1}));
+  ASSERT_EQ(stats.partitions, 2);
+
+  // The join rejects the first rows returned by the vector index, so Postgres fetches more rounds.
+  // The pruned partitions must not keep the query waiting for them.
+  ASSERT_OK(conn.Execute("CREATE TABLE keep (id INT PRIMARY KEY)"));
+  ASSERT_OK(conn.Execute("INSERT INTO keep VALUES (6), (7), (8)"));
+  stats = ASSERT_RESULT(Query(conn,
+      "SELECT th.id FROM th INNER JOIN keep AS k ON th.id = k.id WHERE th.tenant = 5 "
+      "ORDER BY th.embedding <-> '[5, 0, 0]' LIMIT 3"));
+  ASSERT_EQ(stats.ids, Ids(6, 3));
+  ASSERT_GE(stats.rounds, 2);
+  ASSERT_LE(stats.partitions, static_cast<int64_t>(stats.rounds));
+}
+
+TEST_F(PgVectorIndexPkRoutingTest, MultiColumnHashKey) {
+  auto conn = ASSERT_RESULT(Connect());
+  ASSERT_OK(conn.Execute("CREATE EXTENSION vector"));
+  ASSERT_OK(CreateAndFill(
+      conn, "tm", "tenant INT, id INT", "(tenant, id) HASH",
+      Format("SPLIT INTO $0 TABLETS", kNumTablets), Backfill::kFalse));
+
+  auto stats = ASSERT_RESULT(Query(conn, KnnQuery("tm", "tenant = 3 AND id = 2", 3, 5)));
+  ASSERT_EQ(stats.ids, std::vector<int32_t>{2});
+  ASSERT_EQ(stats.partitions, 1);
+
+  // Only some of the hash columns: every partition is searched.
+  stats = ASSERT_RESULT(Query(conn, KnnQuery("tm", "tenant = 3", 3, 5)));
+  ASSERT_EQ(stats.ids, Ids(0, 5));
+  ASSERT_EQ(stats.partitions, kNumTablets);
+}
+
+TEST_F(PgVectorIndexPkRoutingTest, TextHashKey) {
+  auto conn = ASSERT_RESULT(Connect());
+  ASSERT_OK(conn.Execute("CREATE EXTENSION vector"));
+  ASSERT_OK(CreateAndFill(
+      conn, "tt", "tenant TEXT COLLATE \"C\", id INT", "(tenant) HASH, id",
+      Format("SPLIT INTO $0 TABLETS", kNumTablets), Backfill::kFalse));
+  // Expressions with a non-C collation are not pushed down, so their key equalities can't be
+  // routed. Their results must still be correct.
+  ASSERT_OK(CreateAndFill(
+      conn, "tt_icu", "tenant TEXT COLLATE \"en-US-x-icu\", id INT", "(tenant) HASH, id",
+      Format("SPLIT INTO $0 TABLETS", kNumTablets), Backfill::kFalse));
+
+  for (int tenant = 0; tenant != kNumTenants; ++tenant) {
+    SCOPED_TRACE(Format("tenant: $0", tenant));
+    auto stats = ASSERT_RESULT(Query(
+        conn, KnnQuery("tt", Format("tenant = '$0'", tenant), tenant, 3)));
+    ASSERT_EQ(stats.ids, Ids(0, 3));
+    ASSERT_EQ(stats.partitions, 1);
+
+    // PG filters these rows itself, but the vector prefetch is sized by the LIMIT,
+    // so a small LIMIT pages through several rounds. A LIMIT covering every row keeps it
+    // to one round.
+    stats = ASSERT_RESULT(Query(
+        conn, KnnQuery("tt_icu", Format("tenant = '$0'", tenant), tenant,
+                       kNumTenants * kRowsPerTenant)));
+    ASSERT_EQ(stats.ids, Ids(0, kRowsPerTenant));
+    ASSERT_EQ(stats.partitions, kNumTablets);
+  }
+
+  // varchar has no equality operator of its own: the column is compared with text's operator, and
+  // the value can be text or varchar.
+  ASSERT_OK(CreateAndFill(
+      conn, "tv", "tenant VARCHAR(20) COLLATE \"C\", id INT", "(tenant) HASH, id",
+      Format("SPLIT INTO $0 TABLETS", kNumTablets), Backfill::kFalse));
+  for (const auto* value : {"'7'", "'7'::varchar", "'7'::text", "'7'::varchar(5)"}) {
+    SCOPED_TRACE(value);
+    auto stats = ASSERT_RESULT(Query(conn, KnnQuery("tv", Format("tenant = $0", value), 7, 3)));
+    ASSERT_EQ(stats.ids, Ids(0, 3));
+    ASSERT_EQ(stats.partitions, 1);
+  }
+  auto stats = ASSERT_RESULT(Query(conn, KnnQuery("tv", "tenant IN ('7', '7')", 7, 3)));
+  ASSERT_EQ(stats.ids, Ids(0, 3));
+  ASSERT_EQ(stats.partitions, 1);
+}
+
+// Integer literals are int4 and parameters can be int8, so equalities on integer keys are often
+// cross-type (e.g. int8 = int4). Those are routed after converting the value to the column type.
+TEST_F(PgVectorIndexPkRoutingTest, IntegerCrossTypeKey) {
+  auto conn = ASSERT_RESULT(Connect());
+  ASSERT_OK(conn.Execute("CREATE EXTENSION vector"));
+  ASSERT_OK(CreateAndFill(
+      conn, "tb", "tenant BIGINT, id INT", "(tenant) HASH, id",
+      Format("SPLIT INTO $0 TABLETS", kNumTablets), Backfill::kFalse));
+  ASSERT_OK(CreateAndFill(
+      conn, "ts", "tenant SMALLINT, id INT", "(tenant) HASH, id",
+      Format("SPLIT INTO $0 TABLETS", kNumTablets), Backfill::kFalse));
+
+  for (const auto* where : {"tenant = 6", "6 = tenant", "tenant = 6::smallint", "tenant IN (6)"}) {
+    SCOPED_TRACE(where);
+    auto stats = ASSERT_RESULT(Query(conn, KnnQuery("tb", where, 6, 5)));
+    ASSERT_EQ(stats.ids, Ids(0, 5));
+    ASSERT_EQ(stats.partitions, 1);
+  }
+  for (const auto* where : {"tenant = 6", "tenant = 6::bigint", "tenant IN (6::bigint)"}) {
+    SCOPED_TRACE(where);
+    auto stats = ASSERT_RESULT(Query(conn, KnnQuery("ts", where, 6, 5)));
+    ASSERT_EQ(stats.ids, Ids(0, 5));
+    ASSERT_EQ(stats.partitions, 1);
+  }
+
+  // A value outside the smallint range matches no row, so the column isn't routed.
+  auto stats = ASSERT_RESULT(Query(conn, KnnQuery("ts", "tenant = 70000", 6, 5)));
+  ASSERT_EQ(stats.ids, std::vector<int32_t>{});
+  ASSERT_EQ(stats.partitions, kNumTablets);
+  stats = ASSERT_RESULT(Query(conn, KnnQuery("ts", "tenant IN (6, 70000)", 6, 5)));
+  ASSERT_EQ(stats.ids, Ids(0, 5));
+  ASSERT_EQ(stats.partitions, kNumTablets);
+
+  // A bigint parameter against a smallint column, with a generic plan.
+  ASSERT_OK(conn.Execute("SET plan_cache_mode = force_generic_plan"));
+  ASSERT_OK(conn.Execute(
+      "PREPARE knn(bigint, vector) AS /*+IndexScan(ts ts_embedding_idx)*/ SELECT id FROM ts "
+      "WHERE tenant = $1 ORDER BY embedding <-> $2 LIMIT 4"));
+  stats = ASSERT_RESULT(Query(conn, "EXECUTE knn(9, '[9, 0, 0]')"));
+  ASSERT_EQ(stats.ids, Ids(0, 4));
+  ASSERT_EQ(stats.partitions, 1);
+}
+
+TEST_F(PgVectorIndexPkRoutingTest, FloatKey) {
+  auto conn = ASSERT_RESULT(Connect());
+  ASSERT_OK(conn.Execute("CREATE EXTENSION vector"));
+  ASSERT_OK(CreateAndFill(
+      conn, "tf", "tenant FLOAT8, id INT", "(tenant) HASH, id",
+      Format("SPLIT INTO $0 TABLETS", kNumTablets), Backfill::kFalse));
+
+  // -0 equals 0 but has a different key encoding, so float keys are never routed.
+  auto stats = ASSERT_RESULT(Query(conn, KnnQuery("tf", "tenant = '-0'", 0, 3)));
+  ASSERT_EQ(stats.ids, Ids(0, 3));
+  ASSERT_EQ(stats.partitions, kNumTablets);
+}
+
+TEST_F(PgVectorIndexPkRoutingTest, RangeKey) {
+  auto conn = ASSERT_RESULT(Connect());
+  ASSERT_OK(conn.Execute("CREATE EXTENSION vector"));
+  // Partitions: [, 5), [5, (10, 5)), [(10, 5), 15), [15, ).
+  ASSERT_OK(CreateAndFill(
+      conn, "tr", "tenant INT, id INT", "tenant ASC, id ASC",
+      "SPLIT AT VALUES ((5), (10, 5), (15))", Backfill::kFalse));
+
+  for (auto [tenant, partitions] : std::initializer_list<std::pair<int, int64_t>>{
+           // The split point (5) sorts after the prefix of tenant 5, so both of its neighbours
+           // are searched.
+           {2, 1}, {5, 2}, {7, 1}, {10, 2}, {12, 1}, {15, 2}, {19, 1}}) {
+    SCOPED_TRACE(Format("tenant: $0", tenant));
+    auto stats = ASSERT_RESULT(Query(
+        conn, KnnQuery("tr", Format("tenant = $0", tenant), tenant, 7)));
+    ASSERT_EQ(stats.ids, Ids(0, 7));
+    ASSERT_EQ(stats.partitions, partitions);
+  }
+
+  // A prefix of two range columns.
+  auto stats = ASSERT_RESULT(Query(conn, KnnQuery("tr", "tenant = 10 AND id = 7", 10, 3)));
+  ASSERT_EQ(stats.ids, std::vector<int32_t>{7});
+  ASSERT_EQ(stats.partitions, 1);
+
+  // No equality on the leading range column: every partition is searched.
+  stats = ASSERT_RESULT(Query(conn, KnnQuery("tr", "id = 7", 10, 3)));
+  ASSERT_EQ(stats.partitions, kNumTablets);
+}
+
+// With vector_index_tenant_hash_group_and_range_components the vectors of each tenant are linked
+// only to each other. A search visits only the tenant its key equalities select, so the filter
+// accepts every vector it checks, and a query that selects no tenant fails.
+void PgVectorIndexPkRoutingTest::TestTenants(const TenantsOptions& options) {
+  // Exact search scans all vectors, ignoring tenants.
+  ANNOTATE_UNPROTECTED_WRITE(FLAGS_TEST_vector_index_exact) = false;
+  ANNOTATE_UNPROTECTED_WRITE(FLAGS_vector_index_store_payload) = true;
+  ANNOTATE_UNPROTECTED_WRITE(FLAGS_vector_index_tenant_hash_group_and_range_components) = 1;
+  if (options.split_tablet) {
+    ANNOTATE_UNPROTECTED_WRITE(FLAGS_enable_automatic_tablet_splitting) = false;
+    ANNOTATE_UNPROTECTED_WRITE(FLAGS_vector_index_include_into_post_split_compaction) = false;
+  }
+  auto conn = ASSERT_RESULT(Connect());
+  if (options.colocated) {
+    ASSERT_OK(conn.Execute("CREATE DATABASE colocated_db WITH COLOCATION = true"));
+    conn = ASSERT_RESULT(ConnectToDB("colocated_db"));
+  }
+  ASSERT_OK(conn.Execute("CREATE EXTENSION vector"));
+  constexpr auto kTable = "tt";
+  ASSERT_OK(CreateAndFill(
+      conn, kTable, "tenant INT, id INT", options.primary_key, options.split, options.backfill));
+  // A generic plan binds the tenant at execution.
+  ASSERT_OK(conn.Execute("SET plan_cache_mode = force_generic_plan"));
+  ASSERT_OK(conn.Execute(
+      "PREPARE knn(int) AS " + KnnQuery(kTable, "tenant = $1", /* tenant= */ 0, /* limit= */ 3)));
+
+  struct QueryResult {
+    std::vector<int32_t> ids;
+    // Whether the filter rejected some of the vectors it checked.
+    bool rejected;
+  };
+  auto query = [this, &conn](const std::string& query) -> Result<QueryResult> {
+    auto before = GetFilterStats();
+    QueryResult result {
+      .ids = VERIFY_RESULT(conn.FetchRows<int32_t>(query)),
+      .rejected = false,
+    };
+    auto after = GetFilterStats();
+    SCHECK_GT(after.checked, before.checked, IllegalState, "Filter checked no vectors");
+    result.rejected = after.checked - before.checked != after.accepted - before.accepted;
+    return result;
+  };
+  auto check = [this, &conn, &query](int rows_per_tenant) {
+    // The filter does not accept rows with intents, see VectorIndexKeyProvider::Prefetch.
+    ASSERT_OK(WaitForAllIntentsApplied(cluster_.get()));
+    // The query vector is closest to the vectors of tenant 0, so other tenants are found only
+    // through their own entry points.
+    for (int tenant = 0; tenant != kNumTenants; ++tenant) {
+      SCOPED_TRACE(Format("tenant: $0", tenant));
+      auto result = ASSERT_RESULT(query(KnnQuery(
+          kTable, Format("tenant = $0", tenant), /* tenant= */ 0, rows_per_tenant)));
+      ASSERT_EQ(result.ids, Ids(0, rows_per_tenant));
+      ASSERT_FALSE(result.rejected);
+    }
+    for (int tenant : {3, 7}) {
+      SCOPED_TRACE(Format("prepared, tenant: $0", tenant));
+      auto result = ASSERT_RESULT(query(Format("EXECUTE knn($0)", tenant)));
+      ASSERT_EQ(result.ids, Ids(0, 3));
+      ASSERT_FALSE(result.rejected);
+    }
+    ASSERT_EQ(ASSERT_RESULT(conn.FetchRows<int32_t>(KnnQuery(kTable, "tenant = 100", 0, 3))),
+              std::vector<int32_t>());
+
+    // Equalities on more key columns than the tenant has.
+    auto result = ASSERT_RESULT(query(KnnQuery(kTable, "tenant = 10 AND id = 7", 0, 3)));
+    ASSERT_EQ(result.ids, (std::vector<int32_t>{7}));
+    result = ASSERT_RESULT(query(KnnQuery(kTable, "tenant = 10 AND id IN (7, 8)", 0, 3)));
+    ASSERT_EQ(result.ids, (std::vector<int32_t>{7, 8}));
+
+    for (const auto* where : {"id < 3", "tenant IN (3, 12)"}) {
+      SCOPED_TRACE(where);
+      ASSERT_NOK_STR_CONTAINS(
+          conn.FetchRows<int32_t>(KnnQuery(kTable, where, 0, 3)), "got no tenant");
+    }
+  };
+
+  ASSERT_NO_FATALS(check(kRowsPerTenant));
+  ASSERT_OK(cluster_->FlushTablets());
+  ASSERT_NO_FATALS(check(kRowsPerTenant));
+
+  if (options.split_tablet) {
+    auto peers = ASSERT_RESULT(
+        ListTabletPeersForTableName(cluster_.get(), kTable, ListPeersFilter::kLeaders));
+    ASSERT_EQ(peers.size(), 1);
+    ASSERT_OK(InvokeSplitTabletRpcAndWaitForDataCompacted(
+        cluster_.get(), peers.front()->tablet_id()));
+    // Each child searches the tenant in the inherited chunk, keeping the vectors of its key bounds.
+    ASSERT_NO_FATALS(check(kRowsPerTenant));
+  }
+
+  // A second chunk, then both chunks merged.
+  ASSERT_OK(conn.ExecuteFormat(
+      "INSERT INTO $0 SELECT t, i, vector('[' || t || ', ' || i || ', 0]') "
+      "FROM generate_series(0, $1) t, generate_series($2, $3) i",
+      kTable, kNumTenants - 1, kRowsPerTenant, 2 * kRowsPerTenant - 1));
+  ASSERT_OK(cluster_->FlushTablets());
+  ASSERT_NO_FATALS(check(2 * kRowsPerTenant));
+  for (const auto& index : ListVectorIndexes(cluster_.get())) {
+    ASSERT_OK(index->Compact());
+    ASSERT_OK(index->WaitForCompaction());
+  }
+  ASSERT_NO_FATALS(check(2 * kRowsPerTenant));
+
+  // The vector of a deleted row stays in the index, so the filter removes it.
+  ASSERT_OK(conn.ExecuteFormat("DELETE FROM $0 WHERE tenant = 4 AND id = 0", kTable));
+  ASSERT_OK(WaitForAllIntentsApplied(cluster_.get()));
+  auto before = GetFilterStats();
+  ASSERT_EQ(ASSERT_RESULT(conn.FetchRows<int32_t>(KnnQuery(kTable, "tenant = 4", 0, 3))),
+            Ids(1, 3));
+  ASSERT_GT(GetFilterStats().removed, before.removed);
+}
+
+TEST_F(PgVectorIndexPkRoutingTest, TenantsHashKey) {
+  TestTenants({
+    .primary_key = "(tenant) HASH, id",
+    .split = Format("SPLIT INTO $0 TABLETS", kNumTablets),
+  });
+}
+
+TEST_F(PgVectorIndexPkRoutingTest, TenantsRangeKey) {
+  TestTenants({
+    .primary_key = "tenant ASC, id ASC",
+    .split = "SPLIT AT VALUES ((5), (10, 5), (15))",
+  });
+}
+
+// The tenant is encoded with the sorting type of its column.
+TEST_F(PgVectorIndexPkRoutingTest, TenantsRangeDescKey) {
+  TestTenants({
+    .primary_key = "tenant DESC, id ASC",
+    .split = "SPLIT AT VALUES ((15), (10, 5), (5))",
+  });
+}
+
+// Backfill inserts the vectors of each tenant back to back.
+TEST_F(PgVectorIndexPkRoutingTest, TenantsBackfill) {
+  TestTenants({
+    .primary_key = "(tenant) HASH, id",
+    .split = Format("SPLIT INTO $0 TABLETS", kNumTablets),
+    .backfill = Backfill::kTrue,
+  });
+}
+
+// The ybctids of a colocated table, which the payloads keep, have no colocation id.
+TEST_F(PgVectorIndexPkRoutingTest, TenantsColocated) {
+  TestTenants({
+    .primary_key = "tenant ASC, id ASC",
+    .colocated = true,
+  });
+}
+
+TEST_F(PgVectorIndexPkRoutingTest, TenantsSplit) {
+  TestTenants({
+    .primary_key = "tenant ASC, id ASC",
+    .split_tablet = true,
+  });
+}
+
+// A stuck vector index insert blocks the apply of a write sent by a local call. The Perform that
+// sent the write should still finish at its deadline, not when the insert is unblocked.
+void PgVectorIndexTest::TestPerformDeadlineWithStuckLocalWrite(UseSharedMemory use_shared_memory) {
+  num_pre_split_tablets_ = 1;
+  auto conn = ASSERT_RESULT(MakeIndex());
+  const auto table_id = ASSERT_RESULT(GetTableIDFromTableName("test"));
+  auto* pg_ts = cluster_->mini_tablet_server(kPgTsIndex);
+  const auto pg_ts_uuid = pg_ts->fs_manager().uuid();
+  ASSERT_OK(WaitFor([this, &table_id, &pg_ts_uuid]() -> Result<bool> {
+    for (const auto& peer : ListTableActiveTabletPeers(cluster_.get(), table_id)) {
+      if (VERIFY_RESULT(peer->GetConsensus())->GetLeaderStatus() !=
+              consensus::LeaderStatus::LEADER_AND_READY) {
+        continue;
+      }
+      if (peer->permanent_uuid() == pg_ts_uuid) {
+        return true;
+      }
+      WARN_NOT_OK(StepDown(peer, pg_ts_uuid, ForceStepDown::kTrue), "StepDown failed");
+    }
+    return false;
+  }, 60s * kTimeMultiplier, "Tablet leader on postgres tserver"));
+
+  ANNOTATE_UNPROTECTED_WRITE(FLAGS_pg_client_use_shared_memory) = use_shared_memory;
+  ANNOTATE_UNPROTECTED_WRITE(FLAGS_ysql_client_read_write_timeout_ms) = 2000 * kTimeMultiplier;
+  ASSERT_OK(RestartPostgres());
+  conn = ASSERT_RESULT(Connect());
+  // Updates the meta cache with the new leader.
+  ASSERT_OK(InsertRows(conn, 1, 1, /* keep_vectors= */ false, NonTransactionalWrites::kTrue));
+
+  auto leader_indexes = ListVectorIndexes(cluster_.get(), ListPeersFilter::kLeaders);
+  ASSERT_EQ(leader_indexes.size(), 1);
+  const auto leader_index_path = leader_indexes.front()->path();
+
+  CountDownLatch insert_parked{1};
+  CountDownLatch resume_insert{1};
+  auto* sync_point = SyncPoint::GetInstance();
+  sync_point->SetCallBack("VectorLSM::Insert:BeforeAllocateTasks", [&](void* arg) {
+    if (*static_cast<const std::string*>(arg) != leader_index_path) {
+      return;
+    }
+    insert_parked.CountDown();
+    ASSERT_TRUE(resume_insert.WaitFor(60s * kTimeMultiplier));
+  });
+  sync_point->EnableProcessing();
+  auto sync_point_cleanup = ScopeExit([sync_point, &resume_insert] {
+    resume_insert.CountDown();
+    sync_point->DisableProcessing();
+    sync_point->ClearAllCallBacks();
+  });
+
+  // Autocommit single row insert is a non-transactional write, it inserts the vector on apply.
+  ASSERT_OK(conn.Execute("SET yb_disable_transactional_writes = on"));
+  ASSERT_NOK(conn.ExecuteFormat("INSERT INTO test VALUES (2, '$0')", AsString(Vector(2))));
+  ASSERT_EQ(insert_parked.count(), 0);
+
+  if (!use_shared_memory) {
+    ASSERT_OK(WaitFor([pg_ts]() -> Result<bool> {
+      rpc::DumpRunningRpcsRequestPB req;
+      rpc::DumpRunningRpcsResponsePB resp;
+      RETURN_NOT_OK(pg_ts->server()->messenger()->DumpRunningRpcs(req, &resp));
+      for (const auto& connection : resp.inbound_connections()) {
+        for (const auto& call : connection.calls_in_flight()) {
+          if (call.header().remote_method().method_name() == "Perform") {
+            return false;
+          }
+        }
+      }
+      return true;
+    }, 5s * kTimeMultiplier, "Perform finished while the insert is stuck"));
+  }
+
+  resume_insert.CountDown();
+  if (use_shared_memory) {
+    // The tserver posts the response of the timed out Perform only after the insert finishes.
+    // Until then the exchange is busy and Performs fall back to RPC.
+    SingleMetricWatcher rpc_performs(
+        *pg_ts->server(), METRIC_handler_latency_yb_tserver_PgClientService_Perform);
+    ASSERT_OK(WaitFor([&conn, &rpc_performs]() -> Result<bool> {
+      return VERIFY_RESULT(rpc_performs.Delta([&conn] {
+        return ResultToStatus(conn.FetchRow<int64_t>("SELECT id FROM test WHERE id = 1"));
+      })) == 0;
+    }, 10s * kTimeMultiplier, "Performs over shared memory"));
+  }
+  ASSERT_OK(conn.ExecuteFormat("INSERT INTO test VALUES (3, '$0')", AsString(Vector(3))));
+  // The timed out write is applied once unblocked.
+  ASSERT_EQ(ASSERT_RESULT(conn.FetchRow<int64_t>("SELECT id FROM test WHERE id = 2")), 2);
+}
+
+TEST_P(PgVectorIndexTest, PerformDeadlineWithStuckLocalWrite) {
+  TestPerformDeadlineWithStuckLocalWrite(UseSharedMemory::kFalse);
+}
+
+TEST_P(PgVectorIndexTest, PerformDeadlineWithStuckLocalWriteSharedMemory) {
+  TestPerformDeadlineWithStuckLocalWrite(UseSharedMemory::kTrue);
+}
+
+// ExecScan clears plan_limit when the scan has a qual. A ybhnsw scan keeps the LIMIT
+// separately and must prefetch that many rows when Postgres evaluates the WHERE (#37005).
+// Reading the whole table is what overflows the RPC on a large vector column.
+class PgVectorIndexLimitTest : public PgVectorIndexTestBase {
+ protected:
+  bool IsColocated() const override {
+    return false;
+  }
+
+  VectorIndexEngine Engine() const override {
+    return VectorIndexEngine::kYbHnswHnswlib;
+  }
+
+  PackingMode GetPackingMode() const override {
+    return PackingMode::kV2;
   }
 
   size_t NumTabletServers() override {
     return 1;
   }
 
-  PackingMode GetPackingMode() const override {
-    return PackingMode::kV1;
+  // Rows the items vector index placed in search responses since the tablet opened.
+  Result<uint64_t> VectorRowsReturned() {
+    const auto table_id = VERIFY_RESULT(GetTableIDFromTableName("items"));
+    uint64_t sum = 0;
+    for (const auto& peer : ListTableActiveTabletLeadersPeers(cluster_.get(), table_id)) {
+      auto tablet = VERIFY_RESULT(peer->shared_tablet());
+      auto indexes = tablet->vector_indexes().List();
+      if (!indexes) {
+        continue;
+      }
+      for (const auto& index : *indexes) {
+        sum += index->metrics().result_size->TotalSum();
+      }
+    }
+    return sum;
   }
 };
 
-TEST_F(PgVectorIndexUtilTest, SstDump) {
-  constexpr size_t kNumRows = 5;
-  auto conn = ASSERT_RESULT(MakeIndex());
-  ASSERT_OK(InsertRows(conn, 1, kNumRows));
-  ASSERT_OK(cluster_->FlushTablets());
+TEST_F(PgVectorIndexLimitTest, FilteredTopKUsesLimit) {
+  constexpr int kNumRows = 400;
+  constexpr int kLimit = 4;
+  // Embeddings are [id, 0, 0], so distance to the origin is the id order.
+  const auto query_vector = "'[0, 0, 0]'";
 
-  ASSERT_OK(conn.Execute("DELETE FROM test WHERE id = 2"));
-  ASSERT_OK(conn.Execute("UPDATE test SET embedding = '[10, 20, 30]' WHERE id = 4"));
-  ASSERT_OK(cluster_->FlushTablets());
+  auto conn = ASSERT_RESULT(Connect());
+  ASSERT_OK(conn.Execute("CREATE EXTENSION vector"));
+  ASSERT_OK(conn.Execute(
+      "CREATE TABLE items (id int PRIMARY KEY, content text, metadata json, tenant text, "
+      "embedding vector(3)) SPLIT INTO 1 TABLETS"));
+  ASSERT_OK(conn.ExecuteFormat(
+      "CREATE INDEX ON items USING ybhnsw (embedding vector_l2_ops) WITH ($0)",
+      kCheapIndexBuildOptions));
+  ASSERT_OK(conn.ExecuteFormat(
+      "INSERT INTO items SELECT g, 'chunk ' || g, "
+      "json_build_object('category', (ARRAY['news','blog','doc','faq'])[1 + (g % 4)], "
+      "'year', 2010 + (g % 15)), "
+      "'t' || (g % 20), vector('[' || g || ', 0, 0]') "
+      "FROM generate_series(1, $0) g",
+      kNumRows));
+  ASSERT_OK(CreateEchoFunction(conn));
 
-  auto table_peers = ASSERT_RESULT(
-      ListTabletPeersForTableName(cluster_.get(), "test", ListPeersFilter::kLeaders));
-  ASSERT_EQ(table_peers.size(), 1);
-  auto tablet = ASSERT_RESULT(table_peers.front()->shared_tablet());
-  auto rocksdb_dir = tablet->metadata()->rocksdb_dir();
-  ASSERT_FALSE(rocksdb_dir.empty());
-  LOG(INFO) << "RocksDB dir: " << rocksdb_dir;
+  const auto index_query = [&](const std::string& where) {
+    return Format(
+        "/*+IndexScan(items items_embedding_idx)*/ SELECT id FROM items $0 "
+        "ORDER BY embedding <-> $1 LIMIT $2",
+        where, query_vector, kLimit);
+  };
 
-  TestKVFormatter formatter;
-  ASSERT_OK(RunSstDump(formatter, rocksdb_dir));
+  auto expect = [&](const std::string& name, const std::string& query,
+                    const std::vector<int32_t>& expected, uint64_t max_rows) -> Status {
+    const auto before = VERIFY_RESULT(VectorRowsReturned());
+    auto ids = VERIFY_RESULT(conn.FetchRows<int32_t>(query));
+    SCHECK_EQ(AsString(ids), AsString(expected), IllegalState, name);
+    const auto read = VERIFY_RESULT(VectorRowsReturned()) - before;
+    // The broken scan prefetches every row of the table into one response.
+    SCHECK_LT(read, static_cast<uint64_t>(kNumRows), IllegalState,
+              Format("$0 read $1 rows", name, read));
+    SCHECK_LE(read, max_rows, IllegalState, Format("$0 read $1 rows", name, read));
+    SCHECK_GE(read, expected.size(), IllegalState, Format("$0 read $1 rows", name, read));
+    return Status::OK();
+  };
 
-  auto output = formatter.FormatVectorsMeta();
-  LOG(INFO) << "Parsed SST dump output:\n" << output;
+  auto expect_plan = [&](const std::string& query, bool postgres_filter) -> Status {
+    auto plan = VERIFY_RESULT(conn.FetchAllAsString("EXPLAIN (COSTS OFF) " + query));
+    SCHECK_NE(plan.find("Index Scan"), std::string::npos, IllegalState, plan);
+    if (postgres_filter) {
+      SCHECK_EQ(plan.find("Storage Filter:"), std::string::npos, IllegalState, plan);
+      SCHECK_NE(plan.find("Filter:"), std::string::npos, IllegalState, plan);
+    } else if (query.find("WHERE") != std::string::npos) {
+      SCHECK_NE(plan.find("Storage Filter:"), std::string::npos, IllegalState, plan);
+    }
+    return Status::OK();
+  };
 
-  // The entires order is different from what sst_dump really prints, it's required to re-sort
-  // to be able to compare the expected results.
-  ASSERT_STR_EQ_VERBOSE_TRIMMED(
-      R"#(
-          ybctid_1_vector_1 -> ybctid_1
-          ybctid_2_vector_1 -> ybctid_2
-          ybctid_3_vector_1 -> ybctid_3
-          ybctid_4_vector_1 -> ybctid_4
-          ybctid_5_vector_1 -> ybctid_5
-          ybctid_2_vector_1 -> DEL
-          ybctid_4_vector_1 -> DEL
-          ybctid_4_vector_2 -> ybctid_4
-      )#",
-      output);
+  const std::vector<int32_t> nearest = {1, 2, 3, 4};
+  // One prefetch of LIMIT, plus a second page the scan may open before it stops.
+  const uint64_t kOnePage = 2 * kLimit;
+  // A qual Postgres evaluates. Every row passes, so the scan stops after the nearest page.
+  const auto always_true = index_query("WHERE id >= echo_int(0)");
+  ASSERT_OK(expect_plan(always_true, true));
+  ASSERT_OK(expect("volatile filter", always_true, nearest, kOnePage));
+
+  const auto no_filter = index_query("");
+  ASSERT_OK(expect_plan(no_filter, false));
+  ASSERT_OK(expect("no filter", no_filter, nearest, kOnePage));
+
+  const auto distance = index_query(Format("WHERE embedding <-> $0 < 1000000", query_vector));
+  ASSERT_OK(expect_plan(distance, true));
+  ASSERT_OK(expect("distance threshold", distance, nearest, kOnePage));
+
+  // category cycles news, blog, doc, faq. The doc rows are 2, 6, 10, 14.
+  const auto json_filter = index_query(
+      "WHERE metadata::jsonb @@ '$.category == \"doc\"'");
+  ASSERT_OK(expect_plan(json_filter, true));
+  ASSERT_OK(expect("json filter", json_filter, {2, 6, 10, 14}, 32));
+
+  // year is 2010 + (id % 15). The first ids at or above 2020 are 10..13.
+  const auto cast_filter = index_query("WHERE (metadata->>'year')::int >= 2020");
+  ASSERT_OK(expect_plan(cast_filter, true));
+  ASSERT_OK(expect("cast filter", cast_filter, {10, 11, 12, 13}, 32));
+
+  // Pushed to DocDB, so plan_limit already survived. tenant 't3' is id % 20 == 3.
+  const auto pushed = index_query("WHERE tenant = 't3'");
+  ASSERT_OK(expect_plan(pushed, false));
+  ASSERT_OK(expect("pushed filter", pushed, {3, 23, 43, 63}, 160));
+
+  // OFFSET has to page: the prefetch is the LIMIT, and the scan keeps fetching.
+  const auto offset_query = Format(
+      "/*+IndexScan(items items_embedding_idx)*/ SELECT id FROM items "
+      "ORDER BY embedding <-> $0 LIMIT $1 OFFSET 2",
+      query_vector, kLimit);
+  ASSERT_OK(expect("offset", offset_query, {3, 4, 5, 6}, 24));
+
+  ASSERT_OK(conn.Execute("CREATE ROLE limit_reader"));
+  ASSERT_OK(conn.Execute("GRANT SELECT ON items TO limit_reader"));
+  ASSERT_OK(conn.Execute("ALTER TABLE items ENABLE ROW LEVEL SECURITY"));
+  ASSERT_OK(conn.Execute(
+      "CREATE POLICY items_tenant ON items USING (tenant = current_setting('app.tenant'))"));
+  ASSERT_OK(conn.Execute("SET app.tenant = 't3'"));
+  ASSERT_OK(conn.Execute("SET ROLE limit_reader"));
+  const auto rls = index_query("");
+  ASSERT_OK(expect_plan(rls, true));
+  ASSERT_OK(expect("row level security", rls, {3, 23, 43, 63}, 160));
+  ASSERT_OK(conn.Execute("RESET ROLE"));
+
+  // Same top-k without the vector index.
+  ANNOTATE_UNPROTECTED_WRITE(tablet::TEST_fail_on_seq_scan_with_vector_indexes) = false;
+  ASSERT_OK(conn.Execute("SET enable_indexscan = off"));
+  ASSERT_OK(conn.Execute("SET enable_indexonlyscan = off"));
+  const auto seq_query = Format(
+      "SELECT id FROM items ORDER BY embedding <-> $0 LIMIT $1", query_vector, kLimit);
+  const auto before = ASSERT_RESULT(VectorRowsReturned());
+  ASSERT_EQ(ASSERT_RESULT(conn.FetchRows<int32_t>(seq_query)), nearest);
+  ASSERT_EQ(ASSERT_RESULT(VectorRowsReturned()), before);
+  ASSERT_OK(conn.Execute("RESET enable_indexscan"));
+  ASSERT_OK(conn.Execute("RESET enable_indexonlyscan"));
+  ANNOTATE_UNPROTECTED_WRITE(tablet::TEST_fail_on_seq_scan_with_vector_indexes) = true;
 }
 
-TEST_F(PgVectorIndexUtilTest, DeleteTabletDirs) {
-  constexpr size_t kNumRows = 10;
-  num_pre_split_tablets_ = 2; // To have test both types of delete_state.
-  auto conn = ASSERT_RESULT(MakeIndex());
-  ASSERT_OK(InsertRows(conn, 1, kNumRows));
-  ASSERT_OK(cluster_->FlushTablets());
-  ASSERT_NO_FATALS(VerifyRead(conn, kNumRows, AddFilter::kFalse));
+class PgVectorIndexBackendFlagTest : public YBTest {};
 
-  auto tablet_peers = ASSERT_RESULT(
-      ListTabletPeersForTableName(cluster_.get(), "test", ListPeersFilter::kLeaders));
-  ASSERT_EQ(tablet_peers.size(), 2);
-
-  for (auto delete_state : { tablet::TABLET_DATA_DELETED, tablet::TABLET_DATA_TOMBSTONED }) {
-    ASSERT_FALSE(tablet_peers.empty());
-    auto tablet = ASSERT_RESULT(tablet_peers.back()->shared_tablet());
-    auto vector_indexes = tablet->vector_indexes().List();
-    ASSERT_EQ(vector_indexes->size(), 1);
-
-    const auto vector_index_dir = vector_indexes->front()->path();
-    const auto table_dir = DirName(vector_index_dir);
-    const auto tablet_id = tablet->tablet_id();
-
-    // Sanity check to make sure table dir contains vector index.
-    ASSERT_TRUE(vector_index_dir.starts_with(table_dir));
-
-    auto content = ASSERT_RESULT(Env::Default()->GetChildren(table_dir, ExcludeDots::kTrue));
-    LOG(INFO) << Format("Table dirs before tablet $0 deletion: $1", tablet_id, AsString(content));
-
-    ASSERT_OK(cluster_->mini_tablet_server(0)->DeleteTablet(tablet_id, delete_state));
-
-    // Make sure all tablet directories have been deleted (including vector index dir).
-    content = ASSERT_RESULT(Env::Default()->GetChildren(table_dir, ExcludeDots::kTrue));
-    LOG(INFO) << Format("Table dirs after tablet $0 deletion: $1", tablet_id, AsString(content));
-    const auto num_tablet_dirs = std::ranges::count_if(
-          content, [&tablet_id](const std::string& subdir) { return subdir.contains(tablet_id); });
-    ASSERT_EQ(num_tablet_dirs, 0);
-
-    tablet_peers.pop_back();
+TEST_F(PgVectorIndexBackendFlagTest, RejectsRemovedBackends) {
+  for (const auto* backend : {"usearch", "hnswlib", "yb_hnsw"}) {
+    ASSERT_NOK(SET_FLAG(vector_index_backend, backend));
+  }
+  for (const auto* backend : {"yb_hnsw_usearch", "yb_hnsw_hnswlib"}) {
+    ASSERT_OK(SET_FLAG(vector_index_backend, backend));
   }
 }
 

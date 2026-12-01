@@ -16,6 +16,7 @@
 #include <atomic>
 #include <mutex>
 
+#include <boost/algorithm/string/predicate.hpp>
 #include <boost/interprocess/shared_memory_object.hpp>
 
 #include "yb/docdb/object_lock_shared_state.h"
@@ -33,6 +34,8 @@
 #include "yb/util/shmem/interprocess_semaphore.h"
 #include "yb/util/shmem/shared_mem_segment.h"
 #include "yb/util/size_literals.h"
+#include "yb/util/status_format.h"
+#include "yb/util/status_log.h"
 #include "yb/util/thread.h"
 #include "yb/util/tsan_util.h"
 #include "yb/util/uuid.h"
@@ -47,8 +50,6 @@ DEFINE_test_flag(bool, skip_remove_tserver_shared_memory_object, false,
                  "Skip remove tserver shared memory object in tests.");
 
 DECLARE_bool(pg_client_use_shared_memory);
-DECLARE_bool(enable_object_locking_for_table_locks);
-DECLARE_bool(enable_object_lock_fastpath);
 
 using namespace std::literals;
 
@@ -228,7 +229,11 @@ class SharedExchangeHeader {
 namespace {
 
 struct PgSessionSharedHeader {
-  PgSessionLockOwnerTagShared object_locking_data;
+  PgSessionObjectLockData object_locking_data;
+
+  // Oldest live PG snapshot read-point serial published by the backend (0 = none).
+  // Written by postgres via pggate; read by tserver when resolving history retention pins.
+  std::atomic<uint64_t> oldest_read_point_serial_no{0};
 
   // This must be the last field, since it uses a zero length array.
   SharedExchangeHeader exchange_header;
@@ -252,11 +257,6 @@ TServerSharedData::TServerSharedData() {
 TServerSharedData::~TServerSharedData() = default;
 
 Status TServerSharedData::AllocatorsInitialized(SharedMemoryBackingAllocator& allocator) {
-  if (FLAGS_enable_object_lock_fastpath && FLAGS_enable_object_locking_for_table_locks) {
-    object_lock_state_ =
-        VERIFY_RESULT(allocator.MakeUnique<docdb::ObjectLockSharedState>(allocator));
-  }
-
   fully_initialized_ = true;
   return Status::OK();
 }
@@ -434,7 +434,10 @@ std::byte* SharedExchange::Obtain(size_t required_size) {
 }
 
 Status SharedExchange::SendRequest() {
-  return header_.SendRequest(failed_previous_request_, last_size_);
+  RETURN_NOT_OK(header_.SendRequest(failed_previous_request_, last_size_));
+  failed_previous_request_ = false;
+  return Status::OK();
+
 }
 
 bool SharedExchange::ResponseReady() {
@@ -460,6 +463,10 @@ bool SharedExchange::ReadyToSend() {
 
 void SharedExchange::ResetBusy() {
   return header_.ResetBusy();
+}
+
+bool SharedExchange::busy() const {
+  return header_.busy();
 }
 
 void SharedExchange::Respond(size_t size) {
@@ -523,7 +530,9 @@ void SharedExchangeRunnable::CompleteShutdown() {
 }
 
 bool SharedExchangeRunnable::ReadyToShutdown() const {
-  return !stop_future_.valid() || stop_future_.wait_for(0s) == std::future_status::ready;
+  // Busy means an in-flight request; do not destroy the session under it (GH #33616).
+  return (!stop_future_.valid() || stop_future_.wait_for(0s) == std::future_status::ready) &&
+         !exchange_.busy();
 }
 
 class PgSessionSharedMemoryManager::Impl {
@@ -576,8 +585,16 @@ class PgSessionSharedMemoryManager::Impl {
     return *exchange_;
   }
 
-  PgSessionLockOwnerTagShared& object_locking_data() {
+  PgSessionObjectLockData& object_locking_data() {
     return header().object_locking_data;
+  }
+
+  void SetOldestReadPointSerialNo(uint64_t serial_no) {
+    header().oldest_read_point_serial_no.store(serial_no, std::memory_order_release);
+  }
+
+  std::atomic<uint64_t>* OldestReadPointSerialNoPtr() {
+    return &header().oldest_read_point_serial_no;
   }
 
  private:
@@ -605,6 +622,10 @@ class PgSessionSharedMemoryManager::Impl {
     return *static_cast<PgSessionSharedHeader*>(mapped_region_.get_address());
   }
 
+  const PgSessionSharedHeader& header() const {
+    return *static_cast<const PgSessionSharedHeader*>(mapped_region_.get_address());
+  }
+
   const std::string instance_id_;
   const uint64_t session_id_;
   const bool owner_;
@@ -625,6 +646,14 @@ PgSessionSharedMemoryManager::~PgSessionSharedMemoryManager() = default;
 
 PgSessionSharedMemoryManager& PgSessionSharedMemoryManager::operator=(
     PgSessionSharedMemoryManager&&) = default;
+
+void PgSessionSharedMemoryManager::SetOldestReadPointSerialNo(uint64_t serial_no) {
+  impl_->SetOldestReadPointSerialNo(serial_no);
+}
+
+std::atomic<uint64_t>* PgSessionSharedMemoryManager::OldestReadPointSerialNoPtr() {
+  return impl_->OldestReadPointSerialNoPtr();
+}
 
 Result<PgSessionSharedMemoryManager> PgSessionSharedMemoryManager::Make(
     const std::string& instance_id, uint64_t session_id, Create create) {
@@ -655,7 +684,7 @@ SharedExchange& PgSessionSharedMemoryManager::exchange() {
   return impl_->exchange();
 }
 
-PgSessionLockOwnerTagShared& PgSessionSharedMemoryManager::object_locking_data() {
+PgSessionObjectLockData& PgSessionSharedMemoryManager::object_locking_data() {
   return impl_->object_locking_data();
 }
 
@@ -667,10 +696,15 @@ uint64_t PgSessionSharedMemoryManager::session_id() const {
   return impl_->session_id();
 }
 
-bool TServerSharedData::IsCronLeader() const {
+bool TServerSharedData::HasCronLease() const {
   // We are the leader if we have a valid lease time that has not expired.
-  auto lease_end = cron_leader_lease_.load();
+  auto lease_end = cron_lease_end_.load();
   return lease_end.Initialized() && lease_end > MonoTime::Now();
+}
+
+bool TServerSharedData::CanCronStartJobs() const {
+  // We are the active leader only if we have not stepped down and still hold a valid lease.
+  return cron_can_start_jobs_.load() && HasCronLease();
 }
 
 std::string MakeSharedMemoryBigSegmentName(const std::string& instance_id, uint64_t id) {

@@ -17,6 +17,7 @@
 #include <string>
 
 #include "yb/dockv/doc_bson.h"
+#include "yb/util/format.h"
 #include "yb/util/logging.h"
 
 #include "yb/common/ql_type.h"
@@ -34,8 +35,6 @@
 #include "yb/gutil/casts.h"
 #include "yb/gutil/integral_types.h"
 #include "yb/gutil/macros.h"
-#include "yb/gutil/stringprintf.h"
-#include "yb/gutil/strings/substitute.h"
 
 #include "yb/util/bytes_formatter.h"
 #include "yb/util/compare_util.h"
@@ -48,7 +47,6 @@
 #include "yb/util/status_log.h"
 
 using std::string;
-using strings::Substitute;
 using yb::util::CompareUsingLessThan;
 using yb::util::kInt32SignBitFlipMask;
 using yb::util::AppendBigEndianUInt64;
@@ -66,6 +64,7 @@ using yb::util::DecodeDoubleFromKey;
     case ValueEntryType::kJsonb: [[fallthrough]]; \
     case ValueEntryType::kObject: [[fallthrough]]; \
     case ValueEntryType::kDeleteVectorIds: [[fallthrough]]; \
+    case ValueEntryType::kVectorIndexRecord: [[fallthrough]]; \
     case ValueEntryType::kPackedRowV1: [[fallthrough]]; \
     case ValueEntryType::kPackedRowV2: [[fallthrough]]; \
     case ValueEntryType::kRedisList: [[fallthrough]]; \
@@ -127,7 +126,7 @@ string RealToString(T val) {
   }
   if (s == "0.0" && val != 0.0) {
     // Use the exponential notation for small numbers that would otherwise look like a zero.
-    return StringPrintf("%E", val);
+    return Scientific(val);
   }
   return s;
 }
@@ -705,14 +704,18 @@ std::string PrimitiveValue::ValueToString() const {
       return FormatBytesAsStr(str_val_);
     case ValueEntryType::kUuid:
       return uuid_val_.ToString();
+    case ValueEntryType::kVector:
+      return Format("VECTOR_DATA($0)", Slice(str_val_).ToDebugHexString());
     case ValueEntryType::kVectorId:
       return DocVectorIdToString(uuid_val_);
     case ValueEntryType::kDeleteVectorIds:
       return "<DELETE VECTOR ID>";
+    case ValueEntryType::kVectorIndexRecord:
+      return "<VECTOR INDEX RECORD>";
     case ValueEntryType::kRowLock:
       return "l";
     case ValueEntryType::kArrayIndex:
-      return Substitute("ArrayIndex($0)", int64_val_);
+      return Format("ArrayIndex($0)", int64_val_);
     case ValueEntryType::kPackedRowV1:
       return "<PACKED ROW>";
     case ValueEntryType::kPackedRowV2:
@@ -735,9 +738,9 @@ std::string PrimitiveValue::ValueToString() const {
     case ValueEntryType::kColocationId:
       return Format("ColocationId($0)", uint32_val_);
     case ValueEntryType::kTransactionId:
-      return Substitute("TransactionId($0)", uuid_val_.ToString());
+      return Format("TransactionId($0)", uuid_val_.ToString());
     case ValueEntryType::kSubTransactionId:
-      return Substitute("SubTransactionId($0)", uint32_val_);
+      return Format("SubTransactionId($0)", uint32_val_);
     case ValueEntryType::kWriteId:
       return Format("WriteId($0)", int32_val_);
     case ValueEntryType::kMaxByte:
@@ -774,6 +777,7 @@ std::string PrimitiveValue::ValueToString() const {
     case KeyEntryType::kMaxByte: FALLTHROUGH_INTENDED; \
     case KeyEntryType::kMergeFlags: FALLTHROUGH_INTENDED; \
     case KeyEntryType::kObsoleteIntentPrefix: FALLTHROUGH_INTENDED; \
+    case KeyEntryType::kCdrMetadata: FALLTHROUGH_INTENDED; \
     case KeyEntryType::kTtl: FALLTHROUGH_INTENDED; \
     case KeyEntryType::kUserTimestamp: \
       break
@@ -937,6 +941,10 @@ void KeyEntryValue::AppendToKey(KeyBytes* key_bytes) const {
       key_bytes->AppendIntentTypeSet(ObsoleteIntentTypeSetToNew(uint16_val_));
       return;
 
+    case KeyEntryType::kTransactionMetadataUpdateTime:
+      key_bytes->AppendUInt64(hybrid_time_val_.hybrid_time().ToUint64());
+      return;
+
     case KeyEntryType::kIntentTypeSet:
       key_bytes->AppendIntentTypeSet(IntentTypeSet(uint16_val_));
       return;
@@ -1044,6 +1052,18 @@ class SizeCounter {
   size_t value_ = 0;
 };
 
+template <class Buffer>
+void DoAppendEncodedNullValue(Buffer* out) {
+  out->push_back(ValueEntryTypeAsChar::kTombstone);
+}
+
+template <class Value, class Buffer>
+void DoAppendEncodedBinaryValue(char value_type_prefix, const Value& value, Buffer* out) {
+  DCHECK_EQ(value.value_case(), QLValuePB::kBinaryValue);
+  out->push_back(value_type_prefix);
+  out->append(value.binary_value());
+}
+
 template <class Value, class Buffer>
 void DoAppendEncodedValue(const Value& value, Buffer* out) {
   switch (value.value_case()) {
@@ -1096,8 +1116,7 @@ void DoAppendEncodedValue(const Value& value, Buffer* out) {
       return;
     }
     case QLValuePB::kBinaryValue:
-      out->push_back(ValueEntryTypeAsChar::kString);
-      out->append(value.binary_value());
+      DoAppendEncodedBinaryValue(EncodedBinaryValueDefaultTypePrefix(), value, out);
       return;
     case QLValuePB::kBoolValue:
       if (value.bool_value()) {
@@ -1154,7 +1173,7 @@ void DoAppendEncodedValue(const Value& value, Buffer* out) {
       return;
     }
     case QLValuePB::VALUE_NOT_SET:
-      out->push_back(ValueEntryTypeAsChar::kTombstone);
+      DoAppendEncodedNullValue(out);
       return;
 
     case QLValuePB::kMapValue: FALLTHROUGH_INTENDED;
@@ -1182,6 +1201,50 @@ void DoAppendEncodedValue(const Value& value, Buffer* out) {
 }
 
 } // namespace
+
+void AppendEncodedNullValue(ValueBuffer* out) {
+  DoAppendEncodedNullValue(out);
+}
+
+void AppendEncodedNullValue(std::string* out) {
+  DoAppendEncodedNullValue(out);
+}
+
+constexpr char EncodedBinaryValueDefaultTypePrefix() {
+  return ValueEntryTypeAsChar::kString;
+}
+
+void AppendEncodedBinaryValue(char value_type_prefix, const QLValuePB& value, ValueBuffer* out) {
+  DoAppendEncodedBinaryValue(value_type_prefix, value, out);
+}
+
+void AppendEncodedBinaryValue(char value_type_prefix, const QLValuePB& value, std::string* out) {
+  DoAppendEncodedBinaryValue(value_type_prefix, value, out);
+}
+
+void AppendEncodedBinaryValue(char value_type_prefix, const LWQLValuePB& value, ValueBuffer* out) {
+  DoAppendEncodedBinaryValue(value_type_prefix, value, out);
+}
+
+void AppendEncodedBinaryValue(char value_type_prefix, const LWQLValuePB& value, std::string* out) {
+  DoAppendEncodedBinaryValue(value_type_prefix, value, out);
+}
+
+size_t EncodedBinaryValueSize(const QLValuePB& value) {
+  SizeCounter counter;
+
+  // Value type prefix does not matter for size calculation.
+  DoAppendEncodedBinaryValue(EncodedBinaryValueDefaultTypePrefix(), value, &counter);
+  return counter.value();
+}
+
+size_t EncodedBinaryValueSize(const LWQLValuePB& value) {
+  SizeCounter counter;
+
+  // Value type prefix does not matter for size calculation.
+  DoAppendEncodedBinaryValue(EncodedBinaryValueDefaultTypePrefix(), value, &counter);
+  return counter.value();
+}
 
 void AppendEncodedValue(const QLValuePB& value, ValueBuffer* out) {
   DoAppendEncodedValue(value, out);
@@ -1211,8 +1274,16 @@ size_t EncodedValueSize(const LWQLValuePB& value) {
   return counter.value();
 }
 
+template <bool kDescribeErrors>
+typename DecodePolicy<kDescribeErrors>::StatusType KeyEntryValue::DecodeFromKey(Slice* slice) {
+  return DecodeKey<kDescribeErrors>(slice, this);
+}
+
+template Status KeyEntryValue::DecodeFromKey<true>(Slice* slice);
+template ProbeStatus KeyEntryValue::DecodeFromKey<false>(Slice* slice);
+
 Status KeyEntryValue::DecodeFromKey(Slice* slice) {
-  return DecodeKey(slice, this);
+  return DecodeFromKey<true>(slice);
 }
 
 Result<KeyEntryValue> KeyEntryValue::FullyDecodeFromKey(const Slice& slice) {
@@ -1229,12 +1300,15 @@ Result<KeyEntryValue> KeyEntryValue::FullyDecodeFromKey(const Slice& slice) {
   return result;
 }
 
-Status KeyEntryValue::DecodeKey(Slice* slice, KeyEntryValue* out) {
+template <bool kDescribeErrors>
+typename DecodePolicy<kDescribeErrors>::StatusType KeyEntryValue::DecodeKey(
+    Slice* slice, KeyEntryValue* out) {
+  using Policy = DecodePolicy<kDescribeErrors>;
   // A copy for error reporting.
   const auto input_slice = *slice;
 
   if (slice->empty()) {
-    return STATUS_SUBSTITUTE(Corruption,
+    return DOCKV_DECODE_ERROR(
         "Cannot decode a primitive value in the key encoding format from an empty slice: $0",
         ToShortDebugStr(input_slice));
   }
@@ -1252,34 +1326,34 @@ Status KeyEntryValue::DecodeKey(Slice* slice, KeyEntryValue* out) {
   switch (type) {
     CASE_EMPTY_KEY_ENTRY_TYPES
       type_ref = type;
-      return Status::OK();
+      return Policy::Ok();
 
     case KeyEntryType::kCollStringDescending:  FALLTHROUGH_INTENDED;
     case KeyEntryType::kStringDescending: {
       if (out) {
         string result;
-        RETURN_NOT_OK(DecodeComplementZeroEncodedStr(slice, &result));
+        DOCKV_DECODE_RETURN_NOT_OK(DecodeComplementZeroEncodedStr<kDescribeErrors>(slice, &result));
         new (&out->str_val_) string(std::move(result));
       } else {
-        RETURN_NOT_OK(DecodeComplementZeroEncodedStr(slice, nullptr));
+        DOCKV_DECODE_RETURN_NOT_OK(DecodeComplementZeroEncodedStr<kDescribeErrors>(slice, nullptr));
       }
       // Only set type to string after string field initialization succeeds.
       type_ref = type;
-      return Status::OK();
+      return Policy::Ok();
     }
 
     case KeyEntryType::kCollString: FALLTHROUGH_INTENDED;
     case KeyEntryType::kString: {
       if (out) {
         string result;
-        RETURN_NOT_OK(DecodeZeroEncodedStr(slice, &result));
+        DOCKV_DECODE_RETURN_NOT_OK(DecodeZeroEncodedStr<kDescribeErrors>(slice, &result));
         new (&out->str_val_) string(std::move(result));
       } else {
-        RETURN_NOT_OK(DecodeZeroEncodedStr(slice, nullptr));
+        DOCKV_DECODE_RETURN_NOT_OK(DecodeZeroEncodedStr<kDescribeErrors>(slice, nullptr));
       }
       // Only set type to string after string field initialization succeeds.
       type_ref = type;
-      return Status::OK();
+      return Policy::Ok();
     }
 
     case KeyEntryType::kFrozenDescending:
@@ -1297,18 +1371,18 @@ Status KeyEntryValue::DecodeKey(Slice* slice, KeyEntryValue* out) {
           if (frozen_val) {
             out->frozen_val_ = frozen_val.release();
           }
-          return Status::OK();
+          return Policy::Ok();
         } else {
           if (frozen_val) {
             frozen_val->emplace_back();
-            RETURN_NOT_OK(DecodeKey(slice, &frozen_val->back()));
+            DOCKV_DECODE_RETURN_NOT_OK(DecodeKey<kDescribeErrors>(slice, &frozen_val->back()));
           } else {
-            RETURN_NOT_OK(DecodeKey(slice, nullptr));
+            DOCKV_DECODE_RETURN_NOT_OK(DecodeKey<kDescribeErrors>(slice, nullptr));
           }
         }
       }
 
-      return STATUS(Corruption, "Reached end of slice looking for frozen group end marker");
+      return DOCKV_DECODE_ERROR("Reached end of slice looking for frozen group end marker");
     }
 
     case KeyEntryType::kDecimalDescending: FALLTHROUGH_INTENDED;
@@ -1316,7 +1390,7 @@ Status KeyEntryValue::DecodeKey(Slice* slice, KeyEntryValue* out) {
       util::Decimal decimal;
       Slice slice_temp(slice->data(), slice->size());
       size_t num_decoded_bytes = 0;
-      RETURN_NOT_OK(decimal.DecodeFromComparable(slice_temp, &num_decoded_bytes));
+      DOCKV_DECODE_RETURN_NOT_OK(decimal.DecodeFromComparable(slice_temp, &num_decoded_bytes));
       if (type == KeyEntryType::kDecimalDescending) {
         // When we encode a descending decimal, we do a bitwise negation of each byte, which changes
         // the sign of the number. This way we reverse the sorting order. decimal.Negate() restores
@@ -1328,7 +1402,7 @@ Status KeyEntryValue::DecodeKey(Slice* slice, KeyEntryValue* out) {
       }
       slice->remove_prefix(num_decoded_bytes);
       type_ref = type;
-      return Status::OK();
+      return Policy::Ok();
     }
 
     case KeyEntryType::kVarIntDescending: FALLTHROUGH_INTENDED;
@@ -1336,7 +1410,7 @@ Status KeyEntryValue::DecodeKey(Slice* slice, KeyEntryValue* out) {
       yb::VarInt varint;
       Slice slice_temp(slice->data(), slice->size());
       size_t num_decoded_bytes = 0;
-      RETURN_NOT_OK(varint.DecodeFromComparable(slice_temp, &num_decoded_bytes));
+      DOCKV_DECODE_RETURN_NOT_OK(varint.DecodeFromComparable(slice_temp, &num_decoded_bytes));
       if (type == KeyEntryType::kVarIntDescending) {
         varint.Negate();
       }
@@ -1345,13 +1419,12 @@ Status KeyEntryValue::DecodeKey(Slice* slice, KeyEntryValue* out) {
       }
       slice->remove_prefix(num_decoded_bytes);
       type_ref = type;
-      return Status::OK();
+      return Policy::Ok();
     }
 
     case KeyEntryType::kGinNull: {
       if (slice->size() < sizeof(uint8_t)) {
-        return STATUS_SUBSTITUTE(Corruption,
-                                 "Not enough bytes to decode an 8-bit integer: $0",
+        return DOCKV_DECODE_ERROR("Not enough bytes to decode an 8-bit integer: $0",
                                  slice->size());
       }
       if (out) {
@@ -1359,14 +1432,13 @@ Status KeyEntryValue::DecodeKey(Slice* slice, KeyEntryValue* out) {
       }
       slice->remove_prefix(sizeof(uint8_t));
       type_ref = type;
-      return Status::OK();
+      return Policy::Ok();
     }
 
     case KeyEntryType::kInt32Descending: FALLTHROUGH_INTENDED;
     case KeyEntryType::kInt32:
       if (slice->size() < sizeof(int32_t)) {
-        return STATUS_SUBSTITUTE(Corruption,
-                                 "Not enough bytes to decode a 32-bit integer: $0",
+        return DOCKV_DECODE_ERROR("Not enough bytes to decode a 32-bit integer: $0",
                                  slice->size());
       }
       if (out) {
@@ -1377,15 +1449,14 @@ Status KeyEntryValue::DecodeKey(Slice* slice, KeyEntryValue* out) {
       }
       slice->remove_prefix(sizeof(int32_t));
       type_ref = type;
-      return Status::OK();
+      return Policy::Ok();
 
     case KeyEntryType::kColocationId: FALLTHROUGH_INTENDED;
     case KeyEntryType::kUInt32Descending: FALLTHROUGH_INTENDED;
     case KeyEntryType::kSubTransactionId: FALLTHROUGH_INTENDED;
     case KeyEntryType::kUInt32:
       if (slice->size() < sizeof(uint32_t)) {
-        return STATUS_SUBSTITUTE(Corruption,
-                                 "Not enough bytes to decode a 32-bit integer: $0",
+        return DOCKV_DECODE_ERROR("Not enough bytes to decode a 32-bit integer: $0",
                                  slice->size());
       }
       if (out) {
@@ -1396,13 +1467,12 @@ Status KeyEntryValue::DecodeKey(Slice* slice, KeyEntryValue* out) {
       }
       slice->remove_prefix(sizeof(uint32_t));
       type_ref = type;
-      return Status::OK();
+      return Policy::Ok();
 
     case KeyEntryType::kUInt64Descending: FALLTHROUGH_INTENDED;
     case KeyEntryType::kUInt64:
       if (slice->size() < sizeof(uint64_t)) {
-        return STATUS_SUBSTITUTE(Corruption,
-                                 "Not enough bytes to decode a 64-bit integer: $0",
+        return DOCKV_DECODE_ERROR("Not enough bytes to decode a 64-bit integer: $0",
                                  slice->size());
       }
       if (out) {
@@ -1413,14 +1483,13 @@ Status KeyEntryValue::DecodeKey(Slice* slice, KeyEntryValue* out) {
       }
       slice->remove_prefix(sizeof(uint64_t));
       type_ref = type;
-      return Status::OK();
+      return Policy::Ok();
 
     case KeyEntryType::kInt64Descending: FALLTHROUGH_INTENDED;
     case KeyEntryType::kInt64: FALLTHROUGH_INTENDED;
     case KeyEntryType::kArrayIndex:
       if (slice->size() < sizeof(int64_t)) {
-        return STATUS_SUBSTITUTE(Corruption,
-            "Not enough bytes to decode a 64-bit integer: $0",
+        return DOCKV_DECODE_ERROR("Not enough bytes to decode a 64-bit integer: $0",
             slice->size());
       }
       if (out) {
@@ -1431,26 +1500,24 @@ Status KeyEntryValue::DecodeKey(Slice* slice, KeyEntryValue* out) {
       }
       slice->remove_prefix(sizeof(int64_t));
       type_ref = type;
-      return Status::OK();
+      return Policy::Ok();
 
     case KeyEntryType::kUInt16Hash:
       if (slice->size() < sizeof(uint16_t)) {
-        return STATUS(Corruption, Substitute("Not enough bytes to decode a 16-bit hash: $0",
-                                             slice->size()));
+        return DOCKV_DECODE_ERROR("Not enough bytes to decode a 16-bit hash: $0", slice->size());
       }
       if (out) {
         out->uint16_val_ = BigEndian::Load16(slice->data());
       }
       slice->remove_prefix(sizeof(uint16_t));
       type_ref = type;
-      return Status::OK();
+      return Policy::Ok();
 
     case KeyEntryType::kTimestampDescending: FALLTHROUGH_INTENDED;
     case KeyEntryType::kTimestamp: {
       if (slice->size() < sizeof(Timestamp)) {
-        return STATUS(Corruption,
-            Substitute("Not enough bytes to decode a Timestamp: $0, need $1",
-                slice->size(), sizeof(Timestamp)));
+        return DOCKV_DECODE_ERROR("Not enough bytes to decode a Timestamp: $0, need $1",
+            slice->size(), sizeof(Timestamp));
       }
       if (out) {
         const auto uint64_timestamp = DecodeInt64FromKey(*slice);
@@ -1463,112 +1530,126 @@ Status KeyEntryValue::DecodeKey(Slice* slice, KeyEntryValue* out) {
       }
       slice->remove_prefix(sizeof(Timestamp));
       type_ref = type;
-      return Status::OK();
+      return Policy::Ok();
     }
 
     case KeyEntryType::kInetaddress:
     case KeyEntryType::kInetaddressDescending: {
-      using Decoder = Status(*)(Slice*, std::string*);
-      Decoder decoder = &DecodeComplementZeroEncodedStr;
+      using Decoder = typename Policy::StatusType(*)(Slice*, std::string*);
+      Decoder decoder = &DecodeComplementZeroEncodedStr<kDescribeErrors>;
       if (type == KeyEntryType::kInetaddress) {
-        decoder = &DecodeZeroEncodedStr;
+        decoder = &DecodeZeroEncodedStr<kDescribeErrors>;
       }
       std::unique_ptr<InetAddress> inetaddress_val(out ? new InetAddress() : nullptr);
       if (inetaddress_val) {
         std::string bytes;
-        RETURN_NOT_OK(decoder(slice, &bytes));
-        RETURN_NOT_OK(inetaddress_val->FromSlice(bytes));
+        DOCKV_DECODE_RETURN_NOT_OK(decoder(slice, &bytes));
+        DOCKV_DECODE_RETURN_NOT_OK(inetaddress_val->FromSlice(bytes));
       } else {
-        RETURN_NOT_OK(decoder(slice, nullptr));
+        DOCKV_DECODE_RETURN_NOT_OK(decoder(slice, nullptr));
       }
       type_ref = type;
       if (inetaddress_val) {
         out->inetaddress_val_ = inetaddress_val.release();
       }
-      return Status::OK();
+      return Policy::Ok();
     }
 
     case KeyEntryType::kTransactionApplyState: FALLTHROUGH_INTENDED;
     case KeyEntryType::kExternalTransactionId: FALLTHROUGH_INTENDED;
     case KeyEntryType::kVectorId:
       if (slice->size() < boost::uuids::uuid::static_size()) {
-        return STATUS_FORMAT(Corruption, "Not enough bytes for UUID: $0", slice->size());
+        return DOCKV_DECODE_ERROR("Not enough bytes for UUID: $0", slice->size());
       }
       if (out) {
-        out->uuid_val_ = VERIFY_RESULT(Uuid::FromSlice(
+        out->uuid_val_ = DOCKV_DECODE_VERIFY_RESULT(Uuid::FromSlice(
             slice->Prefix(boost::uuids::uuid::static_size())));
       }
       slice->remove_prefix(boost::uuids::uuid::static_size());
       type_ref = type;
-      return Status::OK();
+      return Policy::Ok();
 
     case KeyEntryType::kTransactionId: FALLTHROUGH_INTENDED;
     case KeyEntryType::kTableId: FALLTHROUGH_INTENDED;
     case KeyEntryType::kUuid: {
       if (out) {
         string bytes;
-        RETURN_NOT_OK(DecodeZeroEncodedStr(slice, &bytes));
-        new(&out->uuid_val_) Uuid(VERIFY_RESULT(Uuid::FromComparable(bytes)));
+        DOCKV_DECODE_RETURN_NOT_OK(DecodeZeroEncodedStr<kDescribeErrors>(slice, &bytes));
+        new(&out->uuid_val_) Uuid(DOCKV_DECODE_VERIFY_RESULT(Uuid::FromComparable(bytes)));
       } else {
-        RETURN_NOT_OK(DecodeZeroEncodedStr(slice, nullptr));
+        DOCKV_DECODE_RETURN_NOT_OK(DecodeZeroEncodedStr<kDescribeErrors>(slice, nullptr));
       }
       type_ref = type;
-      return Status::OK();
+      return Policy::Ok();
     }
 
     case KeyEntryType::kUuidDescending: {
       if (out) {
         string bytes;
-        RETURN_NOT_OK(DecodeComplementZeroEncodedStr(slice, &bytes));
-        new(&out->uuid_val_) Uuid(VERIFY_RESULT(Uuid::FromComparable(bytes)));
+        DOCKV_DECODE_RETURN_NOT_OK(DecodeComplementZeroEncodedStr<kDescribeErrors>(slice, &bytes));
+        new(&out->uuid_val_) Uuid(DOCKV_DECODE_VERIFY_RESULT(Uuid::FromComparable(bytes)));
       } else {
-        RETURN_NOT_OK(DecodeComplementZeroEncodedStr(slice, nullptr));
+        DOCKV_DECODE_RETURN_NOT_OK(DecodeComplementZeroEncodedStr<kDescribeErrors>(slice, nullptr));
       }
       type_ref = type;
-      return Status::OK();
+      return Policy::Ok();
     }
 
     case KeyEntryType::kColumnId: FALLTHROUGH_INTENDED;
     case KeyEntryType::kSystemColumnId: {
       if (out) {
-        out->column_id_val_ = VERIFY_RESULT(ColumnId::Decode(slice));
+        out->column_id_val_ = DOCKV_DECODE_VERIFY_RESULT(ColumnId::Decode(slice));
       } else {
-        RETURN_NOT_OK(ColumnId::Decode(slice));
+        DOCKV_DECODE_RETURN_NOT_OK(ColumnId::Decode(slice));
       }
 
       type_ref = type;
-      return Status::OK();
+      return Policy::Ok();
     }
 
     case KeyEntryType::kHybridTime: {
       if (out) {
-        new (&out->hybrid_time_val_) DocHybridTime(VERIFY_RESULT(DocHybridTime::DecodeFrom(slice)));
+        new (&out->hybrid_time_val_) DocHybridTime(
+            DOCKV_DECODE_VERIFY_RESULT(DocHybridTime::DecodeFrom(slice)));
       } else {
-        RETURN_NOT_OK(DocHybridTime::DecodeFrom(slice));
+        DOCKV_DECODE_RETURN_NOT_OK(DocHybridTime::DecodeFrom(slice));
       }
 
       type_ref = KeyEntryType::kHybridTime;
-      return Status::OK();
+      return Policy::Ok();
+    }
+
+    case KeyEntryType::kTransactionMetadataUpdateTime: {
+      if (slice->size() < sizeof(uint64_t)) {
+        return DOCKV_DECODE_ERROR("Invalid number of bytes for a TransactionMetadataUpdateTime: $0",
+            slice->size());
+      }
+      if (out) {
+        new (&out->hybrid_time_val_) DocHybridTime(HybridTime(BigEndian::Load64(slice->data())));
+      }
+      slice->remove_prefix(sizeof(uint64_t));
+      type_ref = KeyEntryType::kTransactionMetadataUpdateTime;
+      return Policy::Ok();
     }
 
     case KeyEntryType::kIntentTypeSet: FALLTHROUGH_INTENDED;
     case KeyEntryType::kObsoleteIntentTypeSet: FALLTHROUGH_INTENDED;
     case KeyEntryType::kObsoleteIntentType: {
       if (slice->empty()) {
-        return STATUS_FORMAT(Corruption, "Not enough bytes to decode a TypeSet");
+        return DOCKV_DECODE_ERROR("Not enough bytes to decode a TypeSet");
       }
       uint16_t value = static_cast<uint16_t>(slice->consume_byte());
       if (out) {
         out->uint16_val_ = value;
       }
       type_ref = type;
-      return Status::OK();
+      return Policy::Ok();
     }
 
     case KeyEntryType::kFloatDescending: FALLTHROUGH_INTENDED;
     case KeyEntryType::kFloat: {
       if (slice->size() < sizeof(float_t)) {
-        return STATUS_FORMAT(Corruption, "Not enough bytes to decode a float: $0", slice->size());
+        return DOCKV_DECODE_ERROR("Not enough bytes to decode a float: $0", slice->size());
       }
       if (out) {
         if (type == KeyEntryType::kFloatDescending) {
@@ -1579,12 +1660,12 @@ Status KeyEntryValue::DecodeKey(Slice* slice, KeyEntryValue* out) {
       }
       slice->remove_prefix(sizeof(float_t));
       type_ref = type;
-      return Status::OK();
+      return Policy::Ok();
     }
     case KeyEntryType::kDoubleDescending: FALLTHROUGH_INTENDED;
     case KeyEntryType::kDouble: {
       if (slice->size() < sizeof(double_t)) {
-        return STATUS_FORMAT(Corruption, "Not enough bytes to decode a float: $0", slice->size());
+        return DOCKV_DECODE_ERROR("Not enough bytes to decode a float: $0", slice->size());
       }
       if (out) {
         if (type == KeyEntryType::kDoubleDescending) {
@@ -1595,40 +1676,46 @@ Status KeyEntryValue::DecodeKey(Slice* slice, KeyEntryValue* out) {
       }
       slice->remove_prefix(sizeof(double_t));
       type_ref = type;
-      return Status::OK();
+      return Policy::Ok();
     }
 
     case KeyEntryType::kBson: {
       if (out) {
         string result;
-        RETURN_NOT_OK(BsonKeyFromComparableBinary(slice, &result));
+        DOCKV_DECODE_RETURN_NOT_OK(BsonKeyFromComparableBinary(slice, &result));
         new (&out->str_val_) string(std::move(result));
       } else {
-        RETURN_NOT_OK(BsonKeyFromComparableBinary(slice, nullptr));
+        DOCKV_DECODE_RETURN_NOT_OK(BsonKeyFromComparableBinary(slice, nullptr));
       }
       type_ref = type;
-      return Status::OK();
+      return Policy::Ok();
     }
 
     case KeyEntryType::kBsonDescending: {
       if (out) {
         string result;
-        RETURN_NOT_OK(BsonKeyFromComparableBinaryDescending(slice, &result));
+        DOCKV_DECODE_RETURN_NOT_OK(BsonKeyFromComparableBinaryDescending(slice, &result));
         new (&out->str_val_) string(std::move(result));
       } else {
-        RETURN_NOT_OK(BsonKeyFromComparableBinaryDescending(slice, nullptr));
+        DOCKV_DECODE_RETURN_NOT_OK(BsonKeyFromComparableBinaryDescending(slice, nullptr));
       }
       type_ref = type;
-      return Status::OK();
+      return Policy::Ok();
     }
 
     IGNORE_SPECIAL_KEY_ENTRY_TYPES;
   }
-  return STATUS_FORMAT(
-      Corruption,
-      "Cannot decode value type $0 from the key encoding format: $1",
+  return DOCKV_DECODE_ERROR("Cannot decode value type $0 from the key encoding format: $1",
       type,
       ToShortDebugStr(input_slice));
+}
+
+
+template Status KeyEntryValue::DecodeKey<true>(Slice* slice, KeyEntryValue* out);
+template ProbeStatus KeyEntryValue::DecodeKey<false>(Slice* slice, KeyEntryValue* out);
+
+Status KeyEntryValue::DecodeKey(Slice* slice, KeyEntryValue* out) {
+  return DecodeKey<true>(slice, out);
 }
 
 Status PrimitiveValue::DecodeFromValue(const Slice& rocksdb_slice) {
@@ -1678,7 +1765,8 @@ Status PrimitiveValue::DecodeFromValue(const Slice& rocksdb_slice) {
       return STATUS(Corruption, "Reached end of slice looking for frozen group end marker");
     }
     case ValueEntryType::kCollString: FALLTHROUGH_INTENDED;
-    case ValueEntryType::kString:
+    case ValueEntryType::kString: FALLTHROUGH_INTENDED;
+    case ValueEntryType::kVector:
       new(&str_val_) string(slice.cdata(), slice.size());
       // Only set type to string after string field initialization succeeds.
       type_ = value_type;
@@ -1815,6 +1903,7 @@ Status PrimitiveValue::DecodeFromValue(const Slice& rocksdb_slice) {
 
     case ValueEntryType::kInvalid: [[fallthrough]];
     case ValueEntryType::kDeleteVectorIds: [[fallthrough]];
+    case ValueEntryType::kVectorIndexRecord: [[fallthrough]];
     case ValueEntryType::kPackedRowV1: [[fallthrough]];
     case ValueEntryType::kPackedRowV2: [[fallthrough]];
     case ValueEntryType::kMaxByte:
@@ -1969,7 +2058,8 @@ Status PrimitiveValue::DecodeToQLValuePB(
     }
 
     case ValueEntryType::kCollString: FALLTHROUGH_INTENDED;
-    case ValueEntryType::kString:
+    case ValueEntryType::kString: FALLTHROUGH_INTENDED;
+    case ValueEntryType::kVector:
       if (data_type == DataType::STRING) {
         ql_value->set_string_value(slice.cdata(), slice.size());
       } else if (data_type == DataType::BINARY || data_type == DataType::VECTOR) {
@@ -2059,6 +2149,7 @@ Status PrimitiveValue::DecodeToQLValuePB(
 
     case ValueEntryType::kInvalid: [[fallthrough]];
     case ValueEntryType::kDeleteVectorIds: [[fallthrough]];
+    case ValueEntryType::kVectorIndexRecord: [[fallthrough]];
     case ValueEntryType::kPackedRowV1: [[fallthrough]];
     case ValueEntryType::kPackedRowV2: [[fallthrough]];
     case ValueEntryType::kRowLock: [[fallthrough]];
@@ -2170,7 +2261,8 @@ bool PrimitiveValue::operator==(const PrimitiveValue& other) const {
     case ValueEntryType::kMaxByte: return true;
 
     case ValueEntryType::kCollString: FALLTHROUGH_INTENDED;
-    case ValueEntryType::kString: return str_val_ == other.str_val_;
+    case ValueEntryType::kString: FALLTHROUGH_INTENDED;
+    case ValueEntryType::kVector: return str_val_ == other.str_val_;
 
     case ValueEntryType::kFrozen: return *frozen_val_ == *other.frozen_val_;
 
@@ -2229,7 +2321,8 @@ int PrimitiveValue::CompareTo(const PrimitiveValue& other) const {
     case ValueEntryType::kCollString: FALLTHROUGH_INTENDED;
     case ValueEntryType::kDecimal: FALLTHROUGH_INTENDED;
     case ValueEntryType::kVarInt: FALLTHROUGH_INTENDED;
-    case ValueEntryType::kString:
+    case ValueEntryType::kString: FALLTHROUGH_INTENDED;
+    case ValueEntryType::kVector:
       return str_val_.compare(other.str_val_);
     case ValueEntryType::kInt32: FALLTHROUGH_INTENDED;
     case ValueEntryType::kWriteId:
@@ -2397,7 +2490,7 @@ bool PrimitiveValue::IsString() const {
 
 bool PrimitiveValue::IsStoredAsString() const {
   return IsString() || type_ == ValueEntryType::kJsonb || type_ == ValueEntryType::kDecimal ||
-         type_ == ValueEntryType::kVarInt;
+         type_ == ValueEntryType::kVarInt || type_ == ValueEntryType::kVector;
 }
 
 bool PrimitiveValue::IsDouble() const {
@@ -3001,6 +3094,16 @@ const FrozenContainer& KeyEntryValue::GetFrozen() const {
   return *frozen_val_;
 }
 
+bool KeyEntryValue::IsHybridTime() const {
+  return KeyEntryType::kHybridTime == type_ ||
+         KeyEntryType::kTransactionMetadataUpdateTime == type_;
+}
+
+const DocHybridTime& KeyEntryValue::GetHybridTime() const {
+  DCHECK(IsHybridTime());
+  return hybrid_time_val_;
+}
+
 bool KeyEntryValue::IsInetAddress() const {
   return type_ == KeyEntryType::kInetaddress || type_ == KeyEntryType::kInetaddressDescending;
 }
@@ -3222,11 +3325,11 @@ std::string KeyEntryValue::ToString(AutoDecodeKeys auto_decode_keys) const {
     case KeyEntryType::kUuid:
       return uuid_val_.ToString();
     case KeyEntryType::kArrayIndex:
-      return Substitute("ArrayIndex($0)", int64_val_);
+      return Format("ArrayIndex($0)", int64_val_);
     case KeyEntryType::kHybridTime:
       return hybrid_time_val_.ToString();
     case KeyEntryType::kUInt16Hash:
-      return Substitute("UInt16Hash($0)", uint16_val_);
+      return Format("UInt16Hash($0)", uint16_val_);
     case KeyEntryType::kColumnId:
       return Format("ColumnId($0)", column_id_val_);
     case KeyEntryType::kSystemColumnId:
@@ -3238,9 +3341,11 @@ std::string KeyEntryValue::ToString(AutoDecodeKeys auto_decode_keys) const {
     case KeyEntryType::kTransactionApplyState: FALLTHROUGH_INTENDED;
     case KeyEntryType::kExternalTransactionId: FALLTHROUGH_INTENDED;
     case KeyEntryType::kTransactionId:
-      return Substitute("TransactionId($0)", uuid_val_.ToString());
+      return Format("TransactionId($0)", uuid_val_.ToString());
     case KeyEntryType::kSubTransactionId:
-      return Substitute("SubTransactionId($0)", uint32_val_);
+      return Format("SubTransactionId($0)", uint32_val_);
+    case KeyEntryType::kTransactionMetadataUpdateTime:
+      return Format("TransactionMetadataUpdateTime($0)", HybridTime(uint64_val_));
     case KeyEntryType::kIntentTypeSet:
       return Format("Intents($0)", IntentTypeSet(uint16_val_));
     case KeyEntryType::kObsoleteIntentTypeSet:
@@ -3261,6 +3366,7 @@ std::string KeyEntryValue::ToString(AutoDecodeKeys auto_decode_keys) const {
     case KeyEntryType::kGroupEndDescending: FALLTHROUGH_INTENDED;
     case KeyEntryType::kTtl: FALLTHROUGH_INTENDED;
     case KeyEntryType::kUserTimestamp: FALLTHROUGH_INTENDED;
+    case KeyEntryType::kCdrMetadata: FALLTHROUGH_INTENDED;
     case KeyEntryType::kObsoleteIntentPrefix: FALLTHROUGH_INTENDED;
     case KeyEntryType::kExternalIntents: FALLTHROUGH_INTENDED;
     case KeyEntryType::kGreaterThanIntentType:
@@ -3311,6 +3417,7 @@ int KeyEntryValue::CompareTo(const KeyEntryValue& other) const {
       return CompareUsingLessThan(uint32_val_, other.uint32_val_);
     case KeyEntryType::kUInt64Descending:
       return CompareUsingLessThan(other.uint64_val_, uint64_val_);
+    case KeyEntryType::kTransactionMetadataUpdateTime: FALLTHROUGH_INTENDED;
     case KeyEntryType::kUInt64:
       return CompareUsingLessThan(uint64_val_, other.uint64_val_);
     case KeyEntryType::kInt64: FALLTHROUGH_INTENDED;
@@ -3533,6 +3640,7 @@ bool operator==(const KeyEntryValue& lhs, const KeyEntryValue& rhs) {
     case KeyEntryType::kUInt32:
         return lhs.uint32_val_ == rhs.uint32_val_;
 
+    case KeyEntryType::kTransactionMetadataUpdateTime: FALLTHROUGH_INTENDED;
     case KeyEntryType::kUInt64Descending: FALLTHROUGH_INTENDED;
     case KeyEntryType::kUInt64:
         return lhs.uint64_val_ == rhs.uint64_val_;

@@ -19,11 +19,6 @@ import {
   fetchUniverseInfo,
   fetchUniverseInfoResponse
 } from '../../../../actions/universe';
-import {
-  DEFAULT_RUNTIME_GLOBAL_SCOPE,
-  fetchRunTimeConfigs,
-  fetchRunTimeConfigsResponse
-} from '../../../../actions/customers';
 import { isDefinedNotNull, isNonEmptyObject } from '../../../../utils/ObjectUtils';
 import { getPrimaryCluster } from '../../../../utils/UniverseUtils';
 import { TASK_LONG_TIMEOUT } from '../../../tasks/constants';
@@ -73,12 +68,6 @@ const mapDispatchToProps = (dispatch) => {
       dispatch(fetchUniverseInfo(universeUUID)).then((response) => {
         dispatch(fetchUniverseInfoResponse(response.payload));
       });
-    },
-
-    fetchRuntimeConfigs: () => {
-      dispatch(fetchRunTimeConfigs(DEFAULT_RUNTIME_GLOBAL_SCOPE, true)).then((response) =>
-        dispatch(fetchRunTimeConfigsResponse(response.payload))
-      );
     },
     showTaskDrawer: (taskUUID) => {
       dispatch(showTaskInDrawer(taskUUID));
@@ -132,6 +121,7 @@ function mapStateToProps(state, ownProps) {
   initialValues.timeDelay = TASK_LONG_TIMEOUT / 1000;
   initialValues.upgradeOption = 'Rolling';
   initialValues.rollingUpgrade = true;
+  initialValues.numNodesToUpgradePrimary = 1;
   initialValues.systemdValue = intialSystemdValue;
   initialValues.universeOverrides = '';
   initialValues.azOverrides = '';

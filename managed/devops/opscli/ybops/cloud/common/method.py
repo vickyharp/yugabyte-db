@@ -34,6 +34,13 @@ from ybops.utils.ssh import wait_for_ssh, format_rsa_key, validated_key_file, \
 from ybops.utils import remote_exec_command
 
 
+# Timeout for waiting for a node to reboot and its boot_id to change.
+REBOOT_ID_WAIT_TIMEOUT_SEC = 300
+
+# Time to wait for a node to go into stopped state after reboot command is issued.
+REBOOT_SLEEP_TIME_SEC = 10
+
+
 class ConsoleLoggingErrorHandler(object):
     def __init__(self, cloud):
         self.cloud = cloud
@@ -313,6 +320,10 @@ class AbstractInstancesMethod(AbstractMethod):
             time.sleep(1)
             host_lookup_count += 1
 
+        if not host_info:
+            raise YBOpsRecoverableError(
+                "Timed out waiting for instance: '{}' (host not found)".format(
+                    args.search_pattern))
         host_port_user = get_host_port_user(self.extra_vars)
         raise YBOpsRecoverableError("Timed out waiting for instance: '{}'. {}@{}:{} using {}"
                                     .format(args.search_pattern, host_port_user["user"],
@@ -374,174 +385,20 @@ class VerifySSHConnection(AbstractInstancesMethod):
 
     def add_extra_args(self):
         super(VerifySSHConnection, self).add_extra_args()
-        self.parser.add_argument("--new_private_key_file",
-                                 required=True,
-                                 help="Private key file path of newly added \
-                                 key for verifying connection")
 
     def callback(self, args):
-        if args.new_private_key_file == args.private_key_file:
-            print("Given old and new access keys " +
-                  "are the same, skipping.")
-            return
         host_info = self.cloud.get_host_info(args)
         ssh_details = get_ssh_host_port(host_info, args.custom_ssh_port, default_port=False)
         ssh_retries = 3
-        oldKeyConnects = wait_for_ssh(ssh_details["ssh_host"],
-                                      args.custom_ssh_port,
-                                      args.ssh_user,
-                                      args.private_key_file,
-                                      ssh_retries, ssh2_enabled=args.ssh2_enabled)
-        if oldKeyConnects:
-            print("SSH connection verification successful")
+        keyConnects = wait_for_ssh(ssh_details["ssh_host"], ssh_details["ssh_port"], args.ssh_user,
+                                   args.private_key_file, ssh_retries,
+                                   ssh2_enabled=args.ssh2_enabled)
+        if keyConnects:
+            print("SSH connection verified successfully")
             return
-        elif args.new_private_key_file is None:
-            raise YBOpsRuntimeError("SSH connection verification failed! \
-                Could not connect with given SSH key for instance: '{0}' \
-                    and no alternate new key provided".format(
-                args.search_pattern))
-        else:
-            # make SSH key rotation idempotent - it will move ahead if new key connects
-            newKeyConnects = wait_for_ssh(ssh_details["ssh_host"],
-                                          args.custom_ssh_port,
-                                          args.ssh_user,
-                                          args.new_private_key_file,
-                                          ssh_retries, ssh2_enabled=args.ssh2_enabled)
-            if newKeyConnects:
-                print("New key already connects " +
-                      "whereas old key does not")
-                return
-            else:
-                raise YBOpsRecoverableError("SSH connection verification failed! " +
-                                            "Could not connect with old or new " +
-                                            "SSH key for instance: '{0}'".format(
-                                                args.search_pattern))
-
-
-class AddAuthorizedKey(AbstractInstancesMethod):
-    def __init__(self, base_command):
-        super(AddAuthorizedKey, self).__init__(base_command, "add_authorized_key", True)
-
-    def add_extra_args(self):
-        super(AddAuthorizedKey, self).add_extra_args()
-        self.parser.add_argument("--public_key_content",
-                                 required=True,
-                                 help="Public key content to be added to authorized_keys of node")
-        self.parser.add_argument("--new_private_key_file",
-                                 required=True,
-                                 help="Private key file path of newly added \
-                                 key for verifying connection")
-
-    def callback(self, args):
-        if args.private_key_file == args.new_private_key_file:
-            print("Given old and new access keys" +
-                  " are the same, skipping.")
-            return
-        host_info = self.cloud.get_host_info(args)
-        ssh_details = get_ssh_host_port(host_info, args.custom_ssh_port, default_port=False)
-        ssh_retries = 3
-        # check connection before adding public key to make task idempotent
-        newKeyConnects = wait_for_ssh(ssh_details["ssh_host"],
-                                      args.custom_ssh_port,
-                                      args.ssh_user,
-                                      args.new_private_key_file,
-                                      ssh_retries, ssh2_enabled=args.ssh2_enabled)
-        if newKeyConnects:
-            print("Given SSH key already exists " +
-                  "for user {} in instance: {}".format(
-                      args.ssh_user, args.search_pattern))
-            return
-
-        # add public new key
-        public_key_content = args.public_key_content
-        if args.public_key_content == "":
-            # public key is taken by parsing private key file in cases when
-            # a customer uploads only private key file
-            public_key_content = get_public_key_content(args.new_private_key_file)
-        updated_vars = {
-            "command": "add-authorized-key",
-            "public_key_content": public_key_content
-        }
-        self.update_extra_vars_with_args(args)
-        self.update_extra_vars_with_host_info(host_info, args.custom_ssh_port)
-        updated_vars.update(self.extra_vars)
-
-        # confirm connection with new key
-        newKeyConnects = wait_for_ssh(ssh_details["ssh_host"],
-                                      args.custom_ssh_port,
-                                      args.ssh_user,
-                                      args.new_private_key_file,
-                                      ssh_retries, ssh2_enabled=args.ssh2_enabled)
-        if newKeyConnects:
-            print("Add access key successful")
-        else:
-            raise YBOpsRecoverableError("Add authorized key failed! " +
-                                        "Could not connect with given " +
-                                        "SSH key for instance: '{0}'".format(
-                                            args.search_pattern))
-
-
-class RemoveAuthorizedKey(AbstractInstancesMethod):
-    def __init__(self, base_command):
-        super(RemoveAuthorizedKey, self).__init__(base_command, "remove_authorized_key", True)
-
-    def add_extra_args(self):
-        super(RemoveAuthorizedKey, self).add_extra_args()
-        self.parser.add_argument("--public_key_content",
-                                 required=True,
-                                 help="Public key content to be removed from \
-                                     authorized_keys of node")
-        self.parser.add_argument("--old_private_key_file",
-                                 required=True,
-                                 help="Private key file path of key to be removed \
-                                 for verifying connection")
-
-    def callback(self, args):
-        if args.private_key_file == args.old_private_key_file:
-            print("Given old and new access keys " +
-                  "are the same, skipping.")
-            return
-        host_info = self.cloud.get_host_info(args)
-        ssh_details = get_ssh_host_port(host_info, args.custom_ssh_port, default_port=False)
-        ssh_retries = 3
-        # check connection before removing public key to make task idempotent
-        oldKeyConnects = wait_for_ssh(ssh_details["ssh_host"],
-                                      args.custom_ssh_port,
-                                      args.ssh_user,
-                                      args.old_private_key_file,
-                                      ssh_retries, ssh2_enabled=args.ssh2_enabled)
-
-        if not oldKeyConnects:
-            print("SSH key already removed/does not " +
-                  "exist for instance: {}".format(
-                      args.search_pattern))
-            return
-
-        # remove public key
-        public_key_content = args.public_key_content
-        if args.public_key_content == "":
-            # public key is taken by parsing private key file in cases when
-            # a customer uploads only private key file
-            public_key_content = get_public_key_content(args.old_private_key_file)
-        updated_vars = {
-            "command": "remove-authorized-key",
-            "public_key_content": public_key_content
-        }
-        self.update_extra_vars_with_args(args)
-        self.update_extra_vars_with_host_info(host_info, args.custom_ssh_port)
-        updated_vars.update(self.extra_vars)
-
-        # confirm connection with old key does not work
-        oldKeyConnects = wait_for_ssh(ssh_details["ssh_host"],
-                                      args.custom_ssh_port,
-                                      args.ssh_user,
-                                      args.old_private_key_file,
-                                      ssh_retries, ssh2_enabled=args.ssh2_enabled)
-        if not oldKeyConnects:
-            print("Remove access key successful")
-        else:
-            raise YBOpsRuntimeError("Could not remove SSH key for instance: '{0}'".format(
-                args.search_pattern))
+        raise YBOpsRecoverableError("SSH connection verification failed! " +
+                                    "Could not connect with given SSH key for instance: '{0}'"
+                                    .format(args.search_pattern))
 
 
 class ReplaceRootVolumeMethod(AbstractInstancesMethod):
@@ -553,6 +410,8 @@ class ReplaceRootVolumeMethod(AbstractInstancesMethod):
         self.parser.add_argument("--replacement_disk",
                                  required=True,
                                  help="The new boot disk to attach to the instance")
+        self.parser.add_argument("--capacity_reservation", default=None,
+                                 help="Capacity reservation to use when starting the instance.")
 
     def _is_disk_mounted(self, host_info, volume_id, args):
         disk = self.cloud.get_disk(host_info, volume_id, args)
@@ -664,7 +523,8 @@ class ReplaceRootVolumeMethod(AbstractInstancesMethod):
             if args.boot_script is not None:
                 self.cloud.update_user_data(args)
             server_ports = self.get_server_ports_to_check(args)
-            self.cloud.start_instance(host_info, server_ports)
+            self.cloud.start_instance(
+                host_info, server_ports, getattr(args, "capacity_reservation", None))
 
     def callback(self, args):
         host_info = self.cloud.get_host_info(args)
@@ -1101,7 +961,7 @@ class ChangeInstanceTypeMethod(AbstractInstancesMethod):
                     args.search_pattern, args.instance_type)
         except Exception as e:
             raise YBOpsRuntimeError('error executing \"instance.modify_attribute\": {}'
-                                    .format(repr(e)))
+                                    .format(self.cloud.format_sdk_error(e) or repr(e)))
         finally:
             if args.boot_script is not None:
                 self.cloud.update_user_data(args)
@@ -1144,7 +1004,7 @@ class ConfigureInstancesMethod(AbstractInstancesMethod):
     VALID_PROCESS_TYPES = ['master', 'tserver']
     CERT_ROTATE_ACTIONS = ['APPEND_NEW_ROOT_CERT', 'ROTATE_CERTS',
                            'REMOVE_OLD_ROOT_CERT', 'UPDATE_CERT_DIRS']
-    SKIP_CERT_VALIDATION_OPTIONS = ['ALL', 'HOSTNAME']
+    SKIP_CERT_VALIDATION_OPTIONS = ['ALL', 'HOSTNAME', 'REQUIRE_SAN']
     # Child files and directories for master.
     MASTER_STATE_DIRS = ['wals', 'data', 'consensus-meta', 'instance',
                          'auto_flags_config', 'tablet-meta']
@@ -1503,25 +1363,8 @@ class ConfigureInstancesMethod(AbstractInstancesMethod):
                 rotate_certs,
                 args.skip_cert_validation)
 
-        # Copying client certs
-        if args.client_cert_path is not None:
-            logging.info("Client Certificate Exists: {}.".format(args.client_cert_path))
-            if args.root_cert_path_client_to_server is not None:
-                self.cloud.copy_client_certs(
-                    self.extra_vars,
-                    args.root_cert_path_client_to_server,
-                    args.client_cert_path,
-                    args.client_key_path,
-                    args.certs_location_client_to_server
-                )
-            else:
-                self.cloud.copy_client_certs(
-                    self.extra_vars,
-                    args.root_cert_path,
-                    args.client_cert_path,
-                    args.client_key_path,
-                    args.certs_location
-                )
+        # Client certs are not deployed to ~/.yugabytedb on DB nodes. On ROTATE_CERTS,
+        # cleanup_client_certs above removes leftovers if present.
 
         if args.local_gflag_files_path is not None and args.remote_gflag_files_path is not None:
             # Copy all the files from local gflags file path to remote
@@ -1813,6 +1656,7 @@ class RebootInstancesMethod(AbstractInstancesMethod):
 
         # Populate extra_vars.
         self.update_extra_vars_with_args(args)
+        old_boot_id = None
         if args.use_ssh:
             self.extra_vars.update(self.get_server_host_port(host_info, args.custom_ssh_port,
                                                              default_port=True))
@@ -1821,15 +1665,45 @@ class RebootInstancesMethod(AbstractInstancesMethod):
                 "node_agent_user": ssh_user
             })
             self.update_open_ssh_port(args)
-            _, _, stderr = remote_exec_command(self.extra_vars, 'sudo reboot')
-            # Cannot rely on rc, as for reboot script won't exit gracefully,
-            # & we will be returned -1.
-            if (isinstance(stderr, list) and len(stderr) > 0):
-                raise YBOpsRecoverableError(f"Failed to connect to {args.search_pattern}")
+            # Fetch this only for sudo reboot which requires login.
+            old_boot_id = self._get_boot_id()
+            remote_exec_command(self.extra_vars, 'sudo reboot')
         else:
             server_ports = self.get_server_ports_to_check(args)
             self.cloud.reboot_instance(host_info, server_ports)
+        # Give the node some time to reboot.
+        time.sleep(REBOOT_SLEEP_TIME_SEC)
+        self._wait_for_host_post_reboot(old_boot_id, args)
+
+    def _get_boot_id(self):
+        """Get the boot_id of the node."""
+        _, stdout, _ = remote_exec_command(
+            self.extra_vars,
+            "cat /proc/sys/kernel/random/boot_id 2>/dev/null || true")
+        return stdout.strip() if stdout else None
+
+    def _wait_for_host_post_reboot(self, old_boot_id, args):
+        """Wait until the node is reachable and its boot_id differs from the
+        pre-reboot value.
+        """
         self.wait_for_host(args, False)
+        if not old_boot_id:
+            logging.info("Skipping wait for boot_id change for {}".format(args.search_pattern))
+            return
+        logging.info("Waiting for boot_id to change for {} (boot_id: {})"
+                     .format(args.search_pattern, old_boot_id))
+        retries = 0
+        while retries < REBOOT_ID_WAIT_TIMEOUT_SEC:
+            new_boot_id = self._get_boot_id()
+            if new_boot_id and new_boot_id != old_boot_id:
+                logging.info("Confirmed reboot of {} (boot_id changed)"
+                             .format(args.search_pattern))
+                return
+            time.sleep(1)
+            retries += 1
+        raise YBOpsRecoverableError(
+            "Timed out waiting for instance '{}' to reboot "
+            "(boot_id did not change)".format(args.search_pattern))
 
 
 class HardRebootInstancesMethod(AbstractInstancesMethod):

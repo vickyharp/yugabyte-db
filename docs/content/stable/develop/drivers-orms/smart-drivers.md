@@ -25,7 +25,8 @@ Yugabyte has developed the following smart drivers for YSQL, available as open s
 | [YugabyteDB JDBC Driver for Java](https://github.com/yugabyte/pgjdbc) | PostgreSQL JDBC Driver | [Documentation](../java/yugabyte-jdbc/) |
 | [YugabyteDB R2DBC Driver for Java](https://github.com/yugabyte/r2dbc-postgresql) | [PostgreSQL R2DBC driver](https://github.com/pgjdbc/r2dbc-postgresql) | [Documentation](../java/yb-r2dbc/) |
 | [YugabyteDB PGX Driver for Go](https://github.com/yugabyte/pgx) | jackc/pgx | [Documentation](../go/yb-pgx/) |
-| [YugabyteDB Psycopg2 Driver for Python](https://github.com/yugabyte/psycopg2) | PostgreSQL psycopg2 | [Documentation](../python/yugabyte-psycopg2/) |
+| [YugabyteDB Psycopg 2  Driver for Python](https://github.com/yugabyte/psycopg2) | PostgreSQL psycopg2 | [Documentation](../python/yugabyte-psycopg2/) |
+| [YugabyteDB Psycopg 3 Driver for Python](https://github.com/yugabyte/psycopg) | PostgreSQL psycopg3 | [Documentation](../python/yugabyte-psycopg3/) |
 | [YugabyteDB node-postgres Driver for Node.js](https://github.com/yugabyte/node-postgres) | node-postgres | [Documentation](../nodejs/yugabyte-node-driver/) |
 | [YugabyteDB Npgsql Driver for C#](https://github.com/yugabyte/npgsql) | PostgreSQL Npgsql Driver | [Documentation](../csharp/ysql/) |
 | [YugabyteDB Rust-postgres Driver](https://github.com/yugabyte/rust-postgres) | Rust-Postgres Driver | [Documentation](../rust/yb-rust-postgres) |
@@ -153,7 +154,7 @@ For a database deployment that spans multiple regions, evenly distributing reque
 
 - For connecting to the geographically nearest regions and zones for lower latency and fewer network hops. Typically you would co-locate applications in the regions where your universe is located. Topology balancing allows you to target only regions where the applications are hosted.
 
-- The universe has [preferred locations](../../../admin/yb-admin/#set-preferred-zones) assigned, where all the [tablet leaders](../../../architecture/docdb-sharding/sharding/) are hosted. In this case, for best performance you want your application to target the preferred locations.
+- The universe has a [preferred region](../../../architecture/key-concepts/#preferred-region) ([leader affinity](../../../architecture/key-concepts/#leader-affinity)) assigned, so [tablet leaders](../../../architecture/key-concepts/#tablet-leader) sit in those zones. For best performance, set `topology_keys` to those same locations, in the same rank order, so connections land on the nodes that host the leaders.
 
 You can also specify fallback locations, and the order in which they should be attempted. When no nodes are available in the primary location, the driver tries to connect to nodes in the fallback locations in the order specified. This way you can, for example, target the next geographically nearest location in case the first location is unavailable.
 
@@ -177,10 +178,10 @@ Use an asterisk (*) to specify all zones in a region. (You can't do this for reg
 
 #### Fallback topology keys
 
-To specify fallback locations if a location is unavailable, add `:n` to the topology key, where `n` is an integer indicating priority. The following example using the _Go_ driver sets `zone1` as the topology key, and zones 2 and 3 as fallbacks (in that order) if `zone1` can't be reached:
+To specify fallback locations if a location is unavailable, add `:n` to the topology key, where `n` is an integer indicating priority. Match this order to the universe's preferred-region ranking. For example, if us-east is preferred rank 1 and us-central is rank 2:
 
 ```go
-"postgres://username:password@localhost:5433/database_name?load_balance=true&topology_keys=cloud1.region1.zone1:1,cloud1.region1.zone2:2,cloud1.region1.zone3:3"
+"postgres://username:password@localhost:5433/database_name?load_balance=true&topology_keys=aws.us-east-1.*:1,aws.us-central-1.*:2"
 ```
 
 Not specifying a priority is the equivalent of setting priority to 1.
@@ -263,7 +264,7 @@ String url2Cluster1 = "jdbc:yugabytedb://<another-host-in-cluster1>:5433/databas
 
 The application can initiate connections using any of the URLs, and the driver will ensure the connection goes to the least loaded server in the respective cluster.
 
-Multi-cluster is supported in YugabyteDB v2024.1.6.0, v2024.2.3.0, and v2.25.2.0. You can also include URLs from a _maximum of one_ cluster running an older (unsupported) version of YugabyteDB. Using the preceding example, _Cluster1_ could be running an unsupported version, but not both _Cluster1_ and _Cluster2_.
+Multi-cluster is supported in YugabyteDB v2024.1.6.0, v2024.2.3.0, and v2.25.2.0 or later. You can also include URLs from a _maximum of one_ cluster running an older (unsupported) version of YugabyteDB. Using the preceding example, _Cluster1_ could be running an unsupported version, but not both _Cluster1_ and _Cluster2_.
 
 Currently, multi-cluster connections are available only in the Java (JDBC) smart driver (v42.7.3-yb-4 or later).
 

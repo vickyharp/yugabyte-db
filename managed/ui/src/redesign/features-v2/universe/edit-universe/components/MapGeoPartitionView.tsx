@@ -9,10 +9,11 @@ import {
 import { groupBy, toUpper } from 'lodash';
 import pluralize from 'pluralize';
 import { extractGeoPartitionsFromUniverse } from '../../geo-partition/add/AddGeoPartitionUtils';
-import { useEditUniverseContext } from '../EditUniverseUtils';
+import { isKubernetesUniverse, useEditUniverseContext } from '../EditUniverseUtils';
 import { useTranslation } from 'react-i18next';
-import { isDefinedNotNull } from '@app/utils/ObjectUtils';
 import { MapRegionTooltip } from './MapTooltip';
+import { AZ_NOT_PREFERRED, AZ_PREFFERED_HIGHEST_RANK } from '../../create-universe/helpers/constants';
+import { getMapRankGetter } from '../leaderPreference';
 
 const { styled, Box } = mui;
 
@@ -47,6 +48,7 @@ export const MapGeoPartitionView = () => {
   const { universeData, providerRegions } = useEditUniverseContext();
   const { regions } = extractGeoPartitionsFromUniverse(universeData!, providerRegions!);
   const { t } = useTranslation('translation', { keyPrefix: 'editUniverse.general' });
+  const unit = t(isKubernetesUniverse(universeData!) ? 'pod' : 'node');
   const icon = useGetMapIcons({ type: MarkerType.REGION_SELECTED });
   const preferedIcon = useGetMapIcons({ type: MarkerType.REGION_PREFERRED });
 
@@ -60,16 +62,15 @@ export const MapGeoPartitionView = () => {
   }, 0);
 
   const regionsByName = groupBy(regions, 'code');
+  const rankOf = getMapRankGetter(regions);
   const hasPrefferedRegions = regions.some((region) =>
-    region.zones.some(
-      (zone: any) => isDefinedNotNull(zone.leader_preference) && zone.leader_preference! >= 0
-    )
+    region.zones.some((zone: any) => rankOf(region, zone) > AZ_NOT_PREFERRED)
   );
   return (
     <>
       {regions?.map((region, index) => {
         const hasHighestPreferedRank = region.zones.some(
-          (zone: any) => isDefinedNotNull(zone.leader_preference) && zone.leader_preference === 0
+          (zone: any) => rankOf(region, zone) === AZ_PREFFERED_HIGHEST_RANK
         );
         return (
           <YBMapMarker
@@ -88,6 +89,7 @@ export const MapGeoPartitionView = () => {
             tooltip={
               <MapRegionTooltip
                 regions={regionsByName[region.code]}
+                rankOf={rankOf}
                 partitionName={toUpper((region as any).paritition_name)}
               />
             }
@@ -100,9 +102,9 @@ export const MapGeoPartitionView = () => {
             icon={<>{icon.normal}</>}
             label={t('region')}
             subText={`${regionCount} ${pluralize(t('region'), regionCount)}, ${azCount} ${pluralize(
-              'AZ',
+              t('az'),
               azCount
-            )}, ${nodeCount} ${pluralize('node', nodeCount)}`}
+            )}, ${nodeCount} ${pluralize(unit, nodeCount)}`}
           />,
           hasPrefferedRegions ? (
             <MapLegendItem icon={<>{preferedIcon.normal}</>} label={t('preferredRank1')} />

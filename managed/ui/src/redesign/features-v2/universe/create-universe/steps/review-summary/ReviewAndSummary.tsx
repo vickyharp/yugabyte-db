@@ -1,4 +1,5 @@
 import { forwardRef, useContext, useImperativeHandle } from 'react';
+import { useSelector } from 'react-redux';
 import { useQuery } from 'react-query';
 import { useYBToast } from '../../helpers/ToastUtils';
 import { useTranslation } from 'react-i18next';
@@ -19,15 +20,21 @@ import {
 import {
   CreateUniverseContext,
   CreateUniverseContextMethods,
+  CreateUniverseSteps,
   StepsRef
 } from '../../CreateUniverseContext';
-import { mapCreateUniversePayload } from '../../CreateUniverseUtils';
+import { mapCreateUniversePayload, getDedicatedTserverMasterCounts } from '../../CreateUniverseUtils';
 import { Region } from '../../../../../features/universe/universe-form/utils/dto';
 import { createErrorMessage } from '@app/redesign/features/universe/universe-form/utils/helpers';
+import { CloudType } from '@app/redesign/helpers/dtos';
+import { ResilienceFormMode } from '../resilence-regions/dtos';
+import { persistCreateUniverseFormMode } from '../../helpers/createUniverseFormModePreference';
 
 //icons
 import UniverseIcon from '../../../../../assets/clusters.svg';
 import Money from '../../../../../assets/money.svg';
+import { getPrimaryProvider } from '../../helpers/providerConfigurations';
+import { getEffectiveRegions } from '../../helpers/placementsByProvider';
 
 const { styled } = mui;
 
@@ -55,7 +62,8 @@ const StyledUniverseName = styled('span')(({ theme }) => ({
   fontWeight: 600,
   lineHeight: '20px',
   color: theme.palette.primary[600],
-  textDecoration: 'underline'
+  textDecoration: 'underline',
+  cursor: 'pointer'
 }));
 
 const StyledAttrib = styled('div')(({ theme }) => ({
@@ -91,16 +99,34 @@ const StyledBoldValue = styled('div')(({ theme }) => ({
 }));
 
 export const ReviewAndSummary = forwardRef<StepsRef>((_, forwardRef) => {
-  const [context, { moveToPreviousPage }] = (useContext(
+  const [context, { moveToPreviousPage, setActiveStep }] = (useContext(
     CreateUniverseContext
   ) as unknown) as CreateUniverseContextMethods;
 
-  const { resilienceAndRegionsSettings } = context;
+  const {
+    resilienceAndRegionsSettings,
+    nodesAvailabilitySettings,
+    generalSettings,
+    placementsByProvider,
+    nodesByProvider
+  } = context;
+  const reviewRegions = getEffectiveRegions(resilienceAndRegionsSettings, placementsByProvider);
+  const isK8s =
+    generalSettings?.cloud === CloudType.kubernetes ||
+    getPrimaryProvider(generalSettings)?.code === CloudType.kubernetes;
 
   const { t } = useTranslation('translation', { keyPrefix: 'createUniverseV2.reviewAndSummary' });
   const toast = useYBToast();
   const payload = mapCreateUniversePayload({ ...context });
   const createUniverse = useCreateUniverse();
+  const currentUser = useSelector((state: any) => state.customer.currentUser?.data);
+  const formMode =
+    resilienceAndRegionsSettings?.resilienceFormMode ?? ResilienceFormMode.GUIDED;
+  const dedicatedCounts = getDedicatedTserverMasterCounts(
+    resilienceAndRegionsSettings,
+    nodesAvailabilitySettings,
+    nodesByProvider
+  );
   const { data: pricingData, isLoading: isLoadingPricing } = useQuery(
     ['getUniversePricing', payload],
     () => getUniverseResources(payload),
@@ -126,9 +152,10 @@ export const ReviewAndSummary = forwardRef<StepsRef>((_, forwardRef) => {
               }
             }
           )
-          .then((resp) => {
+          .then(async (resp) => {
             if (resp.resource_uuid) {
-              // Navigate to the universe details page after creation
+              // Await so navigation does not abort the preference PUT; failures are swallowed.
+              await persistCreateUniverseFormMode(currentUser, formMode);
               window.location.href = `/universes/${resp.resource_uuid}`;
             }
           })
@@ -152,6 +179,9 @@ export const ReviewAndSummary = forwardRef<StepsRef>((_, forwardRef) => {
 
   const costDaily = pricingData?.price_per_hour ? pricingData.price_per_hour * 24 : 0.0;
   const costMonthly = costDaily * 31;
+  const nodesDisplay = dedicatedCounts
+    ? dedicatedCounts.total
+    : pricingData?.num_nodes;
 
   return (
     <div style={{ display: 'flex', gap: '24px' }}>
@@ -176,7 +206,11 @@ export const ReviewAndSummary = forwardRef<StepsRef>((_, forwardRef) => {
           <div style={{ display: 'flex', gap: '8px', flexDirection: 'row', marginRight: 'auto' }}>
             <UniverseIcon />
             <div style={{ display: 'flex', gap: '8px', flexDirection: 'column' }}>
-              <StyledUniverseName>{t('universe')}</StyledUniverseName>
+              <StyledUniverseName
+                onClick={() => {
+                  setActiveStep(CreateUniverseSteps.NODES_AVAILABILITY);
+                }}
+              >{t('universe')}</StyledUniverseName>
               <div
                 style={{
                   display: 'flex',
@@ -185,8 +219,8 @@ export const ReviewAndSummary = forwardRef<StepsRef>((_, forwardRef) => {
                   justifyContent: 'space-between'
                 }}
               >
-                <StyledAttrib>{t('nodes')}</StyledAttrib>
-                <StyledValue>{pricingData?.num_nodes}</StyledValue>
+                <StyledAttrib>{t(isK8s ? 'pods' : 'nodes')}</StyledAttrib>
+                <StyledValue>{nodesDisplay}</StyledValue>
               </div>
               <div
                 style={{
@@ -257,12 +291,13 @@ export const ReviewAndSummary = forwardRef<StepsRef>((_, forwardRef) => {
           zoom: 1,
           center: [0, 0]
         }}
+        showBoundaries={false}
       >
         {
-          resilienceAndRegionsSettings?.regions?.map((region: Region) => {
+          reviewRegions.map((region: Region) => {
             return (
               <YBMapMarker
-                key={region.code}
+                key={`${region.providerUuid ?? ''}-${region.code}`}
                 position={[region.latitude, region.longitude]}
                 type={MarkerType.REGION_SELECTED}
                 tooltip={<>{region.name}</>}

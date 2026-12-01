@@ -6,13 +6,17 @@ import com.google.common.collect.ImmutableList;
 import com.yugabyte.yw.commissioner.BaseTaskDependencies;
 import com.yugabyte.yw.commissioner.tasks.params.NodeTaskParams;
 import com.yugabyte.yw.common.NodeAgentManager;
+import com.yugabyte.yw.common.NodeAgentManager.CopyType;
 import com.yugabyte.yw.common.NodeAgentManager.InstallerFiles;
+import com.yugabyte.yw.common.NodeUniverseContext;
 import com.yugabyte.yw.common.ShellProcessContext;
 import com.yugabyte.yw.models.NodeAgent;
 import com.yugabyte.yw.models.NodeAgent.ArchType;
+import com.yugabyte.yw.models.NodeAgent.DeployContext;
 import com.yugabyte.yw.models.NodeAgent.OSType;
 import com.yugabyte.yw.models.NodeAgent.State;
 import com.yugabyte.yw.models.Universe;
+import com.yugabyte.yw.models.helpers.CommonUtils;
 import com.yugabyte.yw.models.helpers.NodeDetails;
 import com.yugabyte.yw.models.helpers.YBAError;
 import com.yugabyte.yw.models.helpers.YBAError.Code;
@@ -48,6 +52,7 @@ public class InstallNodeAgent extends NodeTaskBase {
     public String nodeAgentInstallDir;
     public String sshUser;
     public UUID customerUuid;
+    public UUID certificateUuid;
     public boolean reinstall;
     public boolean airgap;
     public boolean sudoAccess;
@@ -66,14 +71,16 @@ public class InstallNodeAgent extends NodeTaskBase {
     params.setUniverseUUID(taskParams.getUniverseUUID());
     params.nodeAgentInstallDir = taskParams.nodeAgentInstallDir;
     params.sudoAccess = taskParams.sudoAccess;
+    params.userIntent = taskParams.userIntent;
     return params;
   }
 
   private NodeAgent createNodeAgent(
-      Universe universe, NodeDetails node, String nodeAgentHome, ShellProcessContext shellContext) {
+      NodeUniverseContext nodeContext, String nodeAgentHome, DeployContext deployContext) {
+    NodeDetails node = nodeContext.getNode();
     String output =
         nodeUniverseManager
-            .runCommand(node, universe, Arrays.asList("uname", "-sm"), shellContext)
+            .runCommand(nodeContext, Arrays.asList("uname", "-sm"))
             .processErrors()
             .extractRunCommandOutput();
     if (StringUtils.isBlank(output)) {
@@ -93,11 +100,10 @@ public class InstallNodeAgent extends NodeTaskBase {
     nodeAgent.setArchType(ArchType.parse(parts[1].trim()));
     nodeAgent.setVersion(nodeAgentManager.getSoftwareVersion());
     nodeAgent.setHome(nodeAgentHome);
-    return nodeAgentManager.create(nodeAgent, false);
+    return nodeAgentManager.create(nodeAgent, deployContext, false);
   }
 
-  private boolean doesNodeAgentPackageExist(
-      NodeDetails node, Universe universe, ShellProcessContext shellContext, String nodeAgentHome) {
+  private boolean doesNodeAgentPackageExist(NodeUniverseContext nodeContext, String nodeAgentHome) {
     StringBuilder sb = new StringBuilder();
     sb.append("test -f ");
     sb.append(nodeAgentHome);
@@ -105,7 +111,7 @@ public class InstallNodeAgent extends NodeTaskBase {
     String cmd = sb.toString();
     List<String> command = getCommand("/bin/bash", "-c", sb.toString());
     log.info("Running command: {}", cmd);
-    return nodeUniverseManager.runCommand(node, universe, command, shellContext).isSuccess();
+    return nodeUniverseManager.runCommand(nodeContext, command).isSuccess();
   }
 
   private Path getTopLevelPath(Path homePath, Path path) {
@@ -122,10 +128,15 @@ public class InstallNodeAgent extends NodeTaskBase {
   public NodeAgent install() {
     Universe universe = Universe.getOrBadRequest(taskParams().getUniverseUUID());
     NodeDetails node = universe.getNodeOrBadRequest(taskParams().nodeName);
-    ShellProcessContext shellContext =
-        taskParams().sshUser == null
-            ? defaultShellContext
-            : defaultShellContext.toBuilder().sshUser(taskParams().sshUser).build();
+    ShellProcessContext.ShellProcessContextBuilder shellContextBuilder =
+        defaultShellContext.toBuilder();
+    if (taskParams().sshUser != null) {
+      shellContextBuilder.sshUser(taskParams().sshUser);
+    }
+    NodeUniverseContext nodeContext =
+        NodeUniverseContext.of(
+            universe, node, shellContextBuilder.build(), taskParams().userIntent);
+
     Optional<NodeAgent> optional = NodeAgent.maybeGetByIp(node.cloudInfo.private_ip);
     if (optional.isPresent()) {
       NodeAgent nodeAgent = optional.get();
@@ -138,35 +149,41 @@ public class InstallNodeAgent extends NodeTaskBase {
     Path nodeAgentHomePath = Paths.get(taskParams().nodeAgentInstallDir, NodeAgent.NODE_AGENT_DIR);
     // Force update the package on reinstall.
     if (taskParams().reinstall
-        || !doesNodeAgentPackageExist(node, universe, shellContext, nodeAgentHomePath.toString())) {
+        || !doesNodeAgentPackageExist(nodeContext, nodeAgentHomePath.toString())) {
       // Re-download the installer payload on the remote node.
       SetupYNP task = createTask(SetupYNP.class);
       task.initialize(getSetupYNPParams(taskParams()));
       task.run();
     }
+    DeployContext deployContext =
+        DeployContext.builder().certificateUuid(taskParams().certificateUuid).build();
     // Create the node agent record.
-    NodeAgent nodeAgent =
-        createNodeAgent(universe, node, nodeAgentHomePath.toString(), shellContext);
+    NodeAgent nodeAgent = createNodeAgent(nodeContext, nodeAgentHomePath.toString(), deployContext);
     // Get the node agent installer files.
-    InstallerFiles installerFiles =
-        nodeAgentManager.getInstallerFiles(nodeAgent, nodeAgentHomePath, false /* certsOnly */);
+    InstallerFiles installerFiles = nodeAgentManager.getInstallerFiles(nodeAgent, deployContext);
 
     StringBuilder sb = new StringBuilder();
     // Clean up the directories except the release path.
     Set<String> deleteDirs =
         installerFiles.getCreateDirs().stream()
-            .filter(d -> !installerFiles.getPackagePath().startsWith(d))
+            .filter(
+                d ->
+                    installerFiles.getPackagePath() == null
+                        || !installerFiles.getPackagePath().startsWith(d))
             .map(d -> getTopLevelPath(nodeAgentHomePath, d).toString())
             .collect(Collectors.toSet());
     sb.append("rm -rf ").append(String.join(" ", deleteDirs));
     List<String> command = getCommand("/bin/bash", "-c", sb.toString());
     log.info("Deleting stale directories {} for node agent {}", deleteDirs, nodeAgent.getUuid());
-    nodeUniverseManager.runCommand(node, universe, command, shellContext).processErrors();
+    nodeUniverseManager.runCommand(nodeContext, command).processErrors();
 
     // Create the new installation directories.
     Set<String> createDirs =
         installerFiles.getCreateDirs().stream()
-            .filter(dir -> !installerFiles.getPackagePath().startsWith(dir))
+            .filter(
+                dir ->
+                    installerFiles.getPackagePath() == null
+                        || !installerFiles.getPackagePath().startsWith(dir))
             .map(dir -> dir.toString())
             .collect(Collectors.toSet());
     sb.setLength(0);
@@ -174,24 +191,55 @@ public class InstallNodeAgent extends NodeTaskBase {
     sb.append("umask 022 && mkdir -m 777 -p ").append(String.join(" ", createDirs));
     command = getCommand("/bin/bash", "-c", sb.toString());
     log.info("Creating directories {} for node agent {}", createDirs, nodeAgent.getUuid());
-    nodeUniverseManager.runCommand(node, universe, command, shellContext).processErrors();
+    nodeUniverseManager.runCommand(nodeContext, command).processErrors();
 
-    // Copy the files to the already created paths.
+    // Copy the files to the already created paths with the shell context.
     installerFiles.getCopyFileInfos().stream()
         .filter(f -> !f.getTargetPath().equals(installerFiles.getPackagePath()))
         .forEach(
             f -> {
               String filePerm = StringUtils.isBlank(f.getPermission()) ? "755" : f.getPermission();
-              log.info(
-                  "Uploading {} to {} with perm %s on node agent {}",
-                  f.getSourcePath(), f.getTargetPath(), filePerm, nodeAgent.getUuid());
-              nodeUniverseManager.uploadFileToNode(
-                  node,
-                  universe,
-                  f.getSourcePath().toString(),
-                  f.getTargetPath().toString(),
-                  filePerm,
-                  shellContext);
+              if (f.getCopyType() == CopyType.UPLOAD) {
+                log.info(
+                    "Uploading {} to {} with perm {} on node agent {}",
+                    f.getSourcePath(),
+                    f.getTargetPath(),
+                    filePerm,
+                    nodeAgent.getUuid());
+                nodeUniverseManager.uploadFileToNode(
+                    nodeContext,
+                    f.getSourcePath().toString(),
+                    f.getTargetPath().toString(),
+                    filePerm);
+              } else if (f.getCopyType() == CopyType.REMOTE_COPY) {
+                log.info(
+                    "Remote copying file {} to {} on node agent {}",
+                    f.getSourcePath(),
+                    f.getTargetPath(),
+                    nodeAgent);
+                // Copy on the same remote node.
+                List<String> cmd =
+                    ImmutableList.of(
+                        "cp", "-f", f.getSourcePath().toString(), f.getTargetPath().toString());
+                nodeUniverseManager
+                    .runCommand(nodeContext, cmd)
+                    .processErrors(
+                        () ->
+                            String.format(
+                                "Failed to remote copy file %s to %s on node agent %s",
+                                f.getSourcePath(), f.getTargetPath(), nodeAgent));
+                cmd = ImmutableList.of("chmod", filePerm, f.getTargetPath().toString());
+                nodeUniverseManager
+                    .runCommand(nodeContext, cmd)
+                    .processErrors(
+                        () ->
+                            String.format(
+                                "Failed to set permission for file %s on node agent %s",
+                                f.getTargetPath(), nodeAgent));
+              } else {
+                throw new IllegalArgumentException(
+                    "Unknown copy type " + f.getCopyType() + " for file " + f.getSourcePath());
+              }
             });
 
     Path nodeAgentInstallPath = nodeAgentHomePath.getParent();
@@ -199,6 +247,10 @@ public class InstallNodeAgent extends NodeTaskBase {
         nodeAgentHomePath.resolve(Paths.get("bin", NodeAgentManager.NODE_AGENT_INSTALLER_FILE));
 
     sb.setLength(0);
+    // Change ownership of the node agent home directory to the runner user and group.
+    if (taskParams().sudoAccess) {
+      sb.append("chown -R $(id -u):$(id -g) ").append(nodeAgentHomePath).append(" && ");
+    }
     // Restore directory permissions.
     sb.append("chmod 755 ").append(String.join(" ", createDirs));
     // Give executable permission to the installer script.
@@ -216,18 +268,19 @@ public class InstallNodeAgent extends NodeTaskBase {
     if (taskParams().airgap) {
       sb.append(" --airgap");
     }
+    if (config.getBoolean(CommonUtils.FIPS_ENABLED)) {
+      sb.append(" --fips_enabled");
+    }
     command = getCommand("/bin/bash", "-c", sb.toString());
     log.debug("Running node agent installation command: {}", command);
 
     try {
-      nodeUniverseManager
-          .runCommand(node, universe, command, shellContext)
-          .processErrors("Installation failed");
+      nodeUniverseManager.runCommand(nodeContext, command).processErrors("Installation failed");
     } catch (RuntimeException e) {
       nodeAgent.updateLastError(new YBAError(Code.INSTALLATION_ERROR, e.getMessage()));
       throw e;
     }
-    nodeAgent.saveState(State.REGISTERED);
+    nodeAgent.finalizeRegistration(deployContext);
     sb.setLength(0);
     sb.append("systemctl");
     if (!taskParams().sudoAccess) {
@@ -238,9 +291,7 @@ public class InstallNodeAgent extends NodeTaskBase {
     log.debug("Waiting for node agent service to be running");
     log.debug("Running systemd command: {}", command);
     try {
-      nodeUniverseManager
-          .runCommand(node, universe, command, shellContext)
-          .processErrors("Service startup failed");
+      nodeUniverseManager.runCommand(nodeContext, command).processErrors("Service startup failed");
     } catch (Exception e) {
       nodeAgent.updateLastError(new YBAError(Code.SERVICE_START_ERROR, e.getMessage()));
       throw e;

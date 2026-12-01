@@ -13,6 +13,9 @@
 
 #pragma once
 
+#include "yb/common/column_id.h"
+#include "yb/common/value.messages.h"
+
 #include "yb/dockv/dockv_fwd.h"
 #include "yb/dockv/key_bytes.h"
 #include "yb/dockv/packed_row.h"
@@ -41,10 +44,30 @@ struct EncodedDocVectorValue final {
   static EncodedDocVectorValue FromSlice(Slice encoded);
 };
 
+struct EncodedDocVectorMetaValue final {
+  // Optional colocation prefix, always empty for tombstone entries.
+  Slice table_key_prefix;
+
+  // A tuple without colocation prefix or a tombstone marker.
+  Slice ybctid;
+
+  // Optional column id, always invalid for tombstone entries.
+  ColumnId column_id = kInvalidColumnId;
+
+  bool IsTombstone() const {
+    return ybctid.starts_with(ValueEntryTypeAsChar::kTombstone);
+  }
+
+  static Result<EncodedDocVectorMetaValue> Decode(Slice encoded);
+};
+
 class DocVectorValue final : public PackableValue {
  public:
-  DocVectorValue(std::reference_wrapper<const QLValueMsg> value, const vector_index::VectorId& id)
-      : value_(value), id_(id)
+  DocVectorValue(
+      VectorValueFormat format,
+      std::reference_wrapper<const QLValueMsg> value,
+      const vector_index::VectorId& id)
+      : value_(value), id_(id), value_type_prefix_(ValueTypePrefix(format))
   {}
 
   bool IsNull() const override;
@@ -63,17 +86,32 @@ class DocVectorValue final : public PackableValue {
 
   static Slice SanitizeValue(Slice encoded);
 
+  // Returns the value entry type byte that prefixes a V1 vector value of the given format.
+  static char ValueTypePrefix(VectorValueFormat format);
+
   std::string ToString() const override;
 
  private:
+  template <class Buffer>
+  void AppendEncodedVectorValue(Buffer* buffer) const;
+
   template <class Buffer>
   void AppendVectorId(Buffer* buffer) const;
 
   const QLValueMsg& value_;
   vector_index::VectorId id_;
+  char value_type_prefix_;
 };
 
 bool IsNull(const DocVectorValue& v);
+
+// Encodes a raw pgvector binary value into DocDB format for schema missing_value storage.
+// The result has no VectorId suffix (trailing 0 byte).
+Result<QLValuePB> EncodeVectorSchemaMissingValue(
+    const QLValuePB& raw_pgvector_value, VectorValueFormat format);
+
+// Converts a DocDB-encoded vector schema missing_value into the format used by PgTableRow.
+Result<QLValuePB> DecodeVectorSchemaMissingValueForPgRow(const QLValuePB& docdb_missing_value);
 
 KeyBytes DocVectorKey(vector_index::VectorId vector_id);
 std::array<Slice, 3> DocVectorKeyAsParts(Slice id, Slice encoded_write_time);
@@ -90,5 +128,31 @@ std::string DocVectorKeyToString(const vector_index::VectorId& vector_id);
 std::string DocVectorKeyToString(const vector_index::VectorId& vector_id, const DocHybridTime& ht);
 
 Result<std::string> DocVectorMetaKeyToString(Slice input);
+Result<std::string> DocVectorMetaValueToString(Slice value);
+
+// Encodes vector reverse entry value in V1 format (table_key_prefix + ybctid + column_id).
+KeyBytes DocVectorMetaValue(Slice table_key_prefix, Slice ybctid, ColumnId column_id);
+
+// Encodes the payload attached to a vector in the vector index chunks. The first byte holds flags
+// for the fields that follow, in this order:
+//   0x01, always set: ybctid size (varint), ybctid.
+//   0x02: size of the ybctid prefix that identifies the tenant of the vector (varint).
+// The ybctid goes first, so it is extractable whatever fields follow. Older releases read only
+// payloads with the ybctid flag alone, which tenant_prefix_size 0 produces.
+ValueBuffer DocVectorIndexPayload(Slice ybctid, size_t tenant_prefix_size);
+
+struct DocVectorIndexPayloadContent {
+  Slice ybctid;
+  // Prefix of ybctid that identifies the tenant of the vector, empty when it has no tenant.
+  Slice tenant;
+};
+
+// Decodes the payload attached to a vector, see DocVectorIndexPayload.
+Result<DocVectorIndexPayloadContent> DecodeDocVectorIndexPayload(Slice payload);
+
+// Extracts ybctid from the payload attached to a vector, see DocVectorIndexPayload.
+// Ignores the fields after the ybctid, including ones this release does not know.
+Result<Slice> DocVectorIndexPayloadYbctid(Slice payload);
+
 
 } // namespace yb::dockv

@@ -89,7 +89,6 @@
 
 /* YB includes */
 #include "access/sysattr.h"
-#include "access/yb_scan.h"
 #include "catalog/index.h"
 #include "catalog/pg_database.h"
 #include "executor/ybModifyTable.h"
@@ -217,7 +216,8 @@ static void ExecMergeNotMatched(ModifyTableContext *context,
 static void YbPostProcessDml(CmdType cmd_type,
 							 Relation rel,
 							 TupleTableSlot *newslot);
-static void YbInitInsertOnConflictBatchState(YbInsertOnConflictBatchState **state);
+static void YbInitInsertOnConflictBatchState(YbInsertOnConflictBatchState **state,
+											 int batch_size);
 static void YbAddSlotToBatch(ModifyTableContext *context,
 							 ResultRelInfo *resultRelInfo,
 							 TupleTableSlot *planSlot,
@@ -251,6 +251,8 @@ static void YbDropInsertOnConflictReadSlots(YbInsertOnConflictBatchState *state)
 
 static Bitmapset *YbFetchColumnsMarkedForUpdate(ModifyTableContext *context,
 												ResultRelInfo *resultRelInfo);
+static bool ybCanSkipFetchingTargetTuple(ModifyTable *modifyTable,
+										 Relation targetRel);
 
 /*
  * Verify that the tuples to be produced by INSERT match the
@@ -980,7 +982,7 @@ ExecInsert(ModifyTableContext *context,
 						 blockInsertStmt);
 		/* When we've reached the desired batch size, enter flushing mode. */
 		if (mtstate->yb_ioc_state->num_slots ==
-			yb_insert_on_conflict_read_batch_size)
+			mtstate->yb_ioc_batch_size)
 		{
 			returnSlot = YbFlushSlotsFromBatch(context, blockInsertStmt);
 		}
@@ -1280,13 +1282,25 @@ YbExecInsertAct(ModifyTableContext *context,
 
 			if (IsYBRelation(resultRelationDesc))
 			{
-				/*
-				 * YugaByte handles transaction-control internally, so speculative token are not being
-				 * locked and released in this call.
-				 * TODO(Mikhail) Verify the YugaByte transaction support works properly for on-conflict.
-				 */
-				YBCHeapInsert(resultRelInfo, slot, blockInsertStmt, estate,
-							  ONCONFLICT_NONE);
+				if (resultRelInfo->ri_ybUseIocPushdown)
+				{
+					if (!YBCExecuteIocPushdown(resultRelationDesc, slot,
+											   estate, onconflict))
+					{
+						InstrCountTuples2(&mtstate->ps, 1);
+						return NULL;
+					}
+				}
+				else
+				{
+					/*
+					 * YugaByte handles transaction-control internally, so speculative token are not being
+					 * locked and released in this call.
+					 * TODO(Mikhail) Verify the YugaByte transaction support works properly for on-conflict.
+					 */
+					YBCHeapInsert(resultRelInfo, slot, blockInsertStmt, estate,
+								  ONCONFLICT_NONE);
+				}
 
 				/* insert index entries for tuple */
 				recheckIndexes = ExecInsertIndexTuples(resultRelInfo, slot, estate, true, true,
@@ -1351,6 +1365,18 @@ YbExecInsertAct(ModifyTableContext *context,
 			if (IsYBRelation(resultRelationDesc))
 			{
 				MemoryContext oldContext = MemoryContextSwitchTo(GetPerTupleMemoryContext(estate));
+
+				/*
+				 * If this INSERT uses upsert mode, use it for this row only
+				 * when the relation the row goes into is safe for it.  That
+				 * is the target itself, or, for a partitioned target, the
+				 * leaf partition the row was routed to, which can be unsafe
+				 * even when the target is not.
+				 */
+				if (mtstate->yb_use_upsert_mode &&
+					YbCanUseUpsertMode(resultRelInfo,
+									   false /* is_copy_replace */ ))
+					onconflict = ONCONFLICT_YB_REPLACE;
 
 				YBCHeapInsert(resultRelInfo, slot, blockInsertStmt, estate,
 							  onconflict);
@@ -1601,11 +1627,12 @@ ExecDeleteAct(ModifyTableContext *context, ResultRelInfo *resultRelInfo,
 		bool		row_found = YBCExecuteDelete(resultRelationDesc,
 												 context->planSlot,
 												 ((ModifyTable *) context->mtstate->ps.plan)->ybReturningColumns,
-												 context->mtstate->yb_fetch_target_tuple,
+												 !context->mtstate->yb_skip_fetch_target_tuple,
 												 (estate->yb_es_is_single_row_modify_txn ?
 												  YB_SINGLE_SHARD_TRANSACTION :
 												  YB_TRANSACTIONAL),
 												 changingPart,
+												 false /* persist_missing_row */ ,
 												 estate);
 
 		/*
@@ -1651,7 +1678,8 @@ ExecDeleteEpilogue(ModifyTableContext *context, ResultRelInfo *resultRelInfo,
 		Datum		ybctid = YBCGetYBTupleIdFromSlot(context->planSlot);
 
 		/* Delete index entries of the old tuple */
-		ExecDeleteIndexTuples(resultRelInfo, ybctid, oldtuple, estate);
+		ExecDeleteIndexTuples(resultRelInfo, ybctid, oldtuple,
+							  false /* persist_missing_row */ , estate);
 	}
 
 	/*
@@ -2340,7 +2368,7 @@ lreplace:
 	 *    (b) the WHERE clause of the query uniquely identifies the row
 	 */
 	partition_constraint_failed =
-		context->mtstate->yb_fetch_target_tuple && /* YB */
+		!context->mtstate->yb_skip_fetch_target_tuple &&
 		resultRelationDesc->rd_rel->relispartition &&
 		!ExecPartitionCheck(resultRelInfo, slot, estate, false);
 
@@ -2544,7 +2572,7 @@ lreplace:
 		else
 			row_found = YBCExecuteUpdate(resultRelInfo, context->planSlot, slot,
 										 oldtuple, estate, plan,
-										 context->mtstate->yb_fetch_target_tuple,
+										 !context->mtstate->yb_skip_fetch_target_tuple,
 										 (estate->yb_es_is_single_row_modify_txn ?
 										  YB_SINGLE_SHARD_TRANSACTION :
 										  YB_TRANSACTIONAL),
@@ -2611,7 +2639,7 @@ ExecUpdateEpilogue(ModifyTableContext *context, UpdateContext *updateCxt,
 		if ((YBCRelInfoHasSecondaryIndices(resultRelInfo) ||
 			 (resultRelInfo->ri_ybIocBatchingPossible &&
 			  mtstate->yb_ioc_state)) &&
-			mtstate->yb_fetch_target_tuple)
+			!mtstate->yb_skip_fetch_target_tuple)
 		{
 			recheckIndexes = YbExecUpdateIndexTuples(resultRelInfo, slot,
 													 YBCGetYBTupleIdFromSlot(context->planSlot),
@@ -2631,6 +2659,19 @@ ExecUpdateEpilogue(ModifyTableContext *context, UpdateContext *updateCxt,
 												   NULL, NIL);
 	}
 
+	/*
+	 * YB: Skip the AFTER ROW UPDATE trigger call when the planner has
+	 * determined that no row triggers apply (single-row UPDATE fast-path):
+	 * in that mode the old tuple is not fetched, so calling into
+	 * ExecARUpdateTriggers would crash inside the RI checks.
+	 *
+	 * ExecARUpdateTriggers is also the codepath that copies each affected row
+	 * into mt_transition_capture's tuplestore for AFTER STATEMENT triggers
+	 * with REFERENCING OLD/NEW TABLE.  This matters in the inheritance/
+	 * partition case: a child relation may have no triggers of its own, but
+	 * its rows still need to be aggregated into the query target's transition
+	 * table, so we must take this branch for the child too.
+	 */
 	if (!((ModifyTable *) mtstate->ps.plan)->no_row_trigger)
 	{
 		/* AFTER ROW UPDATE Triggers */
@@ -2638,9 +2679,9 @@ ExecUpdateEpilogue(ModifyTableContext *context, UpdateContext *updateCxt,
 							 NULL, NULL,
 							 tupleid, oldtuple, slot,
 							 recheckIndexes,
-							 (mtstate->operation == CMD_INSERT ?
-							  mtstate->mt_oc_transition_capture :
-							  mtstate->mt_transition_capture),
+							 mtstate->operation == CMD_INSERT ?
+							 mtstate->mt_oc_transition_capture :
+							 mtstate->mt_transition_capture,
 							 false);
 	}
 
@@ -4279,7 +4320,13 @@ ExecModifyTable(PlanState *pstate)
 
 	Relation	relation = resultRelInfo->ri_RelationDesc;
 
-	YbcPgStatement blockInsertStmt = (IsYBRelation(relation) && operation == CMD_INSERT)
+	/*
+	 * YB: IOC pushdown must execute synchronously to determine whether DocDB
+	 * inserted or skipped the row, so it cannot use the buffered insert block.
+	 */
+	YbcPgStatement blockInsertStmt = (IsYBRelation(relation) &&
+									  operation == CMD_INSERT &&
+									  !resultRelInfo->ri_ybUseIocPushdown)
 		? YbNewInsertBlock(relation,
 						   estate->yb_es_is_single_row_modify_txn
 							   ? YB_SINGLE_SHARD_TRANSACTION : YB_TRANSACTIONAL)
@@ -4416,6 +4463,9 @@ ExecModifyTable(PlanState *pstate)
 
 		Relation	relation = resultRelInfo->ri_RelationDesc;
 
+		/* YB: the flag is never set for a non-YB relation */
+		Assert(!node->yb_skip_fetch_target_tuple || IsYBRelation(relation));
+
 		/*
 		 * For UPDATE/DELETE/MERGE, fetch the row identity info for the tuple
 		 * to be updated/deleted/merged.  For a heap relation, that's a TID;
@@ -4425,7 +4475,7 @@ ExecModifyTable(PlanState *pstate)
 		 */
 		if ((operation == CMD_UPDATE || operation == CMD_DELETE ||
 			 operation == CMD_MERGE) &&
-			(!IsYBRelation(relation) || node->yb_fetch_target_tuple))
+			!node->yb_skip_fetch_target_tuple)
 		{
 			char		relkind;
 			Datum		datum;
@@ -4559,7 +4609,7 @@ ExecModifyTable(PlanState *pstate)
 			case CMD_UPDATE:
 				tuplock = false;
 
-				if (!IsYBRelation(relation) || node->yb_fetch_target_tuple)
+				if (!node->yb_skip_fetch_target_tuple)
 				{
 					/* Initialize projection info if first time for this table */
 					if (unlikely(!resultRelInfo->ri_projectNewInfoValid))
@@ -4765,8 +4815,6 @@ ExecInitModifyTable(ModifyTable *node, EState *estate, int eflags)
 	mtstate->mt_merge_updated = 0;
 	mtstate->mt_merge_deleted = 0;
 
-	mtstate->yb_fetch_target_tuple = !YbCanSkipFetchingTargetTupleForModifyTable(node);
-
 	/*----------
 	 * Resolve the target relation. This is the same as:
 	 *
@@ -4795,6 +4843,10 @@ ExecInitModifyTable(ModifyTable *node, EState *estate, int eflags)
 							   linitial_int(node->resultRelations));
 	}
 
+	mtstate->yb_skip_fetch_target_tuple =
+		ybCanSkipFetchingTargetTuple(node,
+									 mtstate->rootResultRelInfo->ri_RelationDesc);
+
 	/*
 	 * YB: Check if the planner has passed down any optimization info for
 	 * UPDATEs. There are two scenarios where this may be NULL:
@@ -4812,34 +4864,22 @@ ExecInitModifyTable(ModifyTable *node, EState *estate, int eflags)
 
 	/*
 	 * YB: If the user requested upsert mode via the yb_enable_upsert_mode
-	 * GUC for a plain INSERT, either promote the plan's onConflictAction to
-	 * ONCONFLICT_YB_REPLACE (so the per-row insert path enables DocDB upsert
-	 * mode like COPY REPLACE) or, if the target relation is unsafe (has
+	 * GUC for a plain INSERT, the per-row insert path enables DocDB upsert
+	 * mode like COPY REPLACE, unless the target relation is unsafe (has
 	 * secondary indexes, triggers, or rewrite rules / foreign key
-	 * constraints), leave onConflictAction alone and emit a WARNING so the
-	 * statement silently falls back to a normal insert. COPY has its own
+	 * constraints): then YbCanUseUpsertMode emits a WARNING and the statement
+	 * falls back to a normal insert.  A partitioned target is checked here,
+	 * and each partition again on its first row in YbExecInsertAct.  The
+	 * decision is kept in mtstate, not written into the plan, because a
+	 * cached plan is reused after the setting changes.  COPY has its own
 	 * equivalent handling before the row loop in copyfrom.c.
 	 */
-	if (operation == CMD_INSERT &&
-		yb_enable_upsert_mode &&
-		node->onConflictAction == ONCONFLICT_NONE)
-	{
-		if (YBIsUpsertUnsafeOnRel(mtstate->resultRelInfo[0].ri_RelationDesc))
-		{
-			const char *relname =
-				RelationGetRelationName(mtstate->resultRelInfo[0].ri_RelationDesc);
-
-			ereport(WARNING,
-					(errmsg("upsert mode disabled for table \"%s\" "
-							"because it has secondary indexes, "
-							"triggers, or foreign key constraints",
-							relname),
-					 errhint("Consider using INSERT ... ON CONFLICT "
-							 "for true upsert semantics instead.")));
-		}
-		else
-			node->onConflictAction = ONCONFLICT_YB_REPLACE;
-	}
+	mtstate->yb_use_upsert_mode =
+		(operation == CMD_INSERT &&
+		 yb_enable_upsert_mode &&
+		 node->onConflictAction == ONCONFLICT_NONE &&
+		 YbCanUseUpsertMode(mtstate->resultRelInfo,
+							false /* is_copy_replace */ ));
 
 	/* set up epqstate with dummy subplan data for the moment */
 	EvalPlanQualInitExt(&mtstate->mt_epqstate, estate, NULL, NIL,
@@ -4934,7 +4974,7 @@ ExecInitModifyTable(ModifyTable *node, EState *estate, int eflags)
 				/* YB note: MERGE command not supported yet. */
 				Assert(operation != CMD_MERGE);
 
-				if (mtstate->yb_fetch_target_tuple)
+				if (!mtstate->yb_skip_fetch_target_tuple)
 				{
 					resultRelInfo->ri_RowIdAttNo =
 						ExecFindJunkAttributeInTlist(subplan->targetlist, "ybctid");
@@ -4948,16 +4988,46 @@ ExecInitModifyTable(ModifyTable *node, EState *estate, int eflags)
 					 * but attnum passed down from the planner is invalid.
 					 * So, check if the partition requires the "wholerow" before
 					 * extracting the attnum.
-					 * TODO: Skip fetching the target tuples altogether for such
-					 * partitions.
+					 *
+					 * Pass rootResultRelInfo's relation -- the table named in
+					 * the SQL statement (e.g. B for `DELETE FROM B` in an
+					 * A->B->C->D hierarchy) -- so YbWholeRowAttrRequired() can
+					 * account for an AFTER DELETE transition-table trigger on
+					 * it.  No intermediate parents (A, C above) are checked
+					 * because PG only fires statement-level triggers on the
+					 * relation explicitly named in the query.
+					 * TODO: Skip fetching the target tuples altogether for
+					 * partitions that don't need them.
 					 */
 					if (YbWholeRowAttrRequired(resultRelInfo->ri_RelationDesc,
+											   mtstate->rootResultRelInfo->ri_RelationDesc,
 											   operation))
 					{
 						resultRelInfo->ri_YbWholeRowAttNo =
 							ExecFindJunkAttributeInTlist(subplan->targetlist, "wholerow");
 						if (!AttributeNumberIsValid(resultRelInfo->ri_YbWholeRowAttNo))
-							elog(ERROR, "could not find junk wholerow column");
+							/*
+							 * YB: If we need a wholerow attribute but it's not present in the plan,
+							 * it means the plan was generated with an older PG catalog version
+							 * (e.g., before an index was added concurrently) but the executor sees
+							 * the newer catalog. Throw a retryable error.
+							 *
+							 * Note on terminology: Strictly speaking, this is a PG catalog version
+							 * mismatch, not a DocDB table schema version mismatch. However, we intentionally
+							 * use the error message "schema version mismatch" alongside
+							 * ERRCODE_T_R_SERIALIZATION_FAILURE. This explicitly escapes the internal
+							 * backend retry loop (which cannot properly re-plan prepared statements for this
+							 * error), forces a transaction abort, and is already recognized as a benign,
+							 * retryable concurrency error by client-side retry logic and our test frameworks.
+							 * Before the client retries, background catalog propagation or object lock release
+							 * (when enabled) will pull the new catalog and invalidate the stale plan cache.
+							 */
+							ereport(ERROR,
+									(errcode(ERRCODE_T_R_SERIALIZATION_FAILURE),
+									 errmsg("schema version mismatch"),
+									 errdetail("Could not find junk wholerow column. "
+											   "This can happen if a concurrent DDL operation "
+											   "added an index after this query was planned.")));
 					}
 				}
 			}
@@ -5261,9 +5331,11 @@ ExecInitModifyTable(ModifyTable *node, EState *estate, int eflags)
 	 * We only do this for INSERT, so that for UPDATE/DELETE the batch size
 	 * remains set to 0.
 	 *
-	 * YB: also handle YB insert on conflict read batching.
-	 * YB: also mark the YB-backed relation as applicable for index-only scans
-	 * for the DO NOTHING clause. Currently, the DO UPDATE clause is not supported.
+	 * YB: for INSERT ON CONFLICT, either push conflict resolution to DocDB or
+	 * use the PG-side conflict check. Pushdown does not use read batching or
+	 * index-only conflict reads. On the PG-side path, these optimizations are
+	 * enabled independently. Index-only conflict reads currently support only
+	 * the DO NOTHING clause. See YbInitIocStrategy.
 	 * Non-YB-backed relations are not applicable for this optimization:
 	 * - Index scans in PG relations use a dirty snapshot to perform lockless
 	 *   conflict checks on the arbiter index. Further, transaction visibility
@@ -5291,11 +5363,9 @@ ExecInitModifyTable(ModifyTable *node, EState *estate, int eflags)
 		else
 			resultRelInfo->ri_BatchSize = 1;
 
-		if (YbIsInsertOnConflictReadBatchingPossible(resultRelInfo))
-			resultRelInfo->ri_ybIocBatchingPossible = true;
-
-		if (IsYBRelation(rel) && node->onConflictAction == ONCONFLICT_NOTHING)
-			resultRelInfo->ri_ybUseIndexOnlyScanForIocRead = true;
+		/* YB: see ModifyTableState.yb_ioc_batch_size. */
+		mtstate->yb_ioc_batch_size = yb_insert_on_conflict_read_batch_size;
+		YbInitIocStrategy(resultRelInfo, node, mtstate->yb_ioc_batch_size);
 	}
 
 	/*
@@ -5421,13 +5491,13 @@ YbPostProcessDml(CmdType cmd_type,
 }
 
 static void
-YbInitInsertOnConflictBatchState(YbInsertOnConflictBatchState **state)
+YbInitInsertOnConflictBatchState(YbInsertOnConflictBatchState **state,
+								 int batch_size)
 {
+	Assert(batch_size > 0);
 	*state = palloc0(sizeof(YbInsertOnConflictBatchState));
-	(*state)->slots = palloc(sizeof(TupleTableSlot *) *
-							 yb_insert_on_conflict_read_batch_size);
-	(*state)->planSlots = palloc(sizeof(TupleTableSlot *) *
-								 yb_insert_on_conflict_read_batch_size);
+	(*state)->slots = palloc(sizeof(TupleTableSlot *) * batch_size);
+	(*state)->planSlots = palloc(sizeof(TupleTableSlot *) * batch_size);
 }
 
 static void
@@ -5505,7 +5575,8 @@ YbAddSlotToBatch(ModifyTableContext *context,
 
 	Assert(resultRelInfo->ri_ybIocBatchingPossible);
 	if (!context->mtstate->yb_ioc_state)
-		YbInitInsertOnConflictBatchState(&context->mtstate->yb_ioc_state);
+		YbInitInsertOnConflictBatchState(&context->mtstate->yb_ioc_state,
+										 context->mtstate->yb_ioc_batch_size);
 	YbInsertOnConflictBatchState *state = context->mtstate->yb_ioc_state;
 
 	/*
@@ -5520,6 +5591,8 @@ YbAddSlotToBatch(ModifyTableContext *context,
 	TupleDesc	tdesc = CreateTupleDescCopy(slot->tts_tupleDescriptor);
 	TupleDesc	plan_tdesc = CreateTupleDescCopy(planSlot->tts_tupleDescriptor);
 	int			slot_idx = state->num_slots;
+
+	Assert(slot_idx < context->mtstate->yb_ioc_batch_size);
 
 	state->slots[slot_idx] = MakeSingleTupleTableSlot(tdesc, slot->tts_ops);
 	/*
@@ -5610,6 +5683,21 @@ YbFlushSlotsFromBatch(ModifyTableContext *context,
 			/* ExecModifyTable sets these each iteration */
 			context->planSlot = planSlot;
 			EvalPlanQualSetSlot(&mtstate->mt_epqstate, context->planSlot);
+
+			/*
+			 * YB: For partitioned inserts with AFTER STATEMENT triggers using
+			 * REFERENCING NEW TABLE, ExecPrepareTupleRouting stashed a slot
+			 * pointer in mt_transition_capture->tcs_original_insert_tuple
+			 * when the row was originally routed.  By now that pointer is
+			 * stale -- the input plan has moved on (and may be exhausted),
+			 * so the pointed-to slot's contents have been overwritten or
+			 * cleared.  Re-point it at the deep-copied root-format planSlot
+			 * we kept for this batched row so TransitionTableAddTuple
+			 * captures the right tuple.
+			 */
+			if (mtstate->mt_transition_capture != NULL)
+				mtstate->mt_transition_capture->tcs_original_insert_tuple =
+					planSlot;
 
 			ExprContext *econtext;
 			TupleTableSlot *save_scantuple;
@@ -5716,6 +5804,15 @@ YbExecCheckIndexConstraints(EState *estate,
 
 	numIndices = resultRelInfo->ri_NumIndices;
 	arbiterIndexes = resultRelInfo->ri_onConflictArbiterIndexes;
+
+	/*
+	 * DocDB resolves the conflict as part of the insert.  Report no conflict
+	 * here so execution reaches the pushed-down write that returns the outcome.
+	 */
+	if (resultRelInfo->ri_ybUseIocPushdown)
+	{
+		return true;
+	}
 
 	if (!(resultRelInfo->ri_ybIocBatchingPossible && yb_ioc_state))
 		return ExecCheckIndexConstraints(resultRelInfo, slot, estate,
@@ -5907,4 +6004,43 @@ YbFetchColumnsMarkedForUpdate(ModifyTableContext *context,
 
 	bms_free(cols_marked_for_update);
 	return partition_cols;
+}
+
+/*
+ * YB: Returns true if this ModifyTable can be executed by a single RPC,
+ * without an initial table scan fetching a target tuple.
+ *
+ * Right now, this is true iff:
+ *  - the target relation is a YB relation.
+ *  - it is UPDATE or DELETE command.
+ *  - source data is a Result node (meaning we are skipping scan and thus
+ *    are single row).
+ *
+ * Transition-table capture does not need to be checked here: the single-row
+ * UPDATE/DELETE path in createplan.c is not taken when the target leaf
+ * (has_applicable_triggers()) or the relation named in the query
+ * (yb_target_has_transition_tables()) has an AFTER UPDATE/DELETE trigger
+ * with REFERENCING OLD/NEW TABLE.  So a Result outer plan implies no
+ * transition_capture.
+ */
+static bool
+ybCanSkipFetchingTargetTuple(ModifyTable *modifyTable, Relation targetRel)
+{
+	if (!IsYBRelation(targetRel))
+		return false;
+
+	/* Support UPDATE and DELETE. */
+	if (modifyTable->operation != CMD_UPDATE &&
+		modifyTable->operation != CMD_DELETE)
+		return false;
+
+	/*
+	 * Verify the single data source is a Result node and does not have outer plan.
+	 * Note that Result node never has inner plan.
+	 */
+	if (!IsA(outerPlan(&modifyTable->plan), Result) ||
+		outerPlan(outerPlan(&modifyTable->plan)))
+		return false;
+
+	return true;
 }

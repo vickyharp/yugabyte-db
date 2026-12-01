@@ -19,7 +19,6 @@ import com.yugabyte.yw.common.NodeManager;
 import com.yugabyte.yw.common.RecoverableException;
 import com.yugabyte.yw.common.ShellResponse;
 import com.yugabyte.yw.common.utils.CapacityReservationUtil;
-import com.yugabyte.yw.forms.UniverseDefinitionTaskParams;
 import com.yugabyte.yw.models.Provider;
 import com.yugabyte.yw.models.TaskInfo;
 import com.yugabyte.yw.models.Universe;
@@ -27,7 +26,6 @@ import com.yugabyte.yw.models.Universe.UniverseUpdater;
 import com.yugabyte.yw.models.helpers.NodeDetails;
 import com.yugabyte.yw.models.helpers.NodeDetails.NodeState;
 import com.yugabyte.yw.models.helpers.NodeStatus;
-import java.util.UUID;
 import javax.inject.Inject;
 import lombok.Getter;
 import lombok.Setter;
@@ -59,7 +57,6 @@ public class AnsibleCreateServer extends NodeTaskBase {
     // instance profile instead of an access key id and secret
     public String ipArnString;
     @Getter @Setter private String machineImage;
-    public UUID imageBundleUUID;
     public String capacityReservation;
   }
 
@@ -80,55 +77,60 @@ public class AnsibleCreateServer extends NodeTaskBase {
     if (skipProvision) {
       log.info("Skipping ansible creation.");
     } else if (instanceExists(taskParams())) {
+      // Reached for onprem, where the node is pre-existing hardware, and also on a public cloud
+      // when onFailure hard rebooted the instance after a recoverable error and retried this
+      // subtask - the destroy that precedes creation does not re-run within a subtask retry. So
+      // this cannot be enforced as an onprem-only path.
       log.info("Waiting for SSH to succeed on existing instance {}", taskParams().nodeName);
       getNodeManager()
           .nodeCommand(NodeManager.NodeCommandType.Wait_For_Connection, taskParams())
           .processErrors();
       setNodeStatus(NodeStatus.builder().nodeState(NodeState.InstanceCreated).build());
     } else {
-      Universe universe = Universe.getOrBadRequest(taskParams().getUniverseUUID());
-      NodeDetails nodeDetails = universe.getNode(taskParams().nodeName);
-      UniverseDefinitionTaskParams.Cluster cluster = universe.getCluster(nodeDetails.placementUuid);
-      Provider provider = Provider.getOrBadRequest(UUID.fromString(cluster.userIntent.provider));
       taskParams().capacityReservation =
-          CapacityReservationUtil.getReservationIfPresent(
-              getTaskCache(), provider, taskParams().nodeName);
+          CapacityReservationUtil.getReservationIfPresent(getTaskCache(), p, taskParams().nodeName);
       // Execute the ansible command to create the node.
       // It waits for SSH connection to work.
       ShellResponse response =
           getNodeManager()
               .nodeCommand(NodeManager.NodeCommandType.Create, taskParams())
               .processErrors();
-      setNodeStatus(NodeStatus.builder().nodeState(NodeState.InstanceCreated).build());
       if (p.getCode().equals(CloudType.azu.name())) {
-        // Parse into a json object.
-        JsonNode jsonNodeTmp = Json.parse(response.message);
-        if (jsonNodeTmp.isArray()) {
-          jsonNodeTmp = jsonNodeTmp.get(0);
-        }
-        final JsonNode jsonNode = jsonNodeTmp;
-        String nodeName = taskParams().nodeName;
-
-        // Update the node details and persist into the DB.
-        UniverseUpdater updater =
-            new UniverseUpdater() {
-              @Override
-              public void run(Universe universe) {
-                // Get the details of the node to be updated.
-                NodeDetails node = universe.getNode(nodeName);
-                JsonNode lunIndexesJson = jsonNode.get("lun_indexes");
-                if (lunIndexesJson != null && lunIndexesJson.isArray()) {
-                  node.cloudInfo.lun_indexes = new Integer[lunIndexesJson.size()];
-                  for (int i = 0; i < lunIndexesJson.size(); i++) {
-                    node.cloudInfo.lun_indexes[i] = lunIndexesJson.get(i).asInt();
-                  }
-                }
-              }
-            };
-        // Save the updated universe object.
-        saveUniverseDetails(updater);
+        persistLunIndexes(response);
       }
+      setNodeStatus(NodeStatus.builder().nodeState(NodeState.InstanceCreated).build());
     }
+  }
+
+  /**
+   * Persists the LUN indexes reported by the Azure create call. Must happen before the node moves
+   * to InstanceCreated: createCreateServerTasks only runs on nodes in Adding state, so a YBA
+   * restart in between would leave the node with no LUN indexes and no subtask that recomputes
+   * them, and the YNP mount module would then have nothing to mount.
+   */
+  private void persistLunIndexes(ShellResponse response) {
+    JsonNode jsonNodeTmp = Json.parse(response.message);
+    if (jsonNodeTmp.isArray()) {
+      jsonNodeTmp = jsonNodeTmp.get(0);
+    }
+    final JsonNode jsonNode = jsonNodeTmp;
+    String nodeName = taskParams().nodeName;
+
+    UniverseUpdater updater =
+        new UniverseUpdater() {
+          @Override
+          public void run(Universe universe) {
+            NodeDetails node = universe.getNode(nodeName);
+            JsonNode lunIndexesJson = jsonNode.get("lun_indexes");
+            if (lunIndexesJson != null && lunIndexesJson.isArray()) {
+              node.cloudInfo.lun_indexes = new Integer[lunIndexesJson.size()];
+              for (int i = 0; i < lunIndexesJson.size(); i++) {
+                node.cloudInfo.lun_indexes[i] = lunIndexesJson.get(i).asInt();
+              }
+            }
+          }
+        };
+    saveUniverseDetails(updater);
   }
 
   @Override
@@ -157,6 +159,7 @@ public class AnsibleCreateServer extends NodeTaskBase {
         destroyParams.deleteNode = false;
         destroyParams.deleteRootVolumes = true;
         destroyParams.instanceType = params.instanceType;
+        destroyParams.userIntent = params.userIntent;
         destroyParams.skipUpdateNodeState = true;
         AnsibleDestroyServer task = createTask(AnsibleDestroyServer.class);
         task.initialize(destroyParams);

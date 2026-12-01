@@ -22,6 +22,8 @@
 #include "yb/gutil/port.h"
 
 #include "yb/util/debug/leakcheck_disabler.h"
+#include "yb/util/dist_trace.h"
+#include "yb/util/enums.h"
 #include "yb/util/metrics.h"
 #include "yb/util/lockfree.h"
 #include "yb/util/scope_exit.h"
@@ -54,6 +56,16 @@ class ThreadPoolTask {
     run_token_ = std::move(run_token);
   }
 
+  // Trace context captured at Enqueue (on the submitting thread, where it is still live) and
+  // re-activated around Run() on the worker thread.
+  const std::optional<dist_trace::trace::SpanContext>& trace_parent() const {
+    return trace_parent_;
+  }
+
+  virtual void set_trace_parent(std::optional<dist_trace::trace::SpanContext> trace_parent) {
+    trace_parent_ = std::move(trace_parent);
+  }
+
   void set_submit_time(MonoTime value) {
     submit_time_ = value;
   }
@@ -81,6 +93,7 @@ class ThreadPoolTask {
   // the task completion.
   ThreadPoolTask* next_ = nullptr;
   std::optional<std::weak_ptr<void>> run_token_;
+  std::optional<dist_trace::trace::SpanContext> trace_parent_;
   MonoTime submit_time_;
   [[maybe_unused]] Cgroup* task_cgroup_ = nullptr;
 };
@@ -120,6 +133,31 @@ FunctorThreadPoolTask<F, TaskBase>* MakeFunctorThreadPoolTask(F&& f) {
   return new FunctorThreadPoolTask<F, TaskBase>(std::move(f));
 }
 
+// Calls f(Status::OK()) in the pool. If the pool rejects or drops the task, calls f with the pool's
+// failure status on the thread that reports it, so f always runs exactly once.
+template <class F>
+class FallbackToThisThreadTask : public ThreadPoolTask {
+ public:
+  explicit FallbackToThisThreadTask(F f) : f_(std::move(f)) {}
+
+  void Run() override { f_(Status::OK()); }
+
+  void Done(const Status& status) override {
+    if (!status.ok()) {
+      f_(status);
+    }
+    delete this;
+  }
+
+ private:
+  F f_;
+};
+
+template <class F>
+FallbackToThisThreadTask<std::decay_t<F>>* MakeFallbackToThisThreadTask(F&& f) {
+  return new FallbackToThisThreadTask<std::decay_t<F>>(std::forward<F>(f));
+}
+
 MonoDelta DefaultIdleTimeout();
 
 // Interesting thread pool metrics. Can be applied to the entire pool (see
@@ -135,19 +173,29 @@ struct ThreadPoolMetrics {
   scoped_refptr<EventStats> run_time_us_stats;
 };
 
+// Which parked worker Enqueue wakes for a task. kLifo wakes the most recently parked worker,
+// keeping a small hot set of threads so that idle ones are reclaimed. kFifo wakes the one parked
+// longest, rotating through all parked workers. kMixed wakes in FIFO order but holds back up to 16
+// of the longest parked workers, waking them last, so that idle ones are reclaimed.
+YB_DEFINE_ENUM(WorkerWakeOrder, (kLifo)(kFifo)(kMixed));
+
+// Value of --thread_pool_worker_wake_order, the default for pools that do not set one.
+WorkerWakeOrder DefaultWorkerWakeOrder();
+
 struct ThreadPoolOptions {
   std::string name;
 
   size_t max_workers;
   size_t min_workers = 0;
   MonoDelta idle_timeout = DefaultIdleTimeout();
+  WorkerWakeOrder wake_order = DefaultWorkerWakeOrder();
 
   Cgroup* cgroup = nullptr;
 
   ThreadPoolMetrics metrics = {};
 
   std::string ToString() const {
-    return YB_STRUCT_TO_STRING(name, max_workers, min_workers, idle_timeout);
+    return YB_STRUCT_TO_STRING(name, max_workers, min_workers, idle_timeout, wake_order);
   }
 
   static constexpr auto kUnlimitedWorkers = std::numeric_limits<decltype(max_workers)>::max();
@@ -211,11 +259,24 @@ class YBThreadPool : public TaskRecipient<ThreadPoolTask> {
 
   void Shutdown();
 
+  // Returns true once Shutdown() has been initiated. From that point on, Enqueue() is
+  // guaranteed to return false. Note that Enqueue() can also return false for a non-closing
+  // reason if max_workers == kUnlimitedWorkersWithoutQueue and worker-thread creation fails;
+  // in any other configuration "Enqueue returned false" and "IsClosing()" are equivalent.
+  bool IsClosing() const;
+
   bool Owns(Thread* thread);
   bool OwnsThisThread();
   bool BusyWait(MonoTime deadline);
 
   size_t NumWorkers() const;
+
+  // Returns the cumulative number of worker threads ever created by this pool. Unlike NumWorkers(),
+  // this counter only grows, so it reflects how many new threads were spawned rather than how many
+  // are currently alive. Useful for verifying that the pool reuses threads instead of spawning a
+  // fresh one per task.
+  size_t TEST_NumWorkersCreated() const;
+
   bool Idle() const;
 
 #ifdef __linux__
@@ -242,6 +303,13 @@ class ThreadSubPoolBase {
   // Shut down the strand and wait for running tasks to finish. Concurrent calls to this function
   // are OK, and each of them will wait for all tasks.
   void Shutdown();
+
+  // Returns true if either this sub-pool / strand or the underlying YBThreadPool is shutting
+  // down. From that point on, Enqueue() is guaranteed to return false. This is the
+  // sub-pool-level analogue of YBThreadPool::IsClosing().
+  bool IsClosing() const {
+    return Closing() || thread_pool_.IsClosing();
+  }
 
  protected:
   static constexpr size_t kStopMark = 1ULL << 48;

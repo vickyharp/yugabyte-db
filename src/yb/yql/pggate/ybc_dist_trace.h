@@ -11,7 +11,11 @@
 // under the License.
 //
 
-#pragma once
+// YB: include guard instead of pragma once: this header is installed into
+// the PostgreSQL server include directory, and pragma once does not
+// deduplicate identical copies of a header visible via two paths.
+#ifndef YB_YQL_PGGATE_YBC_DIST_TRACE_H
+#define YB_YQL_PGGATE_YBC_DIST_TRACE_H
 
 #include "yb/yql/pggate/ybc_pg_typedefs.h"
 
@@ -56,22 +60,34 @@ extern "C" {
   } while (0)
 
 bool YBCIsOtelScopeStackEmpty();
-void YBCInitDistTrace(int64_t process_pid, const char* node_uuid);
-void YBCCleanupDistTrace();
+void YBCInitDistTrace(const char* node_uuid);
+void YBCShutdownDistTrace();
 bool YBCIsDistTraceEnabled();
 bool YBCIsDistTraceActive();
 bool YBCIsTraceParentValidAndRemote(const char* traceparent);
 YbcOtelSpanContext YBCGetValidSpanContext(const char* traceparent);
 void YBCDestroySpanContext(YbcOtelSpanContext span_context);
+YbcOtelSpanContext YBCCopySpanContext(YbcOtelSpanContext span_context);
+bool YBCIsSpanContextSampled(YbcOtelSpanContext span_context);
 void YBCDistTraceStartRootSpan(
-    const char* query_string, YbcOtelSpanContext span_ctx, YbcPgOid db_oid, YbcPgOid user_id);
+    const char* query_string, YbcOtelSpanContext parent_span_ctx, YbcPgOid db_oid,
+    YbcPgOid user_id);
 void YBCDistTraceStartSpan(const char* op_name);
 void YBCDistTraceSetCurrSpanAttrUint64(const char* key, uint64_t value);
 void YBCDistTraceSetCurrSpanAttrStr(const char* key, const char* value);
 void YBCDistTraceEndSpan();
 bool YBCDistTraceIsRootSpan();
 void YBCDistTraceClearStack();
+bool YBCDistTraceClaimSampleDraw();
+
+YbcOtelNodeSpan YBCDistTraceCreateNodeSpan(const char* op_name);
+void YBCDistTraceNodeSpanPushScope(YbcOtelNodeSpan node_span);
+void YBCDistTraceNodeSpanPopScope(YbcOtelNodeSpan node_span);
+void YBCDistTraceEndNodeSpan(YbcOtelNodeSpan node_span);
+void YBCDistTraceEndNodeSpanOnError(YbcOtelNodeSpan node_span);
 
 #ifdef __cplusplus
 }  // extern "C"
 #endif
+
+#endif  // YB_YQL_PGGATE_YBC_DIST_TRACE_H

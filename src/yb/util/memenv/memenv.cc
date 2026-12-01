@@ -27,10 +27,10 @@
 #include <string>
 #include <vector>
 
+#include "yb/util/format.h"
 #include "yb/util/logging.h"
 
 #include "yb/gutil/map-util.h"
-#include "yb/gutil/stringprintf.h"
 #include "yb/gutil/strings/strip.h"
 #include "yb/gutil/walltime.h"
 #include "yb/util/env.h"
@@ -47,7 +47,6 @@ namespace {
 
 using std::string;
 using std::vector;
-using strings::Substitute;
 
 class RandomAccessFileImpl : public RandomAccessFile {
  public:
@@ -78,50 +77,6 @@ class RandomAccessFileImpl : public RandomAccessFile {
     // The InMemoryFileState is actually shared between multiple files, but the double
     // counting doesn't matter much since MemEnv is only used in tests.
     return malloc_usable_size(this) + file_->memory_footprint();
-  }
-
- private:
-  const std::shared_ptr<InMemoryFileState> file_;
-};
-
-class WritableFileImpl : public WritableFile {
- public:
-  explicit WritableFileImpl(const std::shared_ptr<InMemoryFileState>& file)
-    : file_(file) {
-  }
-
-  ~WritableFileImpl() {
-  }
-
-  Status PreAllocate(uint64_t size) override {
-    return file_->PreAllocate(size);
-  }
-
-  Status Append(const Slice& data) override {
-    return file_->Append(data);
-  }
-
-  // This is a dummy implementation that simply serially appends all
-  // slices using regular I/O.
-  Status AppendSlices(const Slice* slices, size_t num) override {
-    for (const auto* end = slices + num; slices != end; ++slices) {
-      RETURN_NOT_OK(file_->Append(*slices));
-    }
-    return Status::OK();
-  }
-
-  Status Close() override { return Status::OK(); }
-
-  Status Flush(FlushMode mode) override { return Status::OK(); }
-
-  Status Sync() override { return Status::OK(); }
-
-  uint64_t Size() const override { return file_->Size(); }
-
-  Result<uint64_t> SizeOnDisk() const override { return file_->Size(); }
-
-  const string& filename() const override {
-    return file_->filename();
   }
 
  private:
@@ -220,7 +175,7 @@ class InMemoryEnv : public EnvWrapper {
   virtual Status NewWritableFile(const WritableFileOptions& opts,
                                  const std::string& fname,
                                  std::unique_ptr<WritableFile>* result) override {
-    std::unique_ptr<WritableFileImpl> wf;
+    std::unique_ptr<InMemoryWritableFile> wf;
     RETURN_NOT_OK(CreateAndRegisterNewFile(fname, opts.mode, &wf));
     result->reset(wf.release());
     return Status::OK();
@@ -258,11 +213,11 @@ class InMemoryEnv : public EnvWrapper {
                                        name_template);
       }
       uint32_t num = random() % 999999; // Ensure it's <= 6 digits long.
-      string path = StringPrintf("%s%06u", stripped.c_str(), num);
+      string path = stripped + ZeroPadded(num, 6);
 
       MutexLock lock(mutex_);
       if (!ContainsKey(file_map_, path)) {
-        CreateAndRegisterNewWritableFileUnlocked<WritableFile, WritableFileImpl>(path, result);
+        CreateAndRegisterNewWritableFileUnlocked<WritableFile, InMemoryWritableFile>(path, result);
         *created_filename = path;
         return Status::OK();
       }
@@ -448,8 +403,8 @@ class InMemoryEnv : public EnvWrapper {
           result->reset(new Type(file_map_[fname]));
           return Status::OK();
         default:
-          return STATUS(NotSupported, Substitute("Unknown create mode $0",
-                                                 mode));
+          return STATUS(NotSupported, Format("Unknown create mode $0",
+                                             mode));
       }
     } else if (mode == OPEN_EXISTING) {
       return STATUS(IOError, fname, "File not found");

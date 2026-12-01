@@ -62,16 +62,17 @@
 #include "yb/util/atomic.h"
 #include "yb/util/env.h"
 #include "yb/util/flags.h"
+#include "yb/util/format.h"
 #include "yb/util/locks.h"
 #include "yb/util/logging.h"
 #include "yb/util/scope_exit.h"
+#include "yb/util/status_format.h"
 
-DEFINE_UNKNOWN_int32(
-    entries_per_index_block, 10000, "Number of entries per index block stored in WAL segment file");
+DEFINE_UNKNOWN_int32(entries_per_index_block, 10000,
+    "Number of entries per index block stored in WAL segment file");
 TAG_FLAG(entries_per_index_block, advanced);
 
-DEFINE_test_flag(
-    int32, entries_per_log_index_chuck, 0,
+DEFINE_test_flag(int32, entries_per_log_index_chuck, 0,
     "DO NOT CHANGE IN PRODUCTION. If set to value greater than 0 - overrides "
     "GetEntriesPerIndexChunk() for testing purposes.");
 
@@ -254,7 +255,7 @@ namespace {
 const char* kIndexChunkFileNamePrefix = "index.";
 
 std::string GetChunkPath(const std::string& base_dir, const int64_t chunk_idx) {
-  return StringPrintf("%s/%s%09" PRId64, base_dir.c_str(), kIndexChunkFileNamePrefix, chunk_idx);
+  return Format("$0/$1$2", base_dir, kIndexChunkFileNamePrefix, ZeroPadded(chunk_idx, 9));
 }
 
 bool IsIndexChunkFileName(std::string file_name) {
@@ -483,6 +484,12 @@ int64_t LogIndex::GetMinIndexedSegmentNumber() const {
 
 void LogIndex::SetMinIndexedSegmentNumber(const int64_t segment_number) {
   min_indexed_segment_number_.store(segment_number, std::memory_order_release);
+}
+
+void LogIndex::SetMinIndexedSegmentNumberIfUnset(const int64_t segment_number) {
+  auto expected = kNoIndexForFullWalSegment;
+  min_indexed_segment_number_.compare_exchange_strong(
+      expected, segment_number, std::memory_order_acq_rel);
 }
 
 Result<bool> LogIndex::LazyLoadOneSegment(ReadableLogSegment* segment) {

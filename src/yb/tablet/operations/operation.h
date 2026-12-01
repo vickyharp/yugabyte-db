@@ -59,8 +59,7 @@ namespace tablet {
 
 using OperationCompletionCallback = std::function<void(const Status&)>;
 
-YB_DEFINE_ENUM(
-    OperationType,
+YB_DEFINE_ENUM(OperationType,
     ((kWrite, consensus::WRITE_OP))
     ((kChangeMetadata, consensus::CHANGE_METADATA_OP))
     ((kUpdateTransaction, consensus::UPDATE_TRANSACTION_OP))
@@ -215,11 +214,20 @@ class Operation {
     return false;
   }
 
+  // Whether no client waits on this op, so raft may hold back sending it to followers in the hope
+  // that a later op carries it. See raft_deferred_update_delay_ms.
+  virtual bool replication_deferrable() const {
+    return false;
+  }
+
   // Initialize operation at leader side.
   // op_id - operation id.
   // committed_op_id - current committed operation id.
   Status AddedToLeader(const OpId& op_id, const OpId& committed_op_id);
   Status AddedToFollower();
+
+  // Called once the leader's consensus queue has accepted this op.
+  virtual void SubmittedToLeaderQueue() {}
 
   void Aborted(bool was_pending);
   void Replicated(WasPending was_pending);

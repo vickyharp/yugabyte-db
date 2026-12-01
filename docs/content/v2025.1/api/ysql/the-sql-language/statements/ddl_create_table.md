@@ -23,6 +23,7 @@ Use the CREATE TABLE statement to create a table in a database. It defines the t
   table_constraint,
   key_columns,
   hash_columns,
+  partition_key,
   range_columns,
   storage_parameters,
   storage_parameter,
@@ -62,6 +63,14 @@ Therefore, if you don't specify a primary key at table-creation time, YugabyteDB
 ### Foreign key
 
 FOREIGN KEY and REFERENCES specifies that the set of columns can only contain values that are present in the referenced column(s) of the referenced table. It is used to enforce referential integrity of data.
+
+#### Foreign keys on partitioned tables
+
+A foreign key can reference a partitioned table, and a partitioned table can declare a foreign key.
+
+A foreign key can reference a partitioned table only through a primary key or UNIQUE constraint that includes every column of that table's partition key. The foreign key has to list those columns as well.
+
+For an example of how to create and manage partitioned tables in YSQL, see [Table partitioning](/stable/explore/ysql-language-features/advanced-features/partitions/).
 
 ### Unique
 
@@ -154,13 +163,13 @@ Currently the *UNLOGGED* option is ignored. It's handled as *LOGGED* default per
 
 ### TABLESPACE
 
-Specify the name of the [tablespace](../../../../../explore/going-beyond-sql/tablespaces/) that describes the placement configuration for this table. By default, tables are placed in the `pg_default` tablespace, which spreads the tablets of the table evenly across the cluster.
+Specify the name of the [tablespace](../ddl_create_tablespace/) that describes the placement configuration for this table. By default, tables are placed in the `pg_default` tablespace, which spreads the tablets of the table evenly across the cluster.
 
 ### SPLIT INTO
 
 For hash-sharded tables, you can use the SPLIT INTO clause to specify the number of tablets to be created for the table. The hash range is then evenly split across those tablets.
 
-Presplitting tablets, using SPLIT INTO, distributes write and read workloads on a production cluster. For example, if you have 3 servers, splitting the table into 30 tablets can provide write throughput on the table. For an example, see [Create a table specifying the number of tablets](#create-a-table-specifying-the-number-of-tablets).
+Presplitting tablets using SPLIT INTO distributes write and read workloads on a production cluster. For example, if you have 3 servers, splitting the table into 30 tablets can provide write throughput on the table. For an example, see [Create a table specifying the number of tablets](#create-a-table-specifying-the-number-of-tablets).
 
 {{< note title="Note" >}}
 
@@ -212,6 +221,10 @@ Setting `COLOCATION = true` has no effect if the database that the table is part
 ### Storage parameters
 
 Storage parameters, [as defined by PostgreSQL](https://www.postgresql.org/docs/15/sql-createtable.html#SQL-CREATETABLE-STORAGE-PARAMETERS), are ignored and only present for compatibility with PostgreSQL.
+
+### INHERITS
+
+A table can inherit columns, check constraints, and not-null constraints from one or more parent tables. Primary keys, unique constraints, indexes, and foreign keys are not inherited. See [Table inheritance](../../ddl-inherit/).
 
 ### PARTITION BY
 

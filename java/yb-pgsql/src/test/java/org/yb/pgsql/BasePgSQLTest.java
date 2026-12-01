@@ -13,6 +13,7 @@
 package org.yb.pgsql;
 
 import static com.google.common.base.Preconditions.checkArgument;
+import static com.google.common.base.Preconditions.checkNotNull;
 import static org.yb.AssertionWrappers.assertEquals;
 import static org.yb.AssertionWrappers.assertFalse;
 import static org.yb.AssertionWrappers.assertLessThan;
@@ -61,6 +62,7 @@ import org.apache.commons.lang3.StringUtils;
 import org.junit.After;
 import org.junit.AfterClass;
 import org.junit.Before;
+import org.junit.runner.Description;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 import org.yb.client.IsInitDbDoneResponse;
@@ -104,7 +106,7 @@ public class BasePgSQLTest extends BaseMiniClusterTest {
   /** Matches Postgres' FirstNormalObjectId */
   protected final long FIRST_NORMAL_OID = 16384;
 
-  protected final long WAIT_FOR_PG_AFTER_CLUSTER_START_TIMEOUT_MS = 10000;
+  protected final long WAIT_FOR_PG_AFTER_CLUSTER_START_TIMEOUT_MS = 30000;
 
   private boolean pg_connection_check_after_startup = true;
 
@@ -188,6 +190,11 @@ public class BasePgSQLTest extends BaseMiniClusterTest {
       "due to which catalog cache hits occur for the same query executed on different logical " +
       "connections";
 
+  protected static final String RELCACHE_INIT_NEEDS_NEW_BACKEND =
+      "The test expects every client connection to create a backend and initialize relcache. " +
+      "With Connection Manager and auth passthrough, client connections may not map to new " +
+      "backend relcache initialization, so the main assertion is not meaningful.";
+
   protected static final String GUC_REPLAY_AFFECTS_CONN_STATE =
       "Skipping this test with Connection Manager enabled. Connection Manager replays session " +
         "variables at the beginning of transaction boundaries, causing erroneous results in " +
@@ -198,16 +205,6 @@ public class BasePgSQLTest extends BaseMiniClusterTest {
         "session variables at the transaction boundaries, which causes an extra statement to " +
         "appear in stats or monitoring/observability methods. Since the client is unaware of " +
         "this statement, the test fails.";
-
-  protected static final String DIFF_BACKEND_TYPE_PG_STAT_ACTIVITY =
-      "Skipping this test with Connection Manager enabled. In pg_stat_activity table, the " +
-        "backend type column shows 'yb-conn-mgr worker connection' instead of 'client-backend'." +
-        "Additionally, there is no guarantee that each logical connection will create a unique " +
-        "backend with Connection Manager, so the expected number of rows in the table may not " +
-        "match the number of connections created. Furthermore, the query column in the table " +
-        "typically displays a RESET ALL statement if the backend is used to execute any query " +
-        "with Connection Manager. Since this test heavily relies on the output of " +
-        "pg_stat_activity, we are skipping it.";
 
   protected static final String INCORRECT_CONN_STATE_BEHAVIOR =
       "Skipping this test with Connection Manager enabled. The connections may not be in the " +
@@ -238,11 +235,14 @@ public class BasePgSQLTest extends BaseMiniClusterTest {
     ROUND_ROBIN
   }
 
-  protected static ConnectionManagerWarmupMode warmupMode = ConnectionManagerWarmupMode.RANDOM;
+  private static final ConnectionManagerWarmupMode WARMUP_MODE_DEFAULT =
+      ConnectionManagerWarmupMode.RANDOM;
+  protected static ConnectionManagerWarmupMode warmupMode = WARMUP_MODE_DEFAULT;
 
   protected static final int CONN_MGR_WARMUP_BACKEND_COUNT = 3;
 
-  protected static boolean ysql_conn_mgr_superuser_sticky = false;
+  private static final boolean SUPERUSER_STICKY_DEFAULT = false;
+  protected static boolean ysql_conn_mgr_superuser_sticky = SUPERUSER_STICKY_DEFAULT;
 
   // CQL and Redis settings, will be reset before each test via resetSettings method.
   protected boolean startCqlProxy = false;
@@ -304,24 +304,27 @@ public class BasePgSQLTest extends BaseMiniClusterTest {
     return null;
   }
 
-  // Switches DEFAULT connection endpoint to POSTGRES when the test is running
-  // with connection manager (so the test effectively skips conn-mgr mode).
-  // When restartCluster is true and the switch actually happened, also
-  // restarts the cluster to drop connections created by initial setup on the
-  // conn-mgr port.
-  protected void skipYsqlConnMgr(String reason, boolean restartCluster) throws Exception {
-    if (!isTestRunningWithConnectionManager()) {
-      return;
-    }
-    LOG.info("Switching to postgres port:" + reason);
-    ConnectionEndpoint.DEFAULT = ConnectionEndpoint.POSTGRES;
-    if (restartCluster) {
-      restartCluster();
-    }
+  // Returns the @BypassConnMgr annotation on the currently running test method, or null if the
+  // method is not annotated (or no test is currently running).
+  private static BypassConnMgr getBypassConnMgrAnnotation() {
+    Description description = getCurrentTestDescription();
+    return description == null ? null : description.getAnnotation(BypassConnMgr.class);
   }
 
-  protected void skipYsqlConnMgr(String reason) throws Exception {
-    skipYsqlConnMgr(reason, false);
+  // The connection endpoint in effect for the current test. POSTGRES when the test bypasses the
+  // connection manager (annotated @BypassConnMgr while the suite targets conn-mgr); otherwise the
+  // suite-wide default. This is computed from the annotation on each call rather than stored, so it
+  // is always correct regardless of when it is queried during a test (e.g. while gathering tserver
+  // flags, before the cluster is built) and cannot leak across tests. It deliberately never mutates
+  // the global ConnectionEndpoint.DEFAULT (a global toggle is simpler but leaks unless every test
+  // carefully resets it). Assumes tests do not run in parallel within a single JVM (see
+  // BaseYBTest).
+  private static ConnectionEndpoint getEffectiveConnectionEndpoint() {
+    if (ConnectionEndpoint.DEFAULT == ConnectionEndpoint.YSQL_CONN_MGR
+        && getBypassConnMgrAnnotation() != null) {
+      return ConnectionEndpoint.POSTGRES;
+    }
+    return ConnectionEndpoint.DEFAULT;
   }
 
   /**
@@ -398,6 +401,9 @@ public class BasePgSQLTest extends BaseMiniClusterTest {
     super.customizeMiniClusterBuilder(builder);
     builder.enableYsql(true);
 
+    // Enable the connection manager only when this test actually runs against it. A @BypassConnMgr
+    // test makes isTestRunningWithConnectionManager() report false, so its cluster is built with no
+    // connection manager at all.
     if (isTestRunningWithConnectionManager()) {
       builder.enableYsqlConnMgr(true);
       builder.addCommonTServerFlag("ysql_conn_mgr_stats_interval",
@@ -406,6 +412,12 @@ public class BasePgSQLTest extends BaseMiniClusterTest {
         Boolean.toString(ysql_conn_mgr_superuser_sticky));
       builder.addCommonTServerFlag("TEST_ysql_conn_mgr_dowarmup_all_pools_mode",
         warmupMode.toString().toLowerCase());
+    } else {
+      BypassConnMgr bypass = getBypassConnMgrAnnotation();
+      if (bypass != null && ConnectionEndpoint.DEFAULT == ConnectionEndpoint.YSQL_CONN_MGR) {
+        LOG.info("Bypassing YSQL Connection Manager (running on Postgres port): " +
+                 bypass.reason());
+      }
     }
   }
 
@@ -442,8 +454,8 @@ public class BasePgSQLTest extends BaseMiniClusterTest {
 
     long pgStartTimeoutMs = WAIT_FOR_PG_AFTER_CLUSTER_START_TIMEOUT_MS *
         BuildTypeUtil.nonSanitizerVsSanitizer(1, 3);
-    verifyClusterAcceptsPGConnections(pgStartTimeoutMs);
     waitForAllTServerPgWebservers(pgStartTimeoutMs);
+    verifyClusterAcceptsPGConnections(pgStartTimeoutMs);
 
     connection = createTestRole();
     allowSchemaPublic();
@@ -452,12 +464,57 @@ public class BasePgSQLTest extends BaseMiniClusterTest {
   protected Connection createTestRole() throws Exception {
     try (Connection initialConnection = getConnectionBuilder().withUser(DEFAULT_PG_USER).connect();
          Statement statement = initialConnection.createStatement()) {
-        statement.execute(
+        executeSetupStatementWithConflictRetry(statement,
             String.format("CREATE ROLE %s SUPERUSER CREATEROLE CREATEDB BYPASSRLS LOGIN ",
                           TEST_PG_USER));
     }
 
     return getConnectionBuilder().connect();
+  }
+
+  /**
+   * Executes a cluster-setup DDL statement, retrying on a transient serialization conflict.
+   *
+   * With ysql_yb_enable_listen_notify enabled, the background LISTEN/NOTIFY bootstrap DDL bumps
+   * pg_yb_catalog_version concurrently with the first setup statements. Both are max-priority DDL
+   * transactions, so the setup statement may lose the race and fail with a serialization conflict
+   * (SERIALIZATION_FAILURE_PSQL_STATE). Retrying matches standard YSQL client behavior and is a
+   * no-op when no background DDL is running.
+   */
+  private void executeSetupStatementWithConflictRetry(Statement statement, String sql)
+      throws SQLException {
+    for (int attempt = 1; ; ++attempt) {
+      try {
+        statement.execute(sql);
+        return;
+      } catch (SQLException ex) {
+        if (attempt >= 10 || !SERIALIZATION_FAILURE_PSQL_STATE.equals(ex.getSQLState())) {
+          throw ex;
+        }
+        LOG.info("Setup statement hit serialization conflict, retrying (attempt " + attempt +
+                 "): " + sql);
+      }
+    }
+  }
+
+  /**
+   * Java twin of WaitForListenNotifyBootstrap (libpq_utils.h): waits until the master's
+   * LISTEN/NOTIFY bootstrap has created pg_yb_notifications and its publication in yb_system.
+   * NOTE: this covers only the first run. A restarted master re-runs the bootstrap as a no-op, and
+   * this returns at once because the publication exists. A recreated cluster starts a first run.
+   */
+  protected void waitForListenNotifyBootstrap() throws Exception {
+    TestUtils.waitFor(() -> {
+      // A failed connect or query means yb_system is not up yet.
+      try (Connection c = getConnectionBuilder().withDatabase("yb_system").connect();
+          Statement s = c.createStatement()) {
+        return s.executeQuery(
+            "SELECT 1 FROM pg_publication"
+            + " WHERE pubname = 'pg_yb_notifications_publication'").next();
+      } catch (Exception e) {
+        return false;
+      }
+    }, 60000);
   }
 
   public void verifyClusterAcceptsPGConnections(long timeoutMs) throws Exception {
@@ -497,7 +554,7 @@ public class BasePgSQLTest extends BaseMiniClusterTest {
 
   private void allowSchemaPublic() throws Exception {
     try (Statement statement = connection.createStatement()) {
-      statement.execute("GRANT ALL ON SCHEMA public TO public");
+      executeSetupStatementWithConflictRetry(statement, "GRANT ALL ON SCHEMA public TO public");
     }
   }
 
@@ -542,7 +599,14 @@ public class BasePgSQLTest extends BaseMiniClusterTest {
   }
 
   protected ConnectionBuilder getConnectionBuilder() {
-    return new ConnectionBuilder(miniCluster);
+    ConnectionBuilder builder = new ConnectionBuilder(miniCluster);
+    // A freshly built ConnectionBuilder already targets ConnectionEndpoint.DEFAULT, so only
+    // override (which clones the builder) when this test is bypassing the connection manager.
+    ConnectionEndpoint endpoint = getEffectiveConnectionEndpoint();
+    if (endpoint != ConnectionEndpoint.DEFAULT) {
+      builder = builder.withConnectionEndpoint(endpoint);
+    }
+    return builder;
   }
 
   public String getPgHost(int tserverIndex) {
@@ -561,6 +625,16 @@ public class BasePgSQLTest extends BaseMiniClusterTest {
   public void cleanUpAfter() throws Exception {
     LOG.info("Cleaning up after {}", getCurrentTestMethodName());
     markClusterNeedsRecreation();
+  }
+
+  /*
+   * The cluster recreated for the next test method is built from these statics, which the
+   * *AndRestartCluster helpers change. Kept apart from cleanUpAfter, which subclasses override.
+   */
+  @After
+  public void resetClusterCustomizations() {
+    warmupMode = WARMUP_MODE_DEFAULT;
+    ysql_conn_mgr_superuser_sticky = SUPERUSER_STICKY_DEFAULT;
   }
 
   public String formatPGId(String str) {
@@ -591,7 +665,9 @@ public class BasePgSQLTest extends BaseMiniClusterTest {
   }
 
   protected static boolean isTestRunningWithConnectionManager() {
-    return ConnectionEndpoint.DEFAULT == ConnectionEndpoint.YSQL_CONN_MGR;
+    // Honors a per-test @BypassConnMgr override: a bypassed test runs on the Postgres port, so it
+    // reports false here (its conn-mgr-specific conditional behavior is correctly disabled).
+    return getEffectiveConnectionEndpoint() == ConnectionEndpoint.YSQL_CONN_MGR;
   }
 
   /*
@@ -2243,7 +2319,7 @@ public class BasePgSQLTest extends BaseMiniClusterTest {
   }
 
   /** UUID of the first table with specified name. **/
-  private String getTableUUID(String tableName)  throws Exception {
+  protected String getTableUUID(String tableName)  throws Exception {
     for (MasterDdlOuterClass.ListTablesResponsePB.TableInfo table :
         miniCluster.getClient().getTablesList().getTableInfoList()) {
       if (table.getName().equals(tableName)) {
@@ -2355,11 +2431,34 @@ public class BasePgSQLTest extends BaseMiniClusterTest {
     return Arrays.asList(output.split("\n"));
   }
 
-  protected HostAndPort getMasterLeaderAddress() {
-    return miniCluster.getClient().getLeaderMasterHostAndPort();
+  protected HostAndPort getMasterLeaderAddress() throws Exception {
+    // getLeaderMasterHostAndPort() asks each master for its registration/role
+    // and returns the LEADER's address, or null if none respond as leader.
+    //
+    // That lookup can transiently fail even when a master leader exists and is
+    // healthy. The Java client keeps cached TCP connections to masters (via
+    // Netty Java networking library). Those connections have a short socket
+    // read timeout (~5s by default): if a connection sits idle longer than that
+    // with no inbound data, Netty's ReadTimeoutHandler closes it and the client
+    // logs "Encountered a read timeout". A subsequent registration RPC may then
+    // hit the stale/closing channel (or race while reconnecting), so the
+    // leader is missed and this method would otherwise return null and NPE
+    // in setServerFlag. Retry until we get a non-null address.
+    AtomicReference<HostAndPort> leaderAddress = new AtomicReference<>();
+    TestUtils.waitFor(() -> {
+      HostAndPort hp = miniCluster.getClient().getLeaderMasterHostAndPort();
+      if (hp == null) {
+        LOG.warn("Master leader address not available yet; retrying");
+        return false;
+      }
+      leaderAddress.set(hp);
+      return true;
+    }, 90000 /* timeoutMs */);
+    return leaderAddress.get();
   }
 
   protected void setServerFlag(HostAndPort server, String flag, String value) throws Exception {
+    checkNotNull(server, "server");
     runProcess(TestUtils.findBinary("yb-ts-cli"),
                "--server_address",
                server.toString(),

@@ -88,8 +88,7 @@ DEFINE_RUNTIME_bool(ycql_enable_packed_row, kYcqlPackedRowEnabled,
 DEFINE_RUNTIME_bool(ycql_jsonb_use_member_cache, true,
                     "Whether we use member cache during jsonb processing in YCQL.");
 
-DEFINE_UNKNOWN_uint64(
-    ycql_packed_row_size_limit, 0,
+DEFINE_UNKNOWN_uint64(ycql_packed_row_size_limit, 0,
     "Packed row size limit for YCQL in bytes. 0 to make this equal to SSTable block size.");
 
 namespace yb {
@@ -239,7 +238,7 @@ Status FindMemberForIndex(const QLColumnValueMsg& column_value,
     array_index = VERIFY_RESULT(varint.ToInt64());
 
     if (array_index >= document->GetArray().Size() || array_index < 0) {
-      return STATUS_SUBSTITUTE(QLError, "Array index out of bounds: ", array_index);
+      return STATUS_FORMAT(QLError, "Array index out of bounds: ", array_index);
     }
     *valueit = document->Begin();
     std::advance(*valueit, array_index);
@@ -249,7 +248,7 @@ Status FindMemberForIndex(const QLColumnValueMsg& column_value,
       auto status = varint.DecodeFromComparable(it->operand().value().varint_value());
       if (status.ok()) {
         array_index = VERIFY_RESULT(varint.ToInt64());
-        return STATUS_SUBSTITUTE(QLError, "Cannot use array index $0 to access object",
+        return STATUS_FORMAT(QLError, "Cannot use array index $0 to access object",
             array_index);
       }
     }
@@ -293,7 +292,7 @@ Status FindMemberForIndex(const QLColumnValueMsg& column_value,
       return STATUS_FORMAT(QLError, "Could not find member: ", member);
     }
   } else {
-    return STATUS_SUBSTITUTE(QLError, "JSON field is invalid", column_value.ShortDebugString());
+    return STATUS_FORMAT(QLError, "JSON field is invalid", column_value.ShortDebugString());
   }
   return Status::OK();
 }
@@ -645,6 +644,8 @@ Result<bool> QLWriteOperation::HasDuplicateUniqueIndexValueBackward(
   VLOG(2) << "Looking for collision while going backward. Trying to insert " << *pk_doc_key_;
   auto requested_read_time = data.read_time();
 
+  char highest = dockv::KeyEntryTypeAsChar::kHighest;
+  KeyBuffer upperbound_buffer(pk_doc_key_->Encode().AsSlice(), Slice(&highest, 1));
   auto iter = CreateIntentAwareIterator(
       data.doc_write_batch->doc_db(),
       BloomFilterOptions::Fixed(pk_doc_key_->Encode().AsSlice()),
@@ -652,6 +653,7 @@ Result<bool> QLWriteOperation::HasDuplicateUniqueIndexValueBackward(
       txn_op_context_,
       // This should be done with kMaxReadTime so that we do not filter out any records.
       data.read_operation_data.WithAlteredReadTime(ReadHybridTime::Max()));
+  IntentAwareIteratorUpperboundScope upperbound_scope(upperbound_buffer.AsSlice(), iter.get());
 
   DocHybridTime oldest_past_min_dht = VERIFY_RESULT(FindOldestOverwrittenTimestamp(
       iter.get(), dockv::SubDocKey(*pk_doc_key_), requested_read_time.read));
@@ -774,7 +776,7 @@ Status QLWriteOperation::ApplyForJsonOperators(
         RETURN_NOT_OK(jsonb.ToRapidJson(&document));
       } else {
         if (!is_insert && column_value.json_args_size() > 1) {
-          return STATUS_SUBSTITUTE(QLError, "JSON path depth should be 1 for upsert",
+          return STATUS_FORMAT(QLError, "JSON path depth should be 1 for upsert",
             column_value.ShortDebugString());
         }
         auto& column = existing_row->AllocColumn(column_value.column_id());
@@ -980,6 +982,14 @@ Status QLWriteOperation::ApplyForRegularColumns(const QLColumnValueMsg& column_v
 }
 
 Status QLWriteOperation::Apply(const DocOperationApplyData& data) {
+  // Index requests are allocated from index_arena_ and sent only after Apply() returns, so one
+  // arena has to serve every UpdateIndexes() call of this attempt.
+  index_requests_.clear();
+  if (update_indexes_) {
+    index_arena_ = SharedThreadSafeArena();
+    index_requests_.reserve(request_.update_index_ids().size() * 2);
+  }
+
   data.doc_write_batch->SetDocReadContext(doc_read_context_);
 
   QLTableRow existing_row;
@@ -1468,10 +1478,7 @@ Status QLWriteOperation::UpdateIndexes(const QLTableRow& existing_row, const QLT
   // index (one insert and one delete).
   VLOG(2) << "Updating indexes, existing: " << existing_row.ToString() << ", new: "
           << new_row.ToString();
-  const auto& index_ids = request_.update_index_ids();
-  index_arena_ = SharedThreadSafeArena();
-  index_requests_.reserve(index_ids.size() * 2);
-  for (const auto& index_id : index_ids) {
+  for (const auto& index_id : request_.update_index_ids()) {
     const auto* index = VERIFY_RESULT(index_map_.FindIndex(index_id));
     bool index_key_changed = false;
     bool index_pred_new_row = true;
@@ -1974,11 +1981,7 @@ Status QLReadOperation::PopulateResultSet(const std::unique_ptr<qlexpr::QLScanSp
 }
 
 Status QLReadOperation::EvalAggregate(const QLTableRow& table_row) {
-  if (aggr_result_.empty()) {
-    while (aggr_result_.size() < request_.selected_exprs().size()) {
-      aggr_result_.emplace_back(&request_.arena());
-    }
-  }
+  PrepareAggregateResults(request_.selected_exprs().size());
 
   int aggr_index = 0;
   for (const auto& expr : request_.selected_exprs()) {

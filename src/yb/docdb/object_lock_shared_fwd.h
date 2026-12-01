@@ -14,16 +14,17 @@
 #pragma once
 
 #include "yb/util/enums.h"
+#include "yb/util/strongly_typed_bool.h"
 
 namespace yb::docdb {
 
 YB_DEFINE_ENUM(ObjectLockFastpathLockType, (kAccessShare)(kRowShare)(kRowExclusive));
 YB_STRONGLY_TYPED_BOOL(TxnBlockedTableLockRequests);
 
-using SessionLockOwnerTag = uint64_t;
-
+struct ObjectLockFastpathRequest;
 class ObjectLockOwnerRegistry;
 class ObjectLockSharedState;
+class ObjectLockSharedStateHolder;
 class ObjectLockSharedStateManager;
 
 } // namespace yb::docdb

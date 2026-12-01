@@ -103,8 +103,7 @@ TAG_FLAG(webserver_compression_threshold_kb, advanced);
 DEFINE_UNKNOWN_bool(webserver_redirect_http_to_https, false,
             "Redirect HTTP requests to the embedded webserver to HTTPS if HTTPS is enabled.");
 
-DEFINE_RUNTIME_bool(
-    webserver_strict_transport_security, false,
+DEFINE_RUNTIME_bool(webserver_strict_transport_security, false,
     "Header is cached by the browser for the specified 'max-age' and forces it to redirect any "
     "http request to https to avoid man-in-the-middle attacks. The original http request is never "
     "sent.");
@@ -756,6 +755,10 @@ sq_callback_result_t Webserver::Impl::RunPathHandler(const PathHandler& handler,
       "HTTP/1.1 200 OK\r\n"
       "Content-Type: %s\r\n"
       "Content-Length: %zd\r\n"
+      // Squeasel is not configured for keep-alive and closes the socket once the handler
+      // returns. Without this header the response looks persistent (HTTP/1.1 default), so a
+      // client may reuse a connection that is already being closed and lose the next request.
+      "Connection: close\r\n"
       "X-Content-Type-Options: nosniff\r\n"
       "%s"
       "%s"

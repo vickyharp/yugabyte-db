@@ -14,6 +14,9 @@
 #pragma once
 
 #include <future>
+#include <string>
+#include <string_view>
+#include <unordered_set>
 
 #include "yb/ash/wait_state.h"
 
@@ -56,6 +59,11 @@ class PgYCQLStatementStatsResponsePB;
 
 using PgConfigReloader = std::function<Status(void)>;
 
+// Default role for internal pg connections (yb-tserver-key auth). Mirrors
+// pgwrapper::PGConnSettings::kDefaultUser, duplicated here so this widely included
+// header need not pull in the heavyweight libpq_utils.h.
+inline constexpr std::string_view kDefaultInternalPgUser = "postgres";
+
 class TabletServerIf : public LocalTabletServer {
  public:
   virtual ~TabletServerIf() {}
@@ -70,13 +78,18 @@ class TabletServerIf : public LocalTabletServer {
   virtual server::Clock* Clock() = 0;
   virtual rpc::Publisher* GetPublisher() = 0;
 
-  virtual uint32_t get_oid_cache_invalidations_count() const = 0;
-
+  // use_cache: on the master implementation, when true and the heartbeat catalog version cache
+  // is enabled, read from the cache instead of disk. Stale-tolerant callers (Read RPCs) can opt
+  // in for the fast path; callers that need authoritative versions (e.g. WaitForYsqlBackends
+  // catalog version) must leave it false. Tserver implementations ignore this parameter and
+  // always read their local shared-memory view.
   virtual void get_ysql_catalog_version(uint64_t* current_version,
-                                        uint64_t* last_breaking_version) const = 0;
+                                        uint64_t* last_breaking_version,
+                                        bool use_cache = false) const = 0;
   virtual void get_ysql_db_catalog_version(uint32_t db_oid,
                                            uint64_t* current_version,
-                                           uint64_t* last_breaking_version) const = 0;
+                                           uint64_t* last_breaking_version,
+                                           bool use_cache = false) const = 0;
 
   virtual Status get_ysql_db_oid_to_cat_version_info_map(
       const tserver::GetTserverCatalogVersionInfoRequestPB& req,
@@ -89,6 +102,12 @@ class TabletServerIf : public LocalTabletServer {
   virtual Status SetTserverCatalogMessageList(
       uint32_t db_oid, bool is_breaking_change, uint64_t new_catalog_version,
       const std::optional<std::string>& message_list) = 0;
+
+  // Records that this node now has a cached sys table prefetch for db_oid at catalog_version, so
+  // that a backend starting up can read the catalog at that version locally instead of fetching it
+  // from the master leader. Ignored for a database this node has no catalog version slot for, and
+  // never moves the recorded version backwards.
+  virtual void SetYsqlDbLastPrefetchedCatalogVersion(uint32_t db_oid, uint64_t catalog_version) = 0;
 
   // Asynchronously triggers an internal superuser PG connection that rebuilds the relcache init
   // file for `req.database_name()`. The callback is invoked once the operation finishes (or fails)
@@ -150,14 +169,25 @@ class TabletServerIf : public LocalTabletServer {
   virtual Result<std::vector<tablet::TabletStatusPB>> GetLocalTabletsMetadata() const = 0;
   virtual Result<std::vector<TserverMetricsInfoPB>> GetMetrics() const = 0;
 
+  // Replaces the set of table IDs whose table-level metrics are exported by scrapes that opt into
+  // active-table filtering. list_version is the caller's version of the list, zero if none.
+  virtual Status SetActiveTableIdsForMetrics(
+      std::unordered_set<std::string> table_ids, uint32_t list_version) = 0;
+
   virtual Result<pgwrapper::PGConn> CreateInternalPGConn(
-      const std::string& database_name, bool simple_query_protocol = false,
-      const std::optional<CoarseTimePoint>& deadline = std::nullopt) = 0;
+      const std::string& database_name, std::string_view user = kDefaultInternalPgUser,
+      bool simple_query_protocol = false,
+      const std::optional<CoarseTimePoint>& deadline = std::nullopt,
+      std::string_view yb_internal_conn_kind = {}) = 0;
 
   virtual Result<tserver::PgTxnSnapshot> GetLocalPgTxnSnapshot(
       const PgTxnSnapshotLocalId& snapshot_id) = 0;
 
   virtual bool SkipCatalogVersionChecks() { return false; }
+
+  virtual bool IsXClusterAutomaticModeTarget(const NamespaceId& namespace_id) const {
+    return false;
+  }
 
   virtual const std::string& permanent_uuid() const = 0;
 
@@ -177,6 +207,9 @@ class TabletServerIf : public LocalTabletServer {
   virtual Status RestartPG() const = 0;
 
   virtual Status KillPg() const = 0;
+
+  virtual std::optional<docdb::ObjectLockSharedStateHolder> AllocateObjectLockSharedState() const
+      = 0;
 
   virtual ConnectivityStateResponsePB ConnectivityState() = 0;
 

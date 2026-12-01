@@ -28,6 +28,8 @@
 #include "yb/common/pg_types.h"
 #include "yb/common/wire_protocol.h"
 
+#include "yb/docdb/object_lock_shared_state_manager.h"
+
 #include "yb/master/catalog_manager_if.h"
 #include "yb/master/master.h"
 #include "yb/master/scoped_leader_shared_lock.h"
@@ -54,6 +56,10 @@ TAG_FLAG(master_xrepl_get_changes_concurrency, advanced);
 DEFINE_RUNTIME_int32(update_min_cdc_indices_master_interval_secs, 300 /* 5 minutes */,
   "How often to read cdc_state table on master and move the retention barriers for the sys "
   "catalog tablet.");
+
+DEFINE_RUNTIME_bool(enable_update_local_peer_min_index_master, false,
+    "When false, the master leader updates retention barriers on all master peers (including "
+    "followers) for the sys catalog tablet, instead of each peer updating its own.");
 
 DECLARE_bool(create_initial_sys_catalog_snapshot);
 DECLARE_bool(ysql_yb_enable_implicit_dynamic_tables_logical_replication);
@@ -94,6 +100,10 @@ class MasterCDCServiceContextImpl : public cdc::CDCServiceContext {
 
   Result<HostPort> GetDesiredHostPortForLocal() const override {
     return STATUS(NotSupported, "GetDesiredHostPortForLocal not supported on master");
+  }
+
+  bool ShouldLocalPeerUpdateOwnBarriers() const override {
+    return FLAGS_enable_update_local_peer_min_index_master;
   }
 
  private:
@@ -163,14 +173,14 @@ Status MasterTabletServer::StartRemoteBootstrap(const StartRemoteBootstrapReques
   return STATUS(NotSupported, "Remote bootstrap not supported by master tserver");
 }
 
-void MasterTabletServer::get_ysql_catalog_version(uint64_t* current_version,
-                                                  uint64_t* last_breaking_version) const {
-  get_ysql_db_catalog_version(kPgInvalidOid, current_version, last_breaking_version);
+void MasterTabletServer::get_ysql_catalog_version(
+    uint64_t* current_version, uint64_t* last_breaking_version, bool use_cache) const {
+  get_ysql_db_catalog_version(kPgInvalidOid, current_version, last_breaking_version, use_cache);
 }
 
-void MasterTabletServer::get_ysql_db_catalog_version(uint32_t db_oid,
-                                                     uint64_t* current_version,
-                                                     uint64_t* last_breaking_version) const {
+void MasterTabletServer::get_ysql_db_catalog_version(
+    uint32_t db_oid, uint64_t* current_version, uint64_t* last_breaking_version,
+    bool use_cache) const {
   auto fill_vers = [current_version, last_breaking_version](){
     /*
      * This should never happen, but if it does then we cannot guarantee that user requests
@@ -185,20 +195,12 @@ void MasterTabletServer::get_ysql_db_catalog_version(uint32_t db_oid,
       *last_breaking_version = UINT64_MAX;
     }
   };
-  // Ensure that we are currently the Leader before handling catalog version.
-  {
-    SCOPED_LEADER_SHARED_LOCK(l, master_->catalog_manager_impl());
-    if (!l.IsInitializedAndIsLeader()) {
-      LOG(WARNING) << l.failed_status_string();
-      fill_vers();
-      return;
-    }
-  }
 
-  Status s = db_oid == kPgInvalidOid ?
-    master_->catalog_manager()->GetYsqlCatalogVersion(current_version, last_breaking_version) :
-    master_->catalog_manager()->GetYsqlDBCatalogVersion(
-        db_oid, current_version, last_breaking_version);
+  Status s = db_oid == kPgInvalidOid
+                 ? master_->catalog_manager()->GetYsqlCatalogVersion(
+                       current_version, last_breaking_version, use_cache)
+                 : master_->catalog_manager()->GetYsqlDBCatalogVersion(
+                       db_oid, current_version, last_breaking_version, use_cache);
   if (!s.ok()) {
     LOG(WARNING) << "Could not get YSQL catalog version for master's tserver API: " << s;
     fill_vers();
@@ -302,8 +304,9 @@ Result<std::vector<TserverMetricsInfoPB>> MasterTabletServer::GetMetrics() const
 }
 
 Result<pgwrapper::PGConn> MasterTabletServer::CreateInternalPGConn(
-    const std::string& database_name, bool simple_query_protocol,
-    const std::optional<CoarseTimePoint>& deadline) {
+    const std::string& database_name, std::string_view user, bool simple_query_protocol,
+    const std::optional<CoarseTimePoint>& deadline,
+    std::string_view yb_internal_conn_kind) {
   LOG(DFATAL) << "Unexpected call of CreateInternalPGConn()";
   return STATUS_FORMAT(InternalError, "Unexpected call of CreateInternalPGConn()");
 }
@@ -329,6 +332,11 @@ const std::string& MasterTabletServer::permanent_uuid() const {
 Result<std::string> MasterTabletServer::GetUniverseUuid() const {
   LOG(DFATAL) << "Unexpected call of GetUniverseUuid()";
   return STATUS_FORMAT(InternalError, "Unexpected call of GetUniverseUuid()");
+}
+
+std::optional<docdb::ObjectLockSharedStateHolder>
+MasterTabletServer::AllocateObjectLockSharedState() const {
+  return std::nullopt;
 }
 
 rpc::ServiceIfPtr MasterTabletServer::CreateCDCService(

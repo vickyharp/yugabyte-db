@@ -44,7 +44,7 @@ void RemoveIntentsTask::Run() {
   VLOG_WITH_PREFIX(2) << "Remove intents";
 
   RemoveIntentsData data;
-  auto status = participant_context_.GetLastReplicatedData(&data);
+  auto status = participant_context_.GetLastReplicatedDataLockFree(&data);
   if (status.ok()) {
     status = applier_.RemoveIntents(data, reason_, id_);
   }
@@ -55,7 +55,7 @@ void RemoveIntentsTask::Run() {
 
 void RemoveIntentsTask::Done(const Status& status) {
   if (!status.ok()) {
-    YB_LOG_EVERY_N_SECS(WARNING, 1) << "Remove intents task failed: " << status;
+    YB_LOG_WITH_PREFIX_EVERY_N_SECS(WARNING, 1) << "Remove intents task failed: " << status;
   }
   transaction_.reset();
 }

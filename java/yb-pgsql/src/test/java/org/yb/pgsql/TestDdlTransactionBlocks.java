@@ -18,18 +18,25 @@ import org.yb.minicluster.MiniYBClusterBuilder;
 
 import org.junit.Test;
 import org.junit.runner.RunWith;
-import org.yb.util.YBTestRunnerNonTsanOnly;
+import org.yb.YBTestRunner;
+import org.yb.util.SkipOnTSAN;
+
+import java.util.concurrent.ThreadLocalRandom;
 
 /**
  * Runs the pg_regress test suite for DDL transaction blocks support.
  */
-@RunWith(value = YBTestRunnerNonTsanOnly.class)
+@SkipOnTSAN
+@RunWith(value = YBTestRunner.class)
 public class TestDdlTransactionBlocks extends BasePgRegressTest {
   @Override
   public int getTestMethodTimeoutSec() {
     return getPerfMaxRuntime(500, 1000, 1200, 1200, 1200);
   }
 
+  // The isolation level under test is left to the build type: yb_enable_read_committed_isolation
+  // defaults to true in release and false elsewhere, so a release run exercises these tests under
+  // Read Committed and a debug, fastdebug or asan run exercises them under Repeatable Read.
   @Override
   protected Map<String, String> getTServerFlags() {
     Map<String, String> flagMap = super.getTServerFlags();
@@ -42,8 +49,14 @@ public class TestDdlTransactionBlocks extends BasePgRegressTest {
     super.customizeMiniClusterBuilder(builder);
     builder.enablePgTransactions(true);
     builder.addCommonTServerFlag("ysql_log_statement", "all");
-    builder.addCommonTServerFlag("ysql_yb_ddl_transaction_block_enabled", "true");
-    builder.addCommonTServerFlag("enable_object_locking_for_table_locks", "true");
+    toggleDDLMode(builder, /* useLegacy */ false);
+    // TODO(#33497): Update the test and reenable DDL savepoint support.
+    builder.addCommonTServerFlag("ysql_yb_enable_ddl_savepoint_support", "false");
+    builder.addCommonTServerFlag("ysql_bypass_anonymous_savepoint_ddl_check", "false");
+    boolean enableSkipIntents = ThreadLocalRandom.current().nextBoolean();
+    builder.addCommonTServerFlag(
+        "ysql_yb_enable_new_relation_fastpath_write_in_txn_blocks",
+        String.valueOf(enableSkipIntents));
   }
 
   @Test

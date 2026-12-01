@@ -1,4 +1,5 @@
 import { useCallback, useContext, useMemo } from 'react';
+import { useTranslation } from 'react-i18next';
 import {
   AddGeoPartitionContext,
   AddGeoPartitionContextMethods,
@@ -14,21 +15,23 @@ import {
   UniverseInfo,
   UniverseRespResponse
 } from '@app/v2/api/yugabyteDBAnywhereV2APIs.schemas';
+import { getPrimaryCluster } from '@app/redesign/utils/universeUtils';
 import { NodeAvailabilityProps } from '../../create-universe/steps/nodes-availability/dtos';
 import { ResilienceAndRegionsProps } from '../../create-universe/steps/resilence-regions/dtos';
-import { Region } from '@app/redesign/helpers/dtos';
+import { CloudType, Region } from '@app/redesign/helpers/dtos';
 import {
   getEffectiveReplicationFactorForResilience,
   getPlacementRegions
 } from '../../create-universe/CreateUniverseUtils';
 import { sanitizeClusters } from '../../read-replica/add/buildUniverseSpecForReadReplicaPricing';
+import { getEditUniverseSettingsRoute } from '../../edit-universe/editUniverseTabUtils';
 
 export function navigateToUniverseSettingsFromWizard(
   universeData?: UniverseRespResponse
 ): void {
   const uuid = universeData?.info?.universe_uuid;
   if (uuid) {
-    window.location.href = `/universes/${uuid}/settings`;
+    window.location.href = getEditUniverseSettingsRoute(uuid);
   }
 }
 
@@ -83,30 +86,35 @@ export function useGeoPartitionNavigation() {
 }
 
 export function useGetSteps(context: AddGeoPartitionContextProps): Step[] {
-  const { geoPartitions, activeGeoPartitionIndex, isNewGeoPartition } = context;
+  const { geoPartitions, activeGeoPartitionIndex, isNewGeoPartition, universeData } = context;
+  const { t } = useTranslation('translation', { keyPrefix: 'geoPartition.steps' });
+  const isK8s =
+    getPrimaryCluster(universeData?.spec?.clusters ?? [])?.placement_spec?.cloud_list?.[0]
+      ?.code === CloudType.kubernetes;
+  const azStepTitle = t(isK8s ? 'podsAndAvailabilityZone' : 'nodesAndAvailabilityZone');
 
   return useMemo(() => {
     const steps: Step[] = geoPartitions.map((geoPartition, index) => ({
       groupTitle: geoPartition.name,
       subSteps: [
         {
-          title: 'General Settings'
+          title: t('generalSettings')
         },
         ...(index !== 0 || !isNewGeoPartition
           ? [
               {
-                title: 'Regions'
+                title: t('regions')
               },
               {
-                title: 'Availability Zones and Nodes'
+                title: azStepTitle
               }
             ]
           : [])
       ]
     }));
 
-    return [...steps, { groupTitle: 'Review', subSteps: [{ title: 'Summary and Cost' }] }];
-  }, [geoPartitions, activeGeoPartitionIndex, isNewGeoPartition]);
+    return [...steps, { groupTitle: t('review'), subSteps: [{ title: t('summaryAndCost') }] }];
+  }, [geoPartitions, activeGeoPartitionIndex, isNewGeoPartition, azStepTitle, t]);
 }
 
 export type RegionsAndNodesFormType = {
@@ -196,9 +204,12 @@ export const extractRegionsAndNodeDataFromUniverse = (
   providerRegions: Region[]
 ): RegionsAndNodesFormType => {
   const regions: RegionsAndNodesFormType['regions'] = [];
+  const isGeoPartioned = getExistingGeoPartitions(universeData).length > 0;
 
   universeData.spec?.clusters.forEach((cluster) => {
-    cluster.placement_spec?.cloud_list[0].region_list?.forEach((region) => {
+
+    const cloudList = isGeoPartioned ? cluster.partitions_spec?.[0].placement?.cloud_list : cluster.placement_spec?.cloud_list;
+    cloudList?.[0].region_list?.forEach((region) => {
       const regionData = providerRegions.find((r) => r.uuid === region.uuid);
       if (!regionData) return;
       const azs = region?.az_list;
@@ -377,13 +388,13 @@ export const prepareAddGeoPartitionPayload = (
         default_partition: isDefaultNewPartition,
         replication_factor: isDefaultNewPartition
           ? primaryCluster.replication_factor!
-          : getEffectiveReplicationFactorForResilience(gp.resilience)
+          : getEffectiveReplicationFactorForResilience(gp.resilience, gp.nodesAndAvailability)
       };
 
       // New default partition mirrors primary cluster placement unless AZs were configured in the wizard.
       if (isDefaultNewPartition) {
         if (hasConfiguredAvailabilityZones(azs)) {
-          const regionList = getPlacementRegions(gp.resilience, azs);
+          const regionList = getPlacementRegions(gp.resilience, azs, gp.nodesAndAvailability);
           return {
             ...base,
             placement: {
@@ -406,7 +417,7 @@ export const prepareAddGeoPartitionPayload = (
 
       // Match create-universe: per-AZ replication_factor sums to partition RF, drop 0-node AZs,
       // and map leader_preference from preffered.
-      const regionList = getPlacementRegions(gp.resilience, azs);
+      const regionList = getPlacementRegions(gp.resilience, azs, gp.nodesAndAvailability);
 
       return {
         ...base,

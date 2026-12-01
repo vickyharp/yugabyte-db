@@ -74,6 +74,7 @@ export enum CloudType {
   aws = 'aws',
   gcp = 'gcp',
   azu = 'azu',
+  oci = 'oci',
   docker = 'docker',
   onprem = 'onprem',
   kubernetes = 'kubernetes',
@@ -100,7 +101,7 @@ export interface DeviceInfo {
   numVolumes: number;
   diskIops: number | null;
   throughput: number | null;
-  storageClass: 'standard'; // hardcoded in DeviceInfo.java
+  storageClass: string;
   mountPoints: string | null;
   storageType: StorageType | null;
 }
@@ -227,7 +228,17 @@ export enum NodeState {
   Removed = 'Removed',
   Adding = 'Adding',
   BeingDecommissioned = 'BeingDecommissioned',
-  Decommissioned = 'Decommissioned'
+  Decommissioned = 'Decommissioned',
+  InstanceStopping = 'InstanceStopping',
+  InstanceStopped = 'InstanceStopped'
+}
+
+// CloudSpecificInfo.java
+export interface CloudInfo {
+  assignPublicIP?: boolean;
+  private_ip?: string;
+  az?: string;
+  region?: string;
 }
 
 // NodeDetails.java
@@ -237,6 +248,7 @@ export interface NodeDetails {
   nodeUuid: string | null;
   placementUuid: string;
   state: NodeState;
+  cloudInfo?: CloudInfo;
 }
 
 export interface UniverseDetails {

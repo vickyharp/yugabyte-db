@@ -55,14 +55,13 @@ class MasterDdlServiceImpl : public MasterServiceBase, public MasterDdlIf {
     (IsTruncateTableDone)
     (IsYsqlDdlVerificationDone)
     (LaunchBackfillIndexForTable)
+    (StartTableBackfill)
     (ListNamespaces)
     (ListTablegroups)
     (ListTables)
     (ListUDTypes)
     (ReportYsqlDdlTxnStatus)
     (TruncateTable)
-    (RefreshYsqlLease)
-    (RelinquishYsqlLease)
     (RollbackDocdbSchemaToSubtxn)
     (IsRollbackDocdbSchemaToSubtxnDone)
   )
@@ -82,6 +81,13 @@ class MasterDdlServiceImpl : public MasterServiceBase, public MasterDdlIf {
       const ReleaseObjectLocksGlobalRequestPB* req, ReleaseObjectLocksGlobalResponsePB* resp,
       rpc::RpcContext rpc) override {
     server_->catalog_manager_impl()->ReleaseObjectLocksGlobal(req, resp, std::move(rpc));
+  }
+
+  void WaitForLockersMultipleGlobal(
+      const WaitForLockersMultipleGlobalRequestPB* req,
+      WaitForLockersMultipleGlobalResponsePB* resp,
+      rpc::RpcContext rpc) override {
+    server_->catalog_manager_impl()->WaitForLockersMultipleGlobal(req, resp, std::move(rpc));
   }
 };
 

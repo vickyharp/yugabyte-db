@@ -26,9 +26,18 @@ struct od_server {
 	od_relay_t relay;
 	int is_allocated;
 	int is_transaction;
-	/* Copy stmt state */
-	uint64_t done_fail_response_received;
-	uint64_t in_out_response_received;
+	/*
+	 * YB: With CopyInResponse, sync is ignored till CopyDone/CopyFail is received
+	 * from client whereas in CopyOutResponse backend is responsible for sending
+	 * CopyDone/CopyFail packet followed by CopyOutResponse packet which works same
+	 * as any other acknowledgement packets send by postgres.
+	 * Therefore, handling for CopyInResponse is different from CopyOutResponse in conn mgr
+	 * hence using separate counters for them as well as corresponding done/fail packets.
+	 */
+	uint64_t yb_done_fail_for_copy_in_response;
+	uint64_t yb_done_fail_for_copy_out_response;
+	uint64_t yb_in_response_received;
+	uint64_t yb_out_response_received;
 	/**/
 	int deploy_sync;
 	od_stat_state_t stats_state;
@@ -114,6 +123,13 @@ struct od_server {
 	 * number of RFQ == number of Sync is not sufficient for detaching.
 	 */
 	bool yb_has_unsynced_pending_packets;
+
+	/*
+	 * YB: Set on receipt of YbObjectDropped for this server's role. Applied
+	 * (the role's routes are marked inactive) at the next ReadyForQuery or
+	 * when the server is closed.
+	 */
+	bool yb_role_dropped;
 };
 
 static const size_t OD_SERVER_DEFAULT_HASHMAP_SZ = 420;
@@ -128,8 +144,10 @@ static inline void od_server_init(od_server_t *server, int reserve_prep_stmts)
 	server->idle_time = 0;
 	server->is_allocated = 0;
 	server->is_transaction = 0;
-	server->done_fail_response_received = 0;
-	server->in_out_response_received = 0;
+	server->yb_done_fail_for_copy_in_response = 0;
+	server->yb_done_fail_for_copy_out_response = 0;
+	server->yb_in_response_received = 0;
+	server->yb_out_response_received = 0;
 	server->deploy_sync = 0;
 	server->sync_request = 0;
 	server->sync_reply = 0;
@@ -148,6 +166,7 @@ static inline void od_server_init(od_server_t *server, int reserve_prep_stmts)
 	server->yb_marked_for_close = false;
 	server->yb_expiry_time_us = UINT64_MAX;
 	server->yb_has_unsynced_pending_packets = false;
+	server->yb_role_dropped = false;
 
 #ifdef USE_SCRAM
 	od_scram_state_init(&server->scram_state);
@@ -229,6 +248,20 @@ static inline int od_server_synchronized(od_server_t *server)
 	 */
 	return server->sync_request == server->sync_reply &&
 	       !server->yb_has_unsynced_pending_packets;
+}
+
+static inline bool yb_is_server_in_copy_mode(od_server_t *server)
+{
+	uint64_t total_in_out_response_received = server->yb_in_response_received +
+			server->yb_out_response_received;
+	uint64_t total_done_fail_received = server->yb_done_fail_for_copy_in_response +
+			server->yb_done_fail_for_copy_out_response;
+	return total_in_out_response_received != total_done_fail_received;
+}
+
+static inline bool yb_is_server_in_copy_in_mode(od_server_t *server)
+{
+	return server->yb_in_response_received > server->yb_done_fail_for_copy_in_response;
 }
 
 static inline int od_server_grac_shutdown(od_server_t *server)

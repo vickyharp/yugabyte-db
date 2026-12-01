@@ -20,6 +20,7 @@
 #include "yb/server/hybrid_clock.h"
 
 #include "yb/util/bytes_formatter.h"
+#include "yb/util/format.h"
 #include "yb/util/string_trim.h"
 #include "yb/util/test_macros.h"
 #include "yb/util/test_util.h"
@@ -31,7 +32,6 @@ using std::endl;
 
 using yb::server::HybridClock;
 using yb::util::sgn;
-using strings::Substitute;
 
 namespace yb {
 
@@ -90,6 +90,28 @@ TEST(DocHybridTimeTest, TestToString) {
             DocHybridTime(100200300400, 0, 123).ToString());
   ASSERT_EQ("HT{ physical: 100200300400 logical: 2222 w: 123 }",
             DocHybridTime(100200300400, 2222, 123).ToString());
+}
+
+TEST(DocHybridTimeTest, TestToPrettyString) {
+  const char* old_tz = getenv("TZ");
+  ASSERT_EQ(0, setenv("TZ", "America/Los_Angeles", /* overwrite */ 1));
+  tzset();
+  HybridTime::TEST_SetPrettyToString(true);
+  ASSERT_EQ("HT{ years: 31 days: 273 time: 23:10:04 }",
+    DocHybridTime(1002003004000000, 0, kMinWriteId).ToString());
+  ASSERT_EQ("HT{ days: 0 time: 19:50:00.300400 logical: 4095 }",
+    DocHybridTime(100200300400, 4095, 0).ToString());
+  ASSERT_EQ("HT{ days: 22 time: 19:36:40.300400 w: 123 }",
+    DocHybridTime(2000200300400, 0, 123).ToString());
+  ASSERT_EQ("HT{ years: 3 days: 61 time: 01:50:00.300400 logical: 2222 w: 123 }",
+    DocHybridTime(100000200300400, 2222, 123).ToString());
+  // Restore the original TZ.
+  if (old_tz) {
+    ASSERT_EQ(0, setenv("TZ", old_tz, 1));
+  } else {
+    ASSERT_EQ(0, unsetenv("TZ"));
+  }
+  tzset();
 }
 
 TEST(DocHybridTimeTest, TestExactByteRepresentation) {
@@ -176,17 +198,17 @@ TEST(DocHybridTimeTest, TestExactByteRepresentation) {
       if (micros == kYugaEpoch) {
         micros_str = "kYugaEpoch";
       } else if (micros > kYugaEpoch) {
-        micros_str = Substitute("kYugaEpoch + $0", micros - kYugaByteMicrosecondEpoch);
+        micros_str = Format("kYugaEpoch + $0", micros - kYugaByteMicrosecondEpoch);
       } else {
-        micros_str = Substitute("kYugaEpoch - $0", kYugaByteMicrosecondEpoch - micros);
+        micros_str = Format("kYugaEpoch - $0", kYugaByteMicrosecondEpoch - micros);
       }
     } else {
       micros_str = std::to_string(micros) + "LL";
     }
-    cout << Substitute("TestDesc{ R\"#($0)#\",\n"
-                       "          $1, $2, $3 },\n",
-                       t.ActualFormattedByteStr(), micros_str, t.logical,
-                       t.write_id == kMinWriteId ? "kMinWriteId" : std::to_string(t.write_id))
+    cout << Format("TestDesc{ R\"#($0)#\",\n"
+                   "          $1, $2, $3 },\n",
+                   t.ActualFormattedByteStr(), micros_str, t.logical,
+                   t.write_id == kMinWriteId ? "kMinWriteId" : std::to_string(t.write_id))
          << endl;
   }
 

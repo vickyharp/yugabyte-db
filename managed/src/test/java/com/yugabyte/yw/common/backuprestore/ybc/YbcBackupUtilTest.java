@@ -345,6 +345,15 @@ public class YbcBackupUtilTest extends FakeDBApplication {
   }
 
   @Test
+  public void testGetFipsEnabledFromSuccessMarker() {
+    assertEquals(true, YbcBackupUtil.getFipsEnabledFromSuccessMarker("{\"fips_enabled\":true}"));
+    assertEquals(false, YbcBackupUtil.getFipsEnabledFromSuccessMarker("{\"fips_enabled\":false}"));
+    // Markers written before the mode was recorded.
+    assertNull(YbcBackupUtil.getFipsEnabledFromSuccessMarker("{\"ybdb_version\":\"2.20.0.0\"}"));
+    assertNull(YbcBackupUtil.getFipsEnabledFromSuccessMarker(""));
+  }
+
+  @Test
   @Parameters(value = {"backup/ybc_extended_args_backup_keys.json"})
   public void testGetExtendedBackupArgs(String filePath) throws Exception {
     BackupTableParams tableParams = new BackupTableParams();
@@ -371,6 +380,7 @@ public class YbcBackupUtilTest extends FakeDBApplication {
     backupConfig.masterKeyMetadata = keysNode.get("master_key_metadata");
     backupConfig.backupUUID = tableParams.backupUuid.toString();
     backupConfig.customerUUID = tableParams.customerUuid.toString();
+    backupConfig.fipsEnabled = false;
     backupConfig.ysqlMajorVersion = "15";
     backupConfig.ysqlMigrationFiles = Set.of("001_init.sql", "002_add_table.sql");
     BackupTableYbc.Params params = new BackupTableYbc.Params(tableParams, null, defaultUniverse);
@@ -445,6 +455,8 @@ public class YbcBackupUtilTest extends FakeDBApplication {
     when(mockAWSUtil.getRegionLocationsMap(any())).thenCallRealMethod();
     when(mockAWSUtil.getCloudLocationInfo(nullable(String.class), any(), nullable(String.class)))
         .thenCallRealMethod();
+    String appId = "APN_1.1/fortestingpurposes44$";
+    when(mockAWSUtil.getAwsSdkUaAppId()).thenReturn(appId);
     CloudStoreConfig csConfig =
         ybcBackupUtil.createBackupConfig(storageConfig, commonDir, defaultUniverse);
     Map<String, String> s3DefaultCredsMap =
@@ -454,6 +466,7 @@ public class YbcBackupUtilTest extends FakeDBApplication {
             put("AWS_SECRET_ACCESS_KEY", "A-SECRET");
             put("AWS_ENDPOINT", "s3.us-east-1.amazonaws.com");
             put("AWS_DEFAULT_REGION", "us-east-1");
+            put("AWS_SDK_UA_APP_ID", appId);
           }
         };
     Map<String, String> s3Region_1CredsMap =
@@ -463,6 +476,7 @@ public class YbcBackupUtilTest extends FakeDBApplication {
             put("AWS_SECRET_ACCESS_KEY", "A-SECRET");
             put("AWS_ENDPOINT", "s3.ap-south-1.amazonaws.com");
             put("AWS_DEFAULT_REGION", "ap-south-1");
+            put("AWS_SDK_UA_APP_ID", appId);
           }
         };
     Map<String, String> s3Region_2CredsMap =
@@ -472,6 +486,7 @@ public class YbcBackupUtilTest extends FakeDBApplication {
             put("AWS_SECRET_ACCESS_KEY", "A-SECRET");
             put("AWS_ENDPOINT", "s3.eu-south-1.amazonaws.com");
             put("AWS_DEFAULT_REGION", "eu-south-1");
+            put("AWS_SDK_UA_APP_ID", appId);
           }
         };
     assertTrue(csConfig.getDefaultSpec().getCredsMap().equals(s3DefaultCredsMap));

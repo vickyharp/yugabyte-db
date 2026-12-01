@@ -13,6 +13,7 @@
 
 #pragma once
 
+#include <array>
 #include <string>
 
 #include "yb/common/entity_ids_types.h"
@@ -46,6 +47,7 @@ static const uint32_t kPgAttributeTableOid = 1249;    // Hardcoded for pg_attrib
 static const uint32_t kPgEnumTableOid = 3501;         // Hardcoded for pg_enum (in pg_enum.h).
 static const uint32_t kPgTypeTableOid = 1247;         // Hardcoded for pg_type (in pg_type.h)
 static const uint32_t kTemplate1Oid = 1;              // Hardcoded for template1. (in initdb.c)
+static const uint32_t kPgPostgresDbOid = 5;           // Hardcoded for postgres. (in pg_database.h)
 
 // Returns true for database OIDs that are system-internal and should not get
 // per-DB cgroup/pool treatment under QoS.  Currently: system_postgres (the
@@ -60,8 +62,22 @@ static const uint32_t kPgYbInvalidationMessagesTableOid = 8080;
 // Hardcoded for pg_yb_catalog_version (in pg_yb_catalog_version.h).
 static const uint32_t kPgYbCatalogVersionTableOid = 8010;
 
+// Hardcoded for pg_publication (in pg_publication.h).
+static const uint32_t kPgPublicationOid = 6104;
+
 // Hardcoded for pg_publication_rel (in pg_publication_rel.h).
 static const uint32_t kPgPublicationRelOid = 6106;
+
+// Hardcoded for pg_publication_rel_prpubid_index (in pg_publication_rel.h).
+static const uint32_t kPgPublicationRelPrpubidIndexOid = 6116;
+
+// Hardcoded for pg_replication_origin (in pg_replication_origin.h).
+static const uint32_t kPgReplicationOriginOid = 6000;
+
+// Catalog tables that logical replication also polls when
+// ysql_yb_enable_replication_slot_transactional_ddl is on.
+inline constexpr std::array<uint32_t, 3> kTxnDdlCatalogTableOids = {
+    kPgAttributeTableOid, kPgNamespaceTableOid, kPgPublicationRelPrpubidIndexOid};
 
 extern const TableId kPgProcTableId;
 extern const TableId kPgYbCatalogVersionTableId;

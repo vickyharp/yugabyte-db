@@ -62,16 +62,20 @@ typedef scoped_refptr<LeaderElection> LeaderElectionPtr;
 class PeerProxy;
 typedef std::unique_ptr<PeerProxy> PeerProxyPtr;
 
+class PostponedApply;
+using PostponedApplyPtr = std::unique_ptr<PostponedApply>;
+
 class MultiRaftHeartbeatBatcher;
 using MultiRaftHeartbeatBatcherPtr = std::shared_ptr<MultiRaftHeartbeatBatcher>;
+
+using RaftConsensusPtr = std::shared_ptr<RaftConsensus>;
 
 struct LeaderElectionData;
 
 // The elected Leader (this peer) can be in not-ready state because it's not yet synced.
 // The state reflects the real leader status: not-leader, leader-not-ready, leader-ready.
 // Not-ready status means that the leader is not ready to serve up-to-date read requests.
-YB_DEFINE_ENUM(
-    LeaderStatus,
+YB_DEFINE_ENUM(LeaderStatus,
     (NOT_LEADER)
     (LEADER_BUT_NO_OP_NOT_COMMITTED)
     (LEADER_BUT_OLD_LEADER_MAY_HAVE_LEASE)
@@ -85,6 +89,7 @@ using ReplicateMsgs = std::vector<ReplicateMsgPtr>;
 
 YB_STRONGLY_TYPED_BOOL(TEST_SuppressVoteRequest);
 YB_STRONGLY_TYPED_BOOL(PreElection);
+YB_STRONGLY_TYPED_BOOL(FlushConsensusMeta);
 YB_STRONGLY_TYPED_BOOL(HaveMoreMessages);
 
 // Temporary typedef for lightweight protobuf migration

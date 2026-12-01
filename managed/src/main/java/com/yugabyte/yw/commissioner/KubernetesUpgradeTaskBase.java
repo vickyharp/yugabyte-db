@@ -2,6 +2,7 @@
 
 package com.yugabyte.yw.commissioner;
 
+import com.yugabyte.yw.commissioner.TaskExecutor.SubTaskGroup;
 import com.yugabyte.yw.commissioner.UpgradeTaskBase.MastersAndTservers;
 import com.yugabyte.yw.commissioner.UpgradeTaskBase.UpgradeContext;
 import com.yugabyte.yw.commissioner.UserTaskDetails.SubTaskGroupType;
@@ -11,6 +12,7 @@ import com.yugabyte.yw.commissioner.tasks.subtasks.check.CheckOpentelemetryOpera
 import com.yugabyte.yw.commissioner.tasks.subtasks.check.CheckShellConnectivity;
 import com.yugabyte.yw.common.KubernetesManagerFactory;
 import com.yugabyte.yw.common.KubernetesUtil;
+import com.yugabyte.yw.common.PlacementInfoUtil;
 import com.yugabyte.yw.common.Util;
 import com.yugabyte.yw.common.certmgmt.CertificateHelper;
 import com.yugabyte.yw.common.config.UniverseConfKeys;
@@ -30,6 +32,7 @@ import com.yugabyte.yw.models.helpers.NodeDetails;
 import com.yugabyte.yw.models.helpers.PlacementInfo;
 import com.yugabyte.yw.models.helpers.UpgradeDetails;
 import com.yugabyte.yw.models.helpers.UpgradeDetails.YsqlMajorVersionUpgradeState;
+import java.util.ArrayList;
 import java.util.HashMap;
 import java.util.HashSet;
 import java.util.List;
@@ -351,11 +354,17 @@ public abstract class KubernetesUpgradeTaskBase extends KubernetesTaskBase {
             newNamingStyle);
 
     boolean tserverFirst = (upgradeContext != null && upgradeContext.isProcessTServersFirst());
+    this.reconcilePgDataOwnershipToRoot =
+        upgradeContext != null && upgradeContext.isReconcilePgDataOwnershipToRoot();
     YsqlMajorVersionUpgradeState ysqlMajorVersionUpgradeState =
         upgradeContext != null ? upgradeContext.getYsqlMajorVersionUpgradeState() : null;
     UUID rootCAUUID = upgradeContext != null ? upgradeContext.getRootCAUUID() : null;
     boolean useExistingServerCert =
         upgradeContext != null && upgradeContext.isUseExistingServerCert();
+    // Transient post-change universe state (intent not yet persisted in DB). Used by the YSQL
+    // readiness probe in upgradePodsTask to pick the correct port during API toggles (PLAT-21282).
+    Universe targetUniverseState =
+        upgradeContext != null ? upgradeContext.getTargetUniverseState() : null;
     // If upgradeContext is non-null and has non-null useYBDBInbuiltYbc we use that.
     // It will be set for KubernetesToggleImmutableYbc task.
     // Otherwise pick from universe primary cluster userIntent.
@@ -384,7 +393,10 @@ public abstract class KubernetesUpgradeTaskBase extends KubernetesTaskBase {
           ysqlMajorVersionUpgradeState,
           rootCAUUID,
           useExistingServerCert,
-          null /* skipAZs */);
+          null /* skipAZs */,
+          targetUniverseState,
+          false /* useNewMasterDeviceInfo */,
+          false /* useNewTserverDeviceInfo */);
     }
 
     if (upgradeTservers) {
@@ -413,7 +425,10 @@ public abstract class KubernetesUpgradeTaskBase extends KubernetesTaskBase {
           ysqlMajorVersionUpgradeState,
           rootCAUUID,
           useExistingServerCert,
-          null /* skipAZs */);
+          null /* skipAZs */,
+          targetUniverseState,
+          false /* useNewMasterDeviceInfo */,
+          false /* useNewTserverDeviceInfo */);
 
       if (enableYbc) {
         Set<NodeDetails> primaryTservers = new HashSet<>(universe.getTServersInPrimaryCluster());
@@ -464,7 +479,10 @@ public abstract class KubernetesUpgradeTaskBase extends KubernetesTaskBase {
             ysqlMajorVersionUpgradeState,
             rootCAUUID,
             useExistingServerCert,
-            null /* skipAZs */);
+            null /* skipAZs */,
+            targetUniverseState,
+            false /* useNewMasterDeviceInfo */,
+            false /* useNewTserverDeviceInfo */);
 
         if (enableYbc) {
           Set<NodeDetails> replicaTservers =
@@ -501,7 +519,15 @@ public abstract class KubernetesUpgradeTaskBase extends KubernetesTaskBase {
           ysqlMajorVersionUpgradeState,
           rootCAUUID,
           useExistingServerCert,
-          null /* skipAZs */);
+          null /* skipAZs */,
+          targetUniverseState,
+          false /* useNewMasterDeviceInfo */,
+          false /* useNewTserverDeviceInfo */);
+    }
+
+    // POD_DELETE restarts pods on the template they already have.
+    if (upgradeMasters && upgradeTservers && commandType == CommandType.HELM_UPGRADE) {
+      createRecordNodeExporterTlsTask(softwareVersion);
     }
   }
 
@@ -650,6 +676,10 @@ public abstract class KubernetesUpgradeTaskBase extends KubernetesTaskBase {
         }
       }
     }
+
+    if (isMasterChanged && isTServerChanged) {
+      createRecordNodeExporterTlsTask(softwareVersion);
+    }
   }
 
   @FunctionalInterface
@@ -793,6 +823,10 @@ public abstract class KubernetesUpgradeTaskBase extends KubernetesTaskBase {
 
   private void createCheckShellConnectivityTask() {
     Universe universe = getUniverse();
+    if (!confGetter.getConfForScope(universe, UniverseConfKeys.checkShellConnectivity)) {
+      log.info("Skipping shell connectivity check.");
+      return;
+    }
     UniverseDefinitionTaskParams.UserIntent userIntent =
         universe.getUniverseDetails().getPrimaryCluster().userIntent;
     if (userIntent.enableClientToNodeEncrypt) {
@@ -859,25 +893,56 @@ public abstract class KubernetesUpgradeTaskBase extends KubernetesTaskBase {
           new KubernetesUpgradeCommonParams(universe, cluster, confGetter);
       // override the software version to the new version
       upgradeParams.setYbSoftwareVersion(softwareVersion);
+      // A read replica has its own helm releases and only tservers. Treating it as the primary
+      // makes POD_INFO replace the primary's nodes and the helm upgrade resize the primary.
+      boolean isReadOnlyCluster =
+          cluster.clusterType == UniverseDefinitionTaskParams.ClusterType.ASYNC;
       createSingleKubernetesExecutorTask(
           universe.getName(),
           CommandType.POD_INFO,
           cluster.getOverallPlacement(),
-          false /*isReadOnlyCluster*/);
+          isReadOnlyCluster);
       // Helm upgrade
       upgradePodsNonRestart(
           universe.getName(),
           upgradeParams.getPlacement(),
           upgradeParams.getMasterAddresses(),
-          ServerType.EITHER,
+          isReadOnlyCluster ? ServerType.TSERVER : ServerType.EITHER,
           upgradeParams.getYbSoftwareVersion(),
           upgradeParams.getUniverseOverrides(),
           upgradeParams.getAzOverrides(),
           upgradeParams.isNewNamingStyle(),
-          false /* isReadOnlyCluster */,
+          isReadOnlyCluster,
           upgradeParams.isEnableYbc(),
           upgradeParams.getYbcSoftwareVersion(),
           ysqlMajorVersionUpgradeState);
     }
+  }
+
+  /**
+   * Checks that every pod of every cluster runs {@code ybSoftwareVersion}. POD_INFO replaces the
+   * universe nodes on each roll, so the nodes are named from the placement, as the rolls name them,
+   * rather than taken from the universe before the task ran.
+   */
+  protected SubTaskGroup createCheckSoftwareVersionTaskForPods(
+      Universe universe, String ybSoftwareVersion) {
+    List<NodeDetails> nodes = new ArrayList<>();
+    for (Cluster cluster : universe.getUniverseDetails().clusters) {
+      boolean isReadOnlyCluster =
+          cluster.clusterType == UniverseDefinitionTaskParams.ClusterType.ASYNC;
+      KubernetesPlacement placement =
+          new KubernetesPlacement(cluster.getOverallPlacement(), isReadOnlyCluster);
+      boolean isMultiAz = PlacementInfoUtil.isMultiAZ(Util.getSingleProvider(cluster));
+      List<ServerType> serverTypes =
+          isReadOnlyCluster
+              ? List.of(ServerType.TSERVER)
+              : List.of(ServerType.MASTER, ServerType.TSERVER);
+      for (ServerType serverType : serverTypes) {
+        getPodsToAdd(placement, null, serverType, isMultiAz, isReadOnlyCluster)
+            .values()
+            .forEach(nodes::addAll);
+      }
+    }
+    return createCheckSoftwareVersionTask(nodes, ybSoftwareVersion);
   }
 }

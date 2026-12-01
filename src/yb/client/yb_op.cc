@@ -65,6 +65,7 @@
 
 #include "yb/util/async_util.h"
 #include "yb/util/flags.h"
+#include "yb/util/format.h"
 #include "yb/util/result.h"
 #include "yb/util/status_format.h"
 #include "yb/yql/pggate/util/ybc_guc.h"
@@ -86,14 +87,6 @@ using std::string;
 
 namespace {
 
-void SetPartitionKey(const Slice& value, LWPgsqlReadRequestPB* request) {
-  request->dup_partition_key(value);
-}
-
-void SetPartitionKey(const Slice& value, LWPgsqlWriteRequestPB* request) {
-  request->dup_partition_key(value);
-}
-
 template <typename Req>
 void GetPartitionKey(const Req& request, std::string* partition_key) {
   if (request.has_partition_key()) {
@@ -103,298 +96,9 @@ void GetPartitionKey(const Req& request, std::string* partition_key) {
   }
 }
 
-template <typename Req>
-Result<const PartitionKey&> FindPartitionKeyByUpperBound(
-    std::reference_wrapper<const TablePartitionList> partition_list, const Req& request) {
-  const auto& partitions = partition_list.get();
-  if (!request.has_upper_bound()) {
-    return partitions.back();
-  }
-
-  const auto& key = request.upper_bound().key();
-  auto idx = FindPartitionStartIndex(partitions, key);
-  if (!request.upper_bound().is_inclusive() && key == partitions[idx]) {
-    --idx;
-  }
-  return partitions[idx];
-}
-
-template<class Req>
-bool IsNonIndexBackwardScan(const Req& request) {
-  return !request.has_index_request() && !request.is_forward_scan();
-}
-
-// Returns true if backward scan may depend on partitions change (for example, due to tablet
-// splitting). Currently, there's only one case: if table is range partitioned and a request
-// is non-index request, then additional action may be required to correctly handle a backward
-// scan (for example, to adjust partition key).
-bool IsPartitionsChangeDependantBackwardScan(const YBPgsqlReadOp& read_op) {
-  return !read_op.table()->IsHashPartitioned() && IsNonIndexBackwardScan(read_op.request());
-}
-
-template<class Req>
-Status InitHashPartitionKey(
-    const Schema& schema, const dockv::PartitionSchema& partition_schema, Req* request) {
-  // Seek a specific partition_key from read_request.
-  // 1. Not specified hash condition - Full scan.
-  // 2. paging_state -- Set by server to continue current request.
-  // 3. hash column values -- Given to scan ONE SET of specific hash values.
-  // 4. lower and upper bound -- Set by PgGate to query a specific set of hash values.
-  // 5. range and regular condition - These are filter expression and will be processed by DocDB.
-  //    Shouldn't we able to set RANGE boundary here?
-
-  // If primary index lookup using ybctid requests are batched, there is a possibility that tablets
-  // might get split after the batch of requests have been prepared. Hence, we need to execute the
-  // prepared request in both tablet partitions. For this purpose, we use paging state to continue
-  // executing the request in the second sub-partition after completing the first sub-partition.
-  //
-  // batched ybctids
-  // In order to represent a single ybctid or a batch of ybctids, we leverage the lower bound and
-  // upper bounds to set hash codes and max hash codes.
-
-  bool has_paging_state = request->paging_state().has_next_partition_key() ||
-      request->index_request().paging_state().has_next_partition_key();
-  if (has_paging_state) {
-    // If this is a subsequent query, use the partition key from the paging state. This is only
-    // supported for forward scan.
-    auto *paging_state = &request->paging_state();
-    if (request->has_index_request()) {
-      paging_state = &request->index_request().paging_state();
-    }
-
-    SetPartitionKey(paging_state->next_partition_key(), request);
-
-    // Check that the paging state hash_code is within [ hash_code, max_hash_code ] bounds.
-    if (schema.num_hash_key_columns() > 0 && !request->partition_key().empty()) {
-      uint16 paging_state_hash_code = dockv::PartitionSchema::DecodeMultiColumnHashValue(
-          request->partition_key());
-      if ((request->has_hash_code() && paging_state_hash_code < request->hash_code()) ||
-          (request->has_max_hash_code() && paging_state_hash_code > request->max_hash_code())) {
-        return STATUS_SUBSTITUTE(
-            InternalError,
-            "Out of bounds partition key found in paging state:"
-            "Query's partition bounds: [$0, $1], paging state partition: $2",
-            request->has_hash_code() ? request->hash_code() : 0,
-            request->has_max_hash_code() ? request->max_hash_code() : 0,
-            paging_state_hash_code);
-      }
-      request->set_hash_code(paging_state_hash_code);
-    }
-  } else if (!request->partition_column_values().empty()) {
-    // If hashed columns are set, use them to compute the exact key and set the bounds
-    SetPartitionKey(
-        VERIFY_RESULT(partition_schema.EncodePgsqlHash(request->partition_column_values())),
-        request);
-
-    // Make sure given key is not smaller than lower bound (if any)
-    if (request->has_hash_code()) {
-      auto hash_code = static_cast<uint16>(request->hash_code());
-      auto lower_bound = dockv::PartitionSchema::EncodeMultiColumnHashValue(hash_code);
-      if (request->partition_key() < lower_bound) {
-        SetPartitionKey(std::move(lower_bound), request);
-      }
-    }
-
-    // Make sure given key is not bigger than upper bound (if any)
-    if (request->has_max_hash_code()) {
-      auto hash_code = static_cast<uint16>(request->max_hash_code());
-      auto upper_bound = dockv::PartitionSchema::EncodeMultiColumnHashValue(hash_code);
-      if (request->partition_key() > upper_bound) {
-        SetPartitionKey(std::move(upper_bound), request);
-      }
-    }
-
-    if (!request->partition_key().empty()) {
-      // If one specific partition_key is found, set both bounds to equal partition key now because
-      // this is a point get.
-      auto hash_code = dockv::PartitionSchema::DecodeMultiColumnHashValue(request->partition_key());
-      request->set_hash_code(hash_code);
-      request->set_max_hash_code(hash_code);
-    }
-
-  } else if (AreBoundsHashCode(*request)) {
-    // lower_bound / upper_bound are set to hash codes. This is possible during upgrade if the
-    // AutoFlag yb_allow_dockey_bounds is false to maintain backward compatibility.
-    DCHECK(dockv::PartitionSchema::IsValidHashPartitionKeyBound(request->lower_bound().key()));
-    DCHECK(dockv::PartitionSchema::IsValidHashPartitionKeyBound(request->upper_bound().key()));
-
-    SetPartitionKey(request->lower_bound().key(), request);
-
-    // Translate to hash-code bounds as well.
-    if (request->has_lower_bound()) {
-      auto hash = dockv::PartitionSchema::DecodeMultiColumnHashValue(request->lower_bound().key());
-      if (!request->lower_bound().is_inclusive()) {
-        ++hash;
-      }
-      request->set_hash_code(hash);
-    }
-    if (request->has_upper_bound()) {
-      auto hash = dockv::PartitionSchema::DecodeMultiColumnHashValue(request->upper_bound().key());
-      if (!request->upper_bound().is_inclusive()) {
-        --hash;
-      }
-      request->set_max_hash_code(hash);
-    }
-  } else if (request->has_lower_bound() || request->has_upper_bound()) {
-    // lower_bound / upper_bound are set to dockeys.
-
-    if (request->has_lower_bound()) {
-      const auto lower_bound_hash_code =
-          VERIFY_RESULT(dockv::DocKey::DecodeHash(request->lower_bound().key()));
-      request->set_hash_code(lower_bound_hash_code);
-    }
-
-    if (request->has_upper_bound()) {
-      const auto upper_bound_hash_code =
-          VERIFY_RESULT(dockv::DocKey::DecodeHash(request->upper_bound().key()));
-      request->set_max_hash_code(upper_bound_hash_code);
-    }
-
-    auto partition_key = dockv::PartitionSchema::EncodeMultiColumnHashValue(request->hash_code());
-    SetPartitionKey(std::move(partition_key), request);
-  } else {
-    // Full scan. Default to empty key.
-    request->clear_partition_key();
-  }
-
-  // Validate that the bounds are hash codes when the AutoFlag yb_allow_dockey_bounds is false and
-  // vice-versa.
-  if (request->has_lower_bound() || request->has_upper_bound()) {
-    DCHECK(AreBoundsHashCode(*request) ^ yb_allow_dockey_bounds);
-  }
-
-  return Status::OK();
-}
-
-template<class Req>
-Status InitRangePartitionKey(
-    const Schema& schema, const TablePartitionList& partitions, Req* request) {
-  // Seek a specific partition_key from read_request.
-  // 1. Not specified range condition - Full scan.
-  // 2. paging_state -- Set by server to continue the same request.
-  // 3. upper and lower bound -- Set by PgGate to fetch rows within a boundary.
-
-  if (request->has_paging_state() &&
-      request->paging_state().has_next_partition_key()) {
-    // If this is a subsequent query, use the partition key from the paging state.
-    SetPartitionKey(request->paging_state().next_partition_key(), request);
-  } else if (IsNonIndexBackwardScan(*request)) {
-    // A special case for backward scan: partition is selected on base of upper bound.
-    const auto& key = VERIFY_RESULT_REF(FindPartitionKeyByUpperBound(partitions, *request));
-    SetPartitionKey(key, request);
-  } else if (request->has_lower_bound()) {
-    // If the read request provides a scan boundary, use that to derive the partition key.
-    SetPartitionKey(request->lower_bound().key(), request);
-  } else {
-    // Full scan: start from first or last partition depending on scan direction.
-    if (request->is_forward_scan()) {
-      request->clear_partition_key();
-    } else {
-      SetPartitionKey(partitions.back(), request);
-    }
-    return Status::OK();
-  }
-
-  return Status::OK();
-}
-
-template <class Col>
-Result<std::vector<dockv::KeyEntryValue>> GetRangeComponents(
-    const Schema& schema, const Col& range_cols, const bool lower_bound) {
-  size_t column_idx = 0;
-  auto range_cols_it = range_cols.begin();
-  const auto num_range_key_columns = schema.num_range_key_columns();
-  dockv::KeyEntryValues result;
-  for (const auto& col_id : schema.column_ids()) {
-    if (!schema.is_range_column(col_id)) {
-      continue;
-    }
-
-    const ColumnSchema& column_schema = VERIFY_RESULT(schema.column_by_id(col_id));
-
-    if (schema.table_properties().partitioning_version() > 0) {
-      if (column_idx < static_cast<size_t>(range_cols.size())) {
-        result.push_back(dockv::KeyEntryValue::FromQLValuePBForKey(
-            range_cols_it->value(), column_schema.sorting_type()));
-      } else {
-        result.emplace_back(
-            lower_bound ? dockv::KeyEntryType::kLowest : dockv::KeyEntryType::kHighest);
-      }
-    } else {
-      if (column_idx >= static_cast<size_t>(range_cols.size()) ||
-          range_cols_it->value().value_case() == QLValuePB::VALUE_NOT_SET) {
-        result.emplace_back(
-            lower_bound ? dockv::KeyEntryType::kLowest : dockv::KeyEntryType::kHighest);
-      } else {
-        result.push_back(dockv::KeyEntryValue::FromQLValuePB(
-            range_cols_it->value(), column_schema.sorting_type()));
-      }
-    }
-
-    ++range_cols_it;
-    if (++column_idx == num_range_key_columns) {
-      break;
-    }
-  }
-
-  if (!lower_bound) {
-    result.emplace_back(dockv::KeyEntryType::kHighest);
-  }
-  return result;
-}
-
-template <class Col>
-Result<std::string> GetRangePartitionKey(
-    const Schema& schema, const Col& range_cols) {
-  RSTATUS_DCHECK(!schema.num_hash_key_columns(), IllegalState,
-      "Cannot get range partition key for hash partitioned table");
-
-  auto range_components = VERIFY_RESULT(GetRangeComponents(schema, range_cols, true));
-  return dockv::DocKey(std::move(range_components)).Encode().ToStringBuffer();
-}
-
-template<class Req>
-Status InitReadPartitionKey(
-    const Schema& schema, const dockv::PartitionSchema& partition_schema,
-    const TablePartitionList& partitions, Req* request) {
-  if (schema.num_hash_key_columns() > 0) {
-    return InitHashPartitionKey(schema, partition_schema, request);
-  }
-
-  return InitRangePartitionKey(schema, partitions, request);
-}
-
-template<class Req>
-Status InitWritePartitionKey(
-    const Schema& schema, const dockv::PartitionSchema& partition_schema, Req* request) {
-  const auto& ybctid = request->ybctid_column_value().value();
-  if (schema.num_hash_key_columns() > 0) {
-    if (!IsNull(ybctid)) {
-      const uint16 hash_code = VERIFY_RESULT(dockv::DocKey::DecodeHash(ybctid.binary_value()));
-      request->set_hash_code(hash_code);
-      SetPartitionKey(dockv::PartitionSchema::EncodeMultiColumnHashValue(hash_code), request);
-      return Status::OK();
-    }
-
-    // Computing the partition_key.
-    SetPartitionKey(
-        VERIFY_RESULT(partition_schema.EncodePgsqlHash(request->partition_column_values())),
-        request);
-    return Status::OK();
-  } else {
-    // Range partitioned table
-    if (!IsNull(ybctid)) {
-      SetPartitionKey(ybctid.binary_value(), request);
-      return Status::OK();
-    }
-
-    // Computing the range key.
-    SetPartitionKey(
-        VERIFY_RESULT(GetRangePartitionKey(schema, request->range_column_values())),
-        request);
-    return Status::OK();
-  }
-}
+// Partition-key computation lives in yb_dockv so callers that must not link yb_client can route.
+using dockv::GetRangeComponents;
+using dockv::GetRangePartitionKey;
 
 template <class Req>
 Status DoGetRangePartitionBounds(const Schema& schema,
@@ -515,9 +219,8 @@ std::string YBRedisWriteOp::ToString() const {
   return Format("REDIS_WRITE $0", redis_write_request_->key_value().key());
 }
 
-void YBRedisWriteOp::SetHashCode(uint16_t hash_code) {
-  hash_code_ = hash_code;
-  redis_write_request_->mutable_key_value()->set_hash_code(hash_code);
+uint16_t YBRedisWriteOp::hash_code() const {
+  return redis_write_request_->key_value().hash_code();
 }
 
 std::string_view YBRedisWriteOp::GetKey() const {
@@ -526,7 +229,12 @@ std::string_view YBRedisWriteOp::GetKey() const {
 
 Status YBRedisWriteOp::GetPartitionKey(std::string *partition_key) const {
   const Slice& slice(redis_write_request_->key_value().key());
-  return table_->partition_schema().EncodeRedisKey(slice, partition_key);
+  RETURN_NOT_OK(table_->partition_schema().EncodeRedisKey(slice, partition_key));
+  if (!partition_key->empty()) {
+    auto hash_code = dockv::PartitionSchema::DecodeMultiColumnHashValue(*partition_key);
+    redis_write_request_->mutable_key_value()->set_hash_code(hash_code);
+  }
+  return Status::OK();
 }
 
 // YBRedisReadOp -----------------------------------------------------------------
@@ -543,9 +251,8 @@ std::string YBRedisReadOp::ToString() const {
   return Format("REDIS_READ $0", redis_read_request_->key_value().key());
 }
 
-void YBRedisReadOp::SetHashCode(uint16_t hash_code) {
-  hash_code_ = hash_code;
-  redis_read_request_->mutable_key_value()->set_hash_code(hash_code);
+uint16_t YBRedisReadOp::hash_code() const {
+  return redis_read_request_->key_value().hash_code();
 }
 
 std::string_view YBRedisReadOp::GetKey() const {
@@ -554,12 +261,17 @@ std::string_view YBRedisReadOp::GetKey() const {
 
 Status YBRedisReadOp::GetPartitionKey(std::string *partition_key) const {
   if (!redis_read_request_->key_value().has_key()) {
-    *partition_key = dockv::PartitionSchema::EncodeMultiColumnHashValue(
-        redis_read_request_->key_value().hash_code());
+    auto hash_code = redis_read_request_->key_value().hash_code();
+    *partition_key = dockv::PartitionSchema::EncodeMultiColumnHashValue(hash_code);
     return Status::OK();
   }
   const Slice& slice(redis_read_request_->key_value().key());
-  return table_->partition_schema().EncodeRedisKey(slice, partition_key);
+  RETURN_NOT_OK(table_->partition_schema().EncodeRedisKey(slice, partition_key));
+  if (!partition_key->empty()) {
+    auto hash_code = dockv::PartitionSchema::DecodeMultiColumnHashValue(*partition_key);
+    redis_read_request_->mutable_key_value()->set_hash_code(hash_code);
+  }
+  return Status::OK();
 }
 
 //--------------------------------------------------------------------------------------------------
@@ -629,12 +341,13 @@ std::string YBqlWriteOp::ToString() const {
 }
 
 Status YBqlWriteOp::GetPartitionKey(string* partition_key) const {
-  return table_->partition_schema().EncodeKey(ql_write_request_->hashed_column_values(),
-                                              partition_key);
-}
-
-void YBqlWriteOp::SetHashCode(const uint16_t hash_code) {
-  ql_write_request_->set_hash_code(hash_code);
+  RETURN_NOT_OK(table_->partition_schema().EncodeKey(
+      ql_write_request_->hashed_column_values(), partition_key));
+  if (table_->partition_schema().IsHashPartitioning()) {
+    ql_write_request_->set_hash_code(
+        dockv::PartitionSchema::DecodeMultiColumnHashValue(*partition_key));
+  }
+  return Status::OK();
 }
 
 uint16_t YBqlWriteOp::GetHashCode() const {
@@ -771,10 +484,6 @@ std::string YBqlReadOp::ToString() const {
   return Format("QL_READ $0", *ql_read_request_);
 }
 
-void YBqlReadOp::SetHashCode(const uint16_t hash_code) {
-  ql_read_request_->set_hash_code(hash_code);
-}
-
 Status YBqlReadOp::GetPartitionKey(string* partition_key) const {
   if (!ql_read_request_->hashed_column_values().empty()) {
     // If hashed columns are set, use them to compute the exact key and set the bounds
@@ -831,12 +540,12 @@ Status YBqlReadOp::GetPartitionKey(string* partition_key) const {
             paging_state_hash_code < ql_read_request_->hash_code()) ||
         (ql_read_request_->has_max_hash_code() &&
             paging_state_hash_code > ql_read_request_->max_hash_code())) {
-      return STATUS_SUBSTITUTE(InternalError,
-                               "Out of bounds partition key found in paging state:"
-                               "Query's partition bounds: [$0, $1], paging state partition: $2",
-                               ql_read_request_->hash_code(),
-                               ql_read_request_->max_hash_code() ,
-                               paging_state_hash_code);
+      return STATUS_FORMAT(InternalError,
+                           "Out of bounds partition key found in paging state:"
+                           "Query's partition bounds: [$0, $1], paging state partition: $2",
+                           ql_read_request_->hash_code(),
+                           ql_read_request_->max_hash_code() ,
+                           paging_state_hash_code);
     }
 
     ql_read_request_->set_hash_code(paging_state_hash_code);
@@ -943,16 +652,12 @@ std::string YBPgsqlWriteOp::ToString() const {
       (write_time_ ? " write_time: " + write_time_.ToString() : ""), ResponseSuffix(response()));
 }
 
-void YBPgsqlWriteOp::SetHashCode(const uint16_t hash_code) {
-  request_->set_hash_code(hash_code);
-}
-
 Status YBPgsqlWriteOp::GetPartitionKey(std::string* partition_key) const {
   if (!own_request_) {
     client::GetPartitionKey(*request_, partition_key);
     return Status::OK();
   }
-  RETURN_NOT_OK(InitWritePartitionKey(
+  RETURN_NOT_OK(dockv::InitPartitionKey(
       table_->InternalSchema(), table_->partition_schema(), request_));
   *partition_key = std::move(*request_->mutable_partition_key());
   return Status::OK();
@@ -985,10 +690,6 @@ std::string YBPgsqlReadOp::ToString() const {
   return Format("PGSQL_READ $0$1", *request_, ResponseSuffix(response()));
 }
 
-void YBPgsqlReadOp::SetHashCode(const uint16_t hash_code) {
-  request_->set_hash_code(hash_code);
-}
-
 std::vector<ColumnSchema> YBPgsqlReadOp::MakeColumnSchemasFromRequest() const {
   // Tests don't have access to the QL internal statement object, so they have to use rsrow
   // descriptor from the read request.
@@ -1005,23 +706,36 @@ void YBPgsqlReadOp::SetUsedReadTime(const ReadHybridTime& used_time, const Table
   used_tablet_ = tablet;
 }
 
-Status YBPgsqlReadOp::GetPartitionKey(std::string* partition_key) const {
-  // This instance's partition_key may have stale value in case of backward scan and dynamically
-  // changed partitions. New key is calculated on-the-fly.
-  if (IsPartitionsChangeDependantBackwardScan(*this)) {
-    *partition_key = VERIFY_RESULT_REF(
-        FindPartitionKeyByUpperBound(*table_->GetPartitionsShared(), *request_));
-    return Status::OK();
+void GetPartitionKeyForBackwardScan(
+    std::reference_wrapper<const TablePartitionList> partition_list, std::string* partition_key) {
+  const auto& partitions = partition_list.get();
+  if (partition_key->empty()) {
+    *partition_key = partitions.back();
+  } else {
+    auto idx = FindPartitionStartIndex(partitions, *partition_key);
+    if (partitions[idx] == *partition_key) {
+      CHECK_GT(idx, 0) << "Invalid partition key: " << Slice(*partition_key).ToDebugHexString();
+      --idx;
+    }
+    *partition_key = partitions[idx];
   }
+}
+
+Status YBPgsqlReadOp::GetPartitionKey(std::string* partition_key) const {
   if (!own_request_) {
     client::GetPartitionKey(*request_, partition_key);
+    if (!request_->is_forward_scan()) {
+      GetPartitionKeyForBackwardScan(*(table_->GetPartitionsShared()), partition_key);
+    }
     return Status::OK();
   }
 
-  RETURN_NOT_OK(InitReadPartitionKey(
-      table_->InternalSchema(), table_->partition_schema(), *(table_->GetPartitionsShared()),
-      request_));
+  RETURN_NOT_OK(dockv::InitPartitionKey(
+      table_->InternalSchema(), table_->partition_schema(), request_));
   *partition_key = std::move(*request_->mutable_partition_key());
+  if (!request_->is_forward_scan()) {
+    GetPartitionKeyForBackwardScan(*(table_->GetPartitionsShared()), partition_key);
+  }
   return Status::OK();
 }
 
@@ -1050,19 +764,19 @@ std::string YBPgsqlLockOp::ToString() const {
   return Format("ADVISORY LOCK $0", request_.ShortDebugString());
 }
 
-void YBPgsqlLockOp::SetHashCode(uint16_t hash_code) {
-  request_.set_hash_code(hash_code);
-}
-
 Status YBPgsqlLockOp::GetPartitionKey(std::string* partition_key) const {
   if (request_.lock_id().lock_partition_column_values().size()) {
-    return table_->partition_schema().EncodeKey(
-        request_.lock_id().lock_partition_column_values(), partition_key);
-  }
-  RSTATUS_DCHECK(
+    RETURN_NOT_OK(table_->partition_schema().EncodeKey(
+        request_.lock_id().lock_partition_column_values(), partition_key));
+  } else {
+    RSTATUS_DCHECK(
       !request_.is_lock() && tablet() != nullptr,
       IllegalState, "");
-  *partition_key = tablet()->partition().partition_key_start();
+    *partition_key = tablet()->partition().partition_key_start();
+  }
+  if (!partition_key->empty() && table_->partition_schema().IsHashPartitioning()) {
+    request_.set_hash_code(dockv::PartitionSchema::DecodeMultiColumnHashValue(*partition_key));
+  }
   return Status::OK();
 }
 
@@ -1158,20 +872,20 @@ Status YBNoOp::Execute(YBClient* client, const dockv::YBPartialRow& key) {
 }
 
 bool YBPgsqlReadOp::should_apply_intents(IsolationLevel isolation_level) {
-  return isolation_level == IsolationLevel::SERIALIZABLE_ISOLATION ||
+  return (isolation_level == IsolationLevel::SERIALIZABLE_ISOLATION && !force_snapshot_read_) ||
          IsValidRowMarkType(GetRowMarkTypeFromPB(*request_));
 }
 
 Status InitPartitionKey(
     const Schema& schema, const dockv::PartitionSchema& partition_schema,
-    const TablePartitionList& partitions, LWPgsqlReadRequestPB* request) {
-  return InitReadPartitionKey(schema, partition_schema, partitions, request);
+    LWPgsqlReadRequestPB* request) {
+  return dockv::InitPartitionKey(schema, partition_schema, request);
 }
 
 Status InitPartitionKey(
     const Schema& schema, const dockv::PartitionSchema& partition_schema,
     LWPgsqlWriteRequestPB* request) {
-  return InitWritePartitionKey(schema, partition_schema, request);
+  return dockv::InitPartitionKey(schema, partition_schema, request);
 }
 
 Status GetRangePartitionBounds(const Schema& schema,
@@ -1190,12 +904,7 @@ Status GetRangePartitionBounds(const Schema& schema,
 
 bool IsTolerantToPartitionsChange(const YBOperation& op) {
   return (op.type() != YBOperation::PGSQL_READ) ||
-      !IsPartitionsChangeDependantBackwardScan(down_cast<const YBPgsqlReadOp&>(op));
-}
-
-Result<const PartitionKey&> TEST_FindPartitionKeyByUpperBound(
-    const TablePartitionList& partitions, const PgsqlReadRequestPB& request) {
-  return FindPartitionKeyByUpperBound(partitions, request);
+      (down_cast<const YBPgsqlReadOp&>(op)).request().is_forward_scan();
 }
 
 }  // namespace client

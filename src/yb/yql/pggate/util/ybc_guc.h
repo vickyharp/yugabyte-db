@@ -13,7 +13,11 @@
 // the License.
 //
 
-#pragma once
+// YB: include guard instead of pragma once: this header is installed into
+// the PostgreSQL server include directory, and pragma once does not
+// deduplicate identical copies of a header visible via two paths.
+#ifndef YB_YQL_PGGATE_UTIL_YBC_GUC_H
+#define YB_YQL_PGGATE_UTIL_YBC_GUC_H
 
 #include <stdbool.h>  // Needed for bool in C.
 #include <stdint.h>
@@ -140,6 +144,12 @@ extern bool yb_enable_pg_export_snapshot;
 extern bool yb_enable_replication_slot_consumption;
 
 /*
+ * Guc variable that enables the query API (pull model) for logical replication
+ * via pg_logical_slot_get/peek_changes and their binary variants.
+ */
+extern bool yb_enable_replication_slot_query_api;
+
+/*
  * GUC variable that enables ALTER TABLE rewrite operations.
  */
 extern bool yb_enable_alter_table_rewrite;
@@ -171,6 +181,18 @@ extern char* yb_default_replica_identity;
 extern bool yb_enable_consistent_replication_from_hash_range;
 
 /*
+ * GUC variable that enables acquiring a cluster-wide exclusive advisory lock while a replication
+ * slot is in use, so that only one consumer can use it at a time across the universe.
+ */
+extern bool yb_enable_replication_slot_exclusive_lock;
+
+/*
+ * GUC variable bounding the number of advisory-lock RPC retries for
+ * DROP_REPLICATION_SLOT ... WAIT. 0 means retry indefinitely.
+ */
+extern int yb_replication_slot_wait_max_retries;
+
+/*
  * GUC variable that enables streaming tables without primary key to CDCSDK logical replication
  * streams.
  */
@@ -182,7 +204,9 @@ extern bool yb_cdcsdk_stream_tables_without_primary_key;
  */
 extern bool yb_cdcsdk_allow_dml_without_pk;
 
-extern bool enable_object_locking_infra;
+extern bool yb_enable_replication_slot_transactional_ddl;
+
+extern bool yb_enable_global_object_locking_infra;
 
 extern bool yb_enable_ddl_savepoint_infra;
 
@@ -210,6 +234,9 @@ extern int yb_xcluster_consistency_level;
 extern uint64_t yb_read_time;
 extern bool yb_is_read_time_ht;
 extern bool yb_disable_catalog_version_check;
+
+/* Makes yb_read_time apply only to user tables; the catalog is read as of now. */
+extern bool yb_read_time_skip_catalog;
 
 /*
  * Allows for customizing the number of rows to be prefetched.
@@ -246,9 +273,14 @@ extern int yb_walsender_poll_sleep_duration_nonempty_ms;
 extern int yb_walsender_poll_sleep_duration_empty_ms;
 
 /*
- * GUC flag: Specifies the maximum number of changes kept in memory per transaction in reorder
- * buffer, which is used in streaming changes via logical replication. After that changes are
- * spooled to disk.
+ * GUC flag: Specifies the maximum memory in kilobytes used by the reorder buffer before logical
+ * replication changes are streamed or spilled to disk.
+ */
+extern int yb_reorderbuffer_max_memory_kb;
+
+/*
+ * Deprecated GUC: use yb_reorderbuffer_max_memory_kb instead. Originally specified the
+ * maximum number of changes kept in memory per transaction in the reorder buffer.
  */
 extern int yb_reorderbuffer_max_changes_in_memory;
 
@@ -256,6 +288,7 @@ extern int yb_reorderbuffer_max_changes_in_memory;
  * Allows for customizing the maximum size of a batch of explicit row lock operations.
  */
 extern int yb_explicit_row_locking_batch_size;
+extern int yb_explicit_row_lock_skip_locked_max_read_ahead;
 
 /*
  * Ease transition to YSQL by reducing read restart errors for new apps.
@@ -280,6 +313,19 @@ typedef enum {
 
 /* GUC for the enum above. */
 extern int yb_read_after_commit_visibility;
+
+/*
+ * Controls which transactions publish a per-database history retention pin, protecting their
+ * read snapshot from history cutoff advancement cluster-wide.
+ */
+typedef enum {
+  YB_DB_HISTORY_RETENTION_PIN_MODE_NONE = 0,
+  YB_DB_HISTORY_RETENTION_PIN_MODE_DDL_ONLY = 1,
+  YB_DB_HISTORY_RETENTION_PIN_MODE_ALL = 2,
+} YbcDbHistoryRetentionPinModeEnum;
+
+/* GUC for the enum above. */
+extern int yb_db_history_retention_pin_mode;
 
 extern bool yb_allow_block_based_sampling_algorithm;
 
@@ -315,9 +361,9 @@ extern bool yb_use_internal_auto_analyze_service_conn;
 #endif
 extern bool yb_ddl_transaction_block_enabled;
 
-extern bool yb_disable_ddl_transaction_block_for_read_committed;
-
 extern bool yb_allow_dockey_bounds;
+
+extern bool yb_dump_presplit_in_create;
 
 extern bool yb_ignore_read_time_in_walsender;
 
@@ -342,5 +388,7 @@ extern bool yb_xcluster_target_ddl_bypass;
 extern bool yb_use_cluster_config_for_geolocation_costing;
 
 #ifdef __cplusplus
-} // extern "C"
+}  // extern "C"
 #endif
+
+#endif  // YB_YQL_PGGATE_UTIL_YBC_GUC_H

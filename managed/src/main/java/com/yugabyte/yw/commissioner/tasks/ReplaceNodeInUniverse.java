@@ -14,6 +14,7 @@ import com.yugabyte.yw.models.Universe;
 import com.yugabyte.yw.models.helpers.NodeDetails;
 import java.util.Collections;
 import java.util.Set;
+import java.util.stream.Collectors;
 import javax.inject.Inject;
 import lombok.extern.slf4j.Slf4j;
 
@@ -55,7 +56,7 @@ public class ReplaceNodeInUniverse extends EditUniverseTaskBase {
           false);
 
       // Generate new nodeDetails from existing node.
-      NodeDetails newNode = PlacementInfoUtil.createToBeAddedNode(currentNode);
+      NodeDetails newNode = PlacementInfoUtil.createToBeAddedNode(universe, currentNode);
       // Set the replacement node to toBeRemoved state.
       setToBeRemovedState(currentNode);
 
@@ -69,10 +70,11 @@ public class ReplaceNodeInUniverse extends EditUniverseTaskBase {
 
   @Override
   protected void freezeUniverseInTxn(Universe universe) {
-    super.freezeUniverseInTxn(universe);
+    // Set before the parent persists the task params, so that a retry resolves the same cluster.
     NodeDetails currentNode = universe.getNode(taskParams().nodeName);
     taskParams().azUuid = currentNode.azUuid;
     taskParams().placementUuid = currentNode.placementUuid;
+    super.freezeUniverseInTxn(universe);
   }
 
   @Override
@@ -116,7 +118,7 @@ public class ReplaceNodeInUniverse extends EditUniverseTaskBase {
           taskParamsCluster,
           getNodesInCluster(taskParamsCluster.uuid, addedMasters),
           getNodesInCluster(taskParamsCluster.uuid, removedMasters),
-          true /* force */,
+          node -> true /* force */,
           true /* moveMastersFirst */);
 
       createUpdateUniverseIntentTask(taskParamsCluster);
@@ -126,6 +128,18 @@ public class ReplaceNodeInUniverse extends EditUniverseTaskBase {
       // is down externally for >15 minutes and the master leader then marks the node down for
       // real. Then that down TServer will timeout this task and universe expansion will fail.
       createWaitForTServerHeartBeatsTask().setSubTaskGroupType(SubTaskGroupType.ConfigureUniverse);
+
+      // Configure cross-cloud federated IAM on the cluster's nodes (so the replacement is set up)
+      // only if the universe is already federated.
+      if (isUniverseFederationConfigured()) {
+        // The replaced node is gone from the universe by the time this runs.
+        createConfigureCloudFederationTasks(
+            taskParamsCluster.userIntent,
+            taskParams().getNodesInCluster(taskParamsCluster.uuid).stream()
+                .filter(n -> n.state != NodeDetails.NodeState.ToBeRemoved)
+                .collect(Collectors.toList()),
+            true);
+      }
 
       // Marks the update of this universe as a success only if all the tasks before it succeeded.
       createMarkUniverseUpdateSuccessTasks()

@@ -39,10 +39,9 @@ const rocksdb::KeyValueEntry& BoundedRocksDbIterator::SeekToLast() {
   if (key_bounds_->upper.empty()) {
     return FilterEntry(iterator_->SeekToLast());
   }
-  // TODO(tsplit): this code path is only used for post-split tablets, particularly during
-  // reverse scan for range-partitioned tables.
-  // Need to add unit-test for this scenario when adding unit-tests for tablet splitting of
-  // range-partitioned tables.
+  // This code path is only used for post-split tablets, particularly during reverse scan for
+  // range-partitioned tables. The upper bound is exclusive, so seek to it and step back to the
+  // previous entry to find the last in-bounds key. Covered by bounded_rocksdb_iterator-test.cc.
   const auto& entry = iterator_->Seek(key_bounds_->upper);
   if (entry) {
     return FilterEntry(iterator_->Prev());
@@ -97,7 +96,21 @@ void BoundedRocksDbIterator::UseFastNext(bool value) {
 }
 
 void BoundedRocksDbIterator::UpdateFilterKey(Slice user_key_for_filter, Slice seek_key) {
-  iterator_->UpdateFilterKey(user_key_for_filter, seek_key);
+  // A split child may still contain parent keys below its lower bound until post-split compaction.
+  // Adjust seek_key up to the lower bound (the same way as Seek does), otherwise Entry() may return
+  // KeyValueEntry::Invalid(), which is treated as no more data by the caller. No upper bound clamp
+  // is required: this method is used only for forward scans (the merging iterator reports a DFATAL
+  // otherwise), where a key past the upper bound already means the end of data. Keep an empty
+  // seek_key unchanged, since it is used only to update the filter, not to position files.
+  iterator_->UpdateFilterKey(
+      user_key_for_filter, seek_key.empty() ? seek_key : ClampToLowerKeyBound(seek_key));
+}
+
+Slice BoundedRocksDbIterator::ClampToLowerKeyBound(Slice key) const {
+  if (!key_bounds_->lower.empty() && key.compare(key_bounds_->lower) < 0) {
+    return key_bounds_->lower;
+  }
+  return key;
 }
 
 }  // namespace yb::docdb

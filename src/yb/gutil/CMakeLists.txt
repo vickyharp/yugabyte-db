@@ -62,7 +62,6 @@ set(GUTIL_SRCS
   strings/strcat.cc
   strings/stringpiece.cc
   strings/strip.cc
-  strings/substitute.cc
   strings/util.cc
   strtoint.cc
   sysinfo.cc
@@ -89,6 +88,8 @@ ADD_YB_LIBRARY(gutil
   SRCS ${GUTIL_SRCS}
   DEPS ${GUTIL_LIBS})
 
+ADD_YB_TEST(dynamic_annotations-test)
+YB_TEST_TARGET_LINK_LIBRARIES(dynamic_annotations-test absl)
 ADD_YB_TEST(sysinfo-test)
 ADD_YB_TEST(strings/string_util-test)
 ADD_YB_TEST(hash/jenkins-test)

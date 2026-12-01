@@ -904,6 +904,20 @@ standard_ProcessUtility(PlannedStmt *pstmt,
 				closeAllVfds(); /* probably not necessary... */
 				/* Allowed names are restricted if you're not superuser */
 				load_file(stmt->filename, !superuser());
+
+				/*
+				 * If connection manager is used, mark the connection as sticky.
+				 * A library loaded via LOAD is local to the physical backend
+				 * that executed it; without stickiness, later queries from the
+				 * same logical client may be routed to a different backend that
+				 * has not loaded the library.
+				 */
+				if (YbIsClientYsqlConnMgr())
+				{
+					elog(LOG, "Making connection sticky for LOAD '%s'",
+						 stmt->filename);
+					yb_ysql_conn_mgr_sticky_nontxn_object = true;
+				}
 			}
 			break;
 
@@ -1867,7 +1881,7 @@ ProcessUtilitySlow(ParseState *pstate,
 					 * out during its WaitForYsqlBackendsCatalogVersion call.
 					 */
 					if (IsYugaByteEnabled() &&
-						!YBCIsLegacyModeForCatalogOps() &&
+						YBCUsingObjectLocksGloballyForCurrentTxn() &&
 						GetCurrentTransactionNestLevel() == 1 &&
 						YbGetTriggerDepth() == 0)
 					{
@@ -2095,7 +2109,7 @@ ProcessUtilitySlow(ParseState *pstate,
 					/* Run parse analysis ... */
 					stmt = transformStatsStmt(relid, stmt, queryString);
 
-					address = CreateStatistics(stmt);
+					address = CreateStatistics(stmt, true);
 				}
 				break;
 
@@ -4041,11 +4055,22 @@ YBProcessUtilityDefaultHook(PlannedStmt *pstmt,
 							DestReceiver *dest,
 							QueryCompletion *qc)
 {
-	if (IsYugaByteEnabled() &&
+	bool		track_utility = IsYugaByteEnabled() &&
 		!(IsA(pstmt->utilityStmt, ExecuteStmt) ||
 		  IsA(pstmt->utilityStmt, PrepareStmt) ||
-		  IsA(pstmt->utilityStmt, DeallocateStmt) ||
-		  IsA(pstmt->utilityStmt, ExplainStmt)))
+		  IsA(pstmt->utilityStmt, DeallocateStmt));
+	/*
+	 * EXPLAIN is excluded: EXPLAIN ANALYZE's inner executor already wraps
+	 * buffering inside its measured timer, so wrapping again here would
+	 * defer the flush past that timer.
+	 */
+	bool		wrap_buffering = track_utility &&
+		!IsA(pstmt->utilityStmt, ExplainStmt);
+
+	if (track_utility)
+		YBOnUtilityOperationBegin();
+
+	if (wrap_buffering)
 	{
 		YBBeginOperationsBuffering();
 		standard_ProcessUtility(pstmt, queryString, readOnlyTree, context,
@@ -4055,4 +4080,7 @@ YBProcessUtilityDefaultHook(PlannedStmt *pstmt,
 	else
 		standard_ProcessUtility(pstmt, queryString, readOnlyTree, context,
 								params, queryEnv, dest, qc);
+
+	if (track_utility)
+		YBOnUtilityOperationEnd();
 }

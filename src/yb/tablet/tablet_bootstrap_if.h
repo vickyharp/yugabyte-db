@@ -38,6 +38,7 @@
 
 #include "yb/client/client_fwd.h"
 
+#include "yb/common/hybrid_time.h"
 #include "yb/common/opid.h"
 
 #include "yb/consensus/log_fwd.h"
@@ -79,6 +80,14 @@ struct RbsProgressInfo {
   int64_t sst_start_time_micros;
   int64_t sst_end_time_micros;
 };
+
+// When lazy superblock flush is enabled (currently colocated tables), tablet bootstrap may need
+// to replay this many trailing WAL segments to pick up committed-but-unflushed CHANGE_METADATA_OPs
+// (see the long comment in tablet_bootstrap.cc / PlaySegments). Callers that decide which WAL
+// segments to retain or to ship over the wire (e.g. remote bootstrap) must keep at least this
+// many segments available when lazy superblock flush is on, so that the destination's local
+// bootstrap can satisfy the same invariant.
+constexpr size_t kMinSegmentsToReplayWithLazySuperblockFlush = 2;
 
 // A listener for logging the tablet related statuses as well as
 // piping it into the web UI.
@@ -128,10 +137,19 @@ class TabletStatusListener {
   DISALLOW_COPY_AND_ASSIGN(TabletStatusListener);
 };
 
-struct DocDbOpIds {
+struct VectorIndexPersistentState {
+  OpId op_id;
+  // Hybrid time of the op that added the index. Its backfill covers the ops at or below it. kMin
+  // when unknown.
+  HybridTime hybrid_time = HybridTime::kMin;
+
+  std::string ToString() const;
+};
+
+struct DocDbPersistentState {
   OpId regular;
   OpId intents;
-  boost::container::small_vector<OpId, 1> vector_indexes;
+  boost::container::small_vector<VectorIndexPersistentState, 1> vector_indexes;
 
   std::string ToString() const;
 };
@@ -141,9 +159,9 @@ class TabletBootstrapTestHooksIf {
  public:
   virtual ~TabletBootstrapTestHooksIf() {}
 
-  // This is called during TabletBootstrap initialization so that the test can pretend certain
-  // OpIds have been flushed in to regular and intents RocksDBs.
-  virtual std::optional<DocDbOpIds> GetFlushedOpIdsOverride() const = 0;
+  // This is called during TabletBootstrap initialization so that the test can override the
+  // persistent state of the DocDB storages.
+  virtual std::optional<DocDbPersistentState> GetPersistentStateOverride() const = 0;
 
   // This is called during TabletBootstrap initialization so that the test can pretent certain
   // OpId has been flushed in retryable requests;

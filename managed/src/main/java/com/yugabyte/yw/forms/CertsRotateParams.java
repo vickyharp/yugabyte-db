@@ -14,6 +14,7 @@ import com.yugabyte.yw.common.Util;
 import com.yugabyte.yw.common.certmgmt.CertConfigType;
 import com.yugabyte.yw.common.certmgmt.CertificateHelper;
 import com.yugabyte.yw.common.certmgmt.EncryptionInTransitUtil;
+import com.yugabyte.yw.common.certmgmt.RpcClientCert;
 import com.yugabyte.yw.common.config.GlobalConfKeys;
 import com.yugabyte.yw.common.config.RuntimeConfGetter;
 import com.yugabyte.yw.common.inject.StaticInjectorHolder;
@@ -64,6 +65,8 @@ public class CertsRotateParams extends UpgradeTaskParams {
    */
   public static final String HOT_CERT_RELOAD_C2N_ONLY_MIN_VERSION = "2025.2.1.0-b0";
 
+  public static final String HOT_CERT_RELOAD_C2N_ONLY_MIN_VERSION_PREVIEW = "2.31.0.0-b0";
+
   /**
    * Returns true if hot cert reload is supported from a C2N/version perspective. Returns false when
    * only client-to-node encryption is enabled and DB version is below 2025.2.1 (hot cert reload for
@@ -76,7 +79,11 @@ public class CertsRotateParams extends UpgradeTaskParams {
     if (!enableClientToNodeEncrypt || enableNodeToNodeEncrypt) {
       return true;
     }
-    return Util.compareYbVersions(ybSoftwareVersion, HOT_CERT_RELOAD_C2N_ONLY_MIN_VERSION, true)
+    return Util.compareYBVersions(
+            ybSoftwareVersion,
+            HOT_CERT_RELOAD_C2N_ONLY_MIN_VERSION,
+            HOT_CERT_RELOAD_C2N_ONLY_MIN_VERSION_PREVIEW,
+            true)
         >= 0;
   }
 
@@ -174,8 +181,12 @@ public class CertsRotateParams extends UpgradeTaskParams {
           "Non-restart certificate rotation is not supported for client-to-node-only universes "
               + "with DB version below "
               + HOT_CERT_RELOAD_C2N_ONLY_MIN_VERSION
+              + " or "
+              + HOT_CERT_RELOAD_C2N_ONLY_MIN_VERSION_PREVIEW
               + ". Please use rolling or non-rolling upgrade, or upgrade DB to "
               + HOT_CERT_RELOAD_C2N_ONLY_MIN_VERSION
+              + " or "
+              + HOT_CERT_RELOAD_C2N_ONLY_MIN_VERSION_PREVIEW
               + " or later.");
     }
   }
@@ -475,6 +486,10 @@ public class CertsRotateParams extends UpgradeTaskParams {
     if (!rootAndClientRootCASame) {
       throw new PlatformServiceException(
           Status.BAD_REQUEST, "rootAndClientRootCASame cannot be false for Kubernetes universes.");
+    }
+
+    if (userIntent.useNodeToNodeClientCerts && rootCA != null) {
+      RpcClientCert.validateRootCA(rootCA);
     }
 
     UUID currentRootCA = universe.getUniverseDetails().rootCA;

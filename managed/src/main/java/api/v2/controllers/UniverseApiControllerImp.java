@@ -7,6 +7,8 @@ import static play.mvc.Results.ok;
 import api.v2.handlers.UniverseManagementHandler;
 import api.v2.handlers.UniverseUpgradesManagementHandler;
 import api.v2.models.AttachUniverseSpec;
+import api.v2.models.CheckResizeOptionsResp;
+import api.v2.models.CheckResizeOptionsSpec;
 import api.v2.models.CleanupCollectionInfo;
 import api.v2.models.ClusterAddSpec;
 import api.v2.models.CollectFilesRequest;
@@ -19,6 +21,7 @@ import api.v2.models.RunScriptResponse;
 import api.v2.models.Universe;
 import api.v2.models.UniverseCertRotateSpec;
 import api.v2.models.UniverseCreateSpec;
+import api.v2.models.UniverseCrossCloudFederationSpec;
 import api.v2.models.UniverseDeleteSpec;
 import api.v2.models.UniverseEditEncryptionInTransit;
 import api.v2.models.UniverseEditGFlags;
@@ -30,6 +33,7 @@ import api.v2.models.UniversePagedResp;
 import api.v2.models.UniverseQueryLogsExport;
 import api.v2.models.UniverseResizeNodes;
 import api.v2.models.UniverseResourceDetails;
+import api.v2.models.UniverseResourcesPerProvider;
 import api.v2.models.UniverseRestart;
 import api.v2.models.UniverseResumeCanaryUpgrade;
 import api.v2.models.UniverseRollbackUpgradeReq;
@@ -38,11 +42,21 @@ import api.v2.models.UniverseSoftwareUpgradeFinalizeInfo;
 import api.v2.models.UniverseSoftwareUpgradePrecheckReq;
 import api.v2.models.UniverseSoftwareUpgradePrecheckResp;
 import api.v2.models.UniverseSoftwareUpgradeStart;
+import api.v2.models.UniverseSpec;
 import api.v2.models.UniverseSystemdEnableStart;
 import api.v2.models.UniverseThirdPartySoftwareUpgradeStart;
+import api.v2.models.UniverseUpdateProxyConfig;
+import api.v2.models.UniverseVMImageUpgradeSpec;
+import api.v2.models.UniverseValidateKubernetesOverrides;
 import api.v2.models.YBATask;
+import api.v2.models.YBAValidationResponse;
+import com.google.inject.Inject;
+import com.typesafe.config.Config;
+import com.yugabyte.yw.common.RedactingService;
+import com.yugabyte.yw.common.RedactingService.RedactionTarget;
+import com.yugabyte.yw.common.audit.AuditService;
+import com.yugabyte.yw.controllers.handlers.GFlagsAuditHandler;
 import com.yugabyte.yw.models.Audit;
-import jakarta.inject.Inject;
 import java.io.InputStream;
 import java.util.UUID;
 import play.mvc.Http;
@@ -55,10 +69,21 @@ public class UniverseApiControllerImp extends UniverseApiControllerImpInterface 
 
   @Inject
   public UniverseApiControllerImp(
+      AuditService auditService,
+      Config config,
+      GFlagsAuditHandler gFlagsAuditHandler,
       UniverseManagementHandler universeHandler,
       UniverseUpgradesManagementHandler universeUpgradeHandler) {
+    super(auditService, config, gFlagsAuditHandler);
     this.universeHandler = universeHandler;
     this.universeUpgradeHandler = universeUpgradeHandler;
+  }
+
+  @Override
+  public Result getUniverseHttp(Http.Request request, UUID cUUID, UUID uniUUID) throws Exception {
+    Universe universe = getUniverse(request, cUUID, uniUUID);
+    omitAdminPasswords(universe);
+    return redactedOk(universe);
   }
 
   @Override
@@ -67,9 +92,40 @@ public class UniverseApiControllerImp extends UniverseApiControllerImpInterface 
   }
 
   @Override
+  public Result pageListUniversesHttp(
+      Http.Request request, UUID cUUID, UniversePagedQuerySpec universePagedQuerySpec)
+      throws Exception {
+    UniversePagedResp page = pageListUniverses(request, cUUID, universePagedQuerySpec);
+    page.getEntities().forEach(UniverseApiControllerImp::omitAdminPasswords);
+    return redactedOk(page);
+  }
+
+  @Override
   public UniversePagedResp pageListUniverses(
       Request request, UUID cUUID, UniversePagedQuerySpec universePagedQuerySpec) throws Exception {
     return universeHandler.pageListUniverses(cUUID, universePagedQuerySpec);
+  }
+
+  // The generated getUniverseHttp and pageListUniversesHttp serialize the universe unredacted,
+  // gflags included. Redact it the way PlatformResults.withData redacts v1 universe responses.
+  private Result redactedOk(Object response) {
+    return ok(
+        RedactingService.filterSecretFields(mapper.valueToTree(response), RedactionTarget.APIS));
+  }
+
+  // The admin passwords are writeOnly in the v2 schema, and the v1 rules in redactedOk match them
+  // only by their v1 names, ysqlPassword and ycqlPassword.
+  private static void omitAdminPasswords(Universe universe) {
+    UniverseSpec spec = universe.getSpec();
+    if (spec == null) {
+      return;
+    }
+    if (spec.getYsql() != null) {
+      spec.getYsql().setPassword(null);
+    }
+    if (spec.getYcql() != null) {
+      spec.getYcql().setPassword(null);
+    }
   }
 
   @Override
@@ -103,6 +159,17 @@ public class UniverseApiControllerImp extends UniverseApiControllerImpInterface 
       Request request, UUID cUUID, UUID uniUUID, UniverseEditGFlags universeEditGFlags)
       throws Exception {
     return universeUpgradeHandler.editGFlags(request, cUUID, uniUUID, universeEditGFlags);
+  }
+
+  @Override
+  public YBATask editVMImage(
+      Request request,
+      UUID cUUID,
+      UUID uniUUID,
+      UniverseVMImageUpgradeSpec universeVMImageUpgradeSpec)
+      throws Exception {
+    return universeUpgradeHandler.vmImageUpgrade(
+        request, cUUID, uniUUID, universeVMImageUpgradeSpec);
   }
 
   @Override
@@ -192,6 +259,12 @@ public class UniverseApiControllerImp extends UniverseApiControllerImpInterface 
     return universeUpgradeHandler.editKubernetesOverrides(request, cUUID, uniUUID, spec);
   }
 
+  @Override
+  public YBAValidationResponse validateKubernetesOverrides(
+      Request request, UUID cUUID, UniverseValidateKubernetesOverrides spec) throws Exception {
+    return universeHandler.validateKubernetesOverrides(request, cUUID, spec);
+  }
+
   // Overrode this method to improve response handling in clients - the Content-Disposition lets the
   // client know to handle this response as a downloaded file named "attachDetachSpec.tar.gz". Also,
   // the content type is specified as "application/gzip" to set the MIME type of the response. If we
@@ -229,6 +302,13 @@ public class UniverseApiControllerImp extends UniverseApiControllerImpInterface 
   }
 
   @Override
+  public CheckResizeOptionsResp checkResizeOptions(
+      Request request, UUID cUUID, UUID uniUUID, CheckResizeOptionsSpec checkResizeOptionsSpec)
+      throws Exception {
+    return universeHandler.checkResizeOptions(cUUID, uniUUID, checkResizeOptionsSpec);
+  }
+
+  @Override
   public void deleteAttachDetachMetadata(Request request, UUID cUUID, UUID uniUUID)
       throws Exception {
     universeHandler.deleteAttachDetachMetadata(request, cUUID, uniUUID);
@@ -244,6 +324,12 @@ public class UniverseApiControllerImp extends UniverseApiControllerImpInterface 
   public UniverseResourceDetails getUniverseResources(
       Request request, UUID cUUID, UniverseCreateSpec universeSpec) throws Exception {
     return universeHandler.getUniverseResources(request, cUUID, universeSpec);
+  }
+
+  @Override
+  public UniverseResourcesPerProvider getUniverseResourcesPerProvider(
+      Request request, UUID cUUID, UniverseCreateSpec universeSpec) throws Exception {
+    return universeHandler.getUniverseResourcesPerProvider(request, cUUID, universeSpec);
   }
 
   @Override
@@ -265,9 +351,22 @@ public class UniverseApiControllerImp extends UniverseApiControllerImpInterface 
   }
 
   @Override
+  public api.v2.models.TelemetryConfig getExportTelemetryConfig(
+      Request request, UUID cUUID, UUID uniUUID) throws Exception {
+    return universeUpgradeHandler.getExportTelemetryConfig(cUUID, uniUUID);
+  }
+
+  @Override
   public YBATask operatorImportUniverse(
       Request request, UUID cUUID, UUID uniUUID, UniverseOperatorImportReq req) throws Exception {
     return universeHandler.operatorImportUniverse(request, cUUID, uniUUID, req);
+  }
+
+  @Override
+  public YBATask manageCrossCloudFederation(
+      Request request, UUID cUUID, UUID uniUUID, UniverseCrossCloudFederationSpec spec)
+      throws Exception {
+    return universeHandler.manageCrossCloudFederation(request, cUUID, uniUUID, spec);
   }
 
   @Override
@@ -343,5 +442,11 @@ public class UniverseApiControllerImp extends UniverseApiControllerImpInterface 
   public YBATask resizeNodes(Request request, UUID cUUID, UUID uniUUID, UniverseResizeNodes spec)
       throws Exception {
     return universeUpgradeHandler.resizeNodes(request, cUUID, uniUUID, spec);
+  }
+
+  @Override
+  public YBATask updateProxyConfig(
+      Request request, UUID cUUID, UUID uniUUID, UniverseUpdateProxyConfig spec) throws Exception {
+    return universeUpgradeHandler.updateProxyConfig(request, cUUID, uniUUID, spec);
   }
 }

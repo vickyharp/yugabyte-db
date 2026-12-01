@@ -1,6 +1,8 @@
 import { CloudType, Region } from '@app/redesign/helpers/dtos';
+import type { K8NodeSpec } from '@app/redesign/features/universe/universe-form/utils/dto';
 import { filter, isEmpty, keys, some } from 'lodash';
 import { useContext } from 'react';
+import { useTranslation } from 'react-i18next';
 import { TFunction } from 'i18next';
 import {
   ClusterGFlags,
@@ -10,15 +12,18 @@ import {
   ClusterSpecClusterType,
   NodeDetailsDedicatedTo,
   NodeProxyConfig,
+  PlacementAZ,
   PlacementRegion,
   Universe
 } from '@app/v2/api/yugabyteDBAnywhereV2APIs.schemas';
+
 import {
-  AWS_CLOUD_OPTION,
-  AZURE_CLOUD_OPTION,
-  GCP_CLOUD_OPTION,
-  K8S_CLOUD_OPTION,
-  ON_PREM_CLOUD_OPTION
+  AZURE_CLOUD_CIRCLED,
+  GCP_CLOUD_CIRCLED,
+  OCI_CLOUD_CIRCLED,
+  K8S_CLOUD_CIRCLED,
+  ON_PREM_CLOUD_CIRCLED,
+  AWS_CLOUD_CIRCLED
 } from '@yugabyte-ui-library/core';
 import { EditUniverseContext } from './EditUniverseContext';
 import {
@@ -32,28 +37,73 @@ import { ProxyAdvancedProps } from '../create-universe/steps/advanced-settings/d
 import { getInferredOutageCount, inferResilience } from '../create-universe/CreateUniverseUtils';
 import { NodeAvailabilityProps } from '../create-universe/steps/nodes-availability/dtos';
 import { REPLICATION_FACTOR } from '../create-universe/fields/FieldNames';
+import { getAzRankGetter, getClusterAzs } from './leaderPreference';
 
 export const getClusterByType = (universeData: Universe, type: ClusterSpecClusterType) => {
   return universeData.spec?.clusters.find((cluster) => cluster.cluster_type === type);
 };
+
+/** Multi-provider uses provider_specs; single-provider uses provider_spec. */
+export const getClusterProviderUuids = (cluster?: ClusterSpec): string[] => {
+  const fromSpecs = (cluster?.provider_specs ?? [])
+    .map((spec) => spec.provider)
+    .filter((uuid): uuid is string => !!uuid);
+  if (fromSpecs.length > 0) {
+    return fromSpecs;
+  }
+  return cluster?.provider_spec?.provider ? [cluster.provider_spec.provider] : [];
+};
+
+/** First provider settings entry (provider_spec, or provider_specs[0] for multi-provider). */
+export const getClusterProviderSpec = (cluster?: ClusterSpec) =>
+  cluster?.provider_spec ?? cluster?.provider_specs?.[0];
 
 export const getProviderIcon = (providerCode?: string) => {
   if (!providerCode) return null;
 
   switch (providerCode) {
     case CloudType.aws:
-      return AWS_CLOUD_OPTION.icon;
+      return AWS_CLOUD_CIRCLED;
     case CloudType.gcp:
-      return GCP_CLOUD_OPTION.icon;
+      return GCP_CLOUD_CIRCLED;
     case CloudType.azu:
-      return AZURE_CLOUD_OPTION.icon;
+      return AZURE_CLOUD_CIRCLED;
     case CloudType.onprem:
-      return ON_PREM_CLOUD_OPTION.icon;
+      return ON_PREM_CLOUD_CIRCLED;
     case CloudType.kubernetes:
-      return K8S_CLOUD_OPTION.icon;
+      return K8S_CLOUD_CIRCLED;
+    case CloudType.oci:
+      return OCI_CLOUD_CIRCLED;
     default:
       return null;
   }
+};
+
+export const isKubernetesCluster = (cluster?: ClusterSpec): boolean =>
+  cluster?.placement_spec?.cloud_list?.[0]?.code === CloudType.kubernetes;
+
+export const isKubernetesUniverse = (universeData: Universe): boolean => {
+  const primaryCluster = getClusterByType(universeData, ClusterSpecClusterType.PRIMARY);
+  return isKubernetesCluster(primaryCluster);
+};
+
+export const getK8sResourceSpecFromNodeSpec = (
+  nodeSpec: ClusterSpec['node_spec'] | undefined,
+  role: 'tserver' | 'master'
+): K8NodeSpec | null => {
+  if (!nodeSpec) return null;
+
+  const raw =
+    role === 'master' ? nodeSpec.k8s_master_resource_spec : nodeSpec.k8s_tserver_resource_spec;
+  if (!raw) return null;
+
+  const cpuCoreCount = Number(raw.cpu_core_count);
+  const memoryGib = Number(raw.memory_gib);
+  if (!Number.isFinite(cpuCoreCount) || !Number.isFinite(memoryGib)) {
+    return null;
+  }
+
+  return { cpuCoreCount, memoryGib };
 };
 
 export function useEditUniverseContext() {
@@ -64,10 +114,16 @@ export function useEditUniverseContext() {
   return context;
 }
 
-export const countRegionsAzsAndNodes = (placementSpec: ClusterPlacementSpec) => {
+/** Bind a universe UUID so RBAC checks match universe-scoped UPDATE permissions. */
+export function withUniverseResource<T extends object>(permission: T, universeUUID?: string) {
+  return { ...permission, onResource: universeUUID };
+}
+
+export const countRegionsAzsAndNodes = (placementSpec: ClusterPlacementSpec | undefined) => {
   let totalRegions = 0;
   let totalAzs = 0;
   let totalNodes = 0;
+  if (!placementSpec) return { totalRegions: 0, totalAzs: 0, totalNodes: 0 };
 
   const regions = placementSpec.cloud_list.map((cloud) => cloud.region_list).flat() ?? [];
   totalRegions += regions.length;
@@ -84,9 +140,15 @@ export const countRegionsAzsAndNodes = (placementSpec: ClusterPlacementSpec) => 
 
 /** Maps API placement to nodes-availability form `availabilityZones` (by region code). */
 export const placementSpecToAvailabilityZones = (
-  placement: ClusterPlacementSpec
+  placement: ClusterPlacementSpec,
+  /** All AZs of the cluster (geo partitions included); defaults to this placement's own. */
+  clusterAzs?: PlacementAZ[]
 ): NodeAvailabilityProps['availabilityZones'] =>
   placement.cloud_list.reduce<NodeAvailabilityProps['availabilityZones']>((acc, cloud) => {
+    const rankOf = getAzRankGetter(
+      clusterAzs ??
+        placement.cloud_list.flatMap((c) => c.region_list ?? []).flatMap((r) => r.az_list ?? [])
+    );
     cloud.region_list?.forEach((region) => {
       const regionKey = region.code ?? region.uuid ?? '';
       if (!regionKey) return;
@@ -94,7 +156,7 @@ export const placementSpecToAvailabilityZones = (
         name: az.name ?? '',
         uuid: az.uuid ?? `${regionKey}-${index}`,
         nodeCount: az.num_nodes_in_az ?? 0,
-        preffered: (az.leader_preference ?? 0) - 1
+        preffered: rankOf(az)
       }));
     });
     return acc;
@@ -106,7 +168,7 @@ export const getNodeAvailabilityDefaultsFromClusterPlacement = (
   placement: ClusterPlacementSpec,
   replicationFactorOverride?: number
 ): NodeAvailabilityProps => ({
-  availabilityZones: placementSpecToAvailabilityZones(placement),
+  availabilityZones: placementSpecToAvailabilityZones(placement, getClusterAzs(cluster)),
   useDedicatedNodes: !!cluster.node_spec?.dedicated_nodes,
   [REPLICATION_FACTOR]: replicationFactorOverride ?? cluster.replication_factor ?? 1
 });
@@ -146,7 +208,8 @@ export const getDedicatedCountsForPlacementRegion = (
     universeData,
     placementRegion,
     false,
-    noopT
+    noopT,
+    cluster.uuid!
   ) as Partial<Record<NodeDetailsDedicatedTo, number>>;
   const tFromDetails = fromDetails[NodeDetailsDedicatedTo.TSERVER] ?? 0;
   const mFromDetails = fromDetails[NodeDetailsDedicatedTo.MASTER] ?? 0;
@@ -160,11 +223,9 @@ export const getDedicatedCountsForPlacementRegion = (
 };
 
 /** Master nodes in a single AZ from universe node details. */
-export const countMasterNodesInAz = (universeData: Universe, azUuid: string | undefined) => {
+export const countNodesInAzByType = (universeData: Universe, azUuid: string | undefined, nodeType: NodeDetailsDedicatedTo) => {
   if (!azUuid) return 0;
-  return filter(universeData?.info?.node_details_set, { az_uuid: azUuid }).filter(
-    (node) => node.dedicated_to === NodeDetailsDedicatedTo.MASTER
-  ).length;
+  return filter(universeData?.info?.node_details_set, { az_uuid: azUuid, dedicated_to: nodeType }).length;
 };
 
 export const getResilientType = (
@@ -174,7 +235,7 @@ export const getResilientType = (
 ) => {
   const availabilityZones = placementSpecToAvailabilityZones(placementSpec);
   const placementRegions = placementSpec.cloud_list.flatMap((cloud) => cloud.region_list ?? []);
-  const resilienceRegions = Array.from({ length: placementRegions.length }, () => ({} as Region));
+  const resilienceRegions = Array.from({ length: placementRegions.length }, () => ({}) as Region);
   const effectiveReplicationFactor = replicationFactor ?? 1;
   const inferredResilience = inferResilience(
     {
@@ -211,12 +272,15 @@ export const getResilientType = (
     });
   }
 
+  const isK8s = placementSpec.cloud_list?.[0]?.code === CloudType.kubernetes;
   const key =
     inferredResilience === FaultToleranceType.REGION_LEVEL
       ? 'regionResilient'
       : inferredResilience === FaultToleranceType.AZ_LEVEL
-      ? 'azResilient'
-      : 'nodeResilient';
+        ? 'azResilient'
+        : isK8s
+          ? 'podResilient'
+          : 'nodeResilient';
 
   return t(key, {
     count: outageCount,
@@ -224,9 +288,13 @@ export const getResilientType = (
   });
 };
 
-const getPlacementSpecForCluster = (
+export const getPlacementSpecForCluster = (
   cluster: ClusterSpec | ClusterPartitionSpec
 ): ClusterPlacementSpec | undefined => {
+  if ('partitions_spec' in cluster && cluster.partitions_spec) {
+    return cluster.partitions_spec.find((partition) => partition.default_partition)?.placement;
+  }
+
   if ('placement_spec' in cluster && cluster.placement_spec) {
     return cluster.placement_spec;
   }
@@ -268,9 +336,7 @@ export const mapUniversePayloadToResilienceAndRegionsProps = (
   const regionsFromPlacement =
     placement?.cloud_list?.flatMap((cloud) =>
       (cloud.region_list ?? [])
-        .map((placementRegion) =>
-          matchProviderRegionForPlacement(providerRegions, placementRegion)
-        )
+        .map((placementRegion) => matchProviderRegionForPlacement(providerRegions, placementRegion))
         .filter((r): r is Region => r !== undefined)
     ) ?? [];
 
@@ -279,12 +345,12 @@ export const mapUniversePayloadToResilienceAndRegionsProps = (
     replicationFactor <= 1
       ? FaultToleranceType.NONE
       : stats.totalRegions === replicationFactor
-      ? FaultToleranceType.REGION_LEVEL
-      : stats.totalRegions < replicationFactor && stats.totalAzs === replicationFactor
-      ? FaultToleranceType.AZ_LEVEL
-      : stats.totalRegions < replicationFactor && stats.totalAzs < replicationFactor
-      ? FaultToleranceType.NODE_LEVEL
-      : FaultToleranceType.NONE;
+        ? FaultToleranceType.REGION_LEVEL
+        : stats.totalRegions < replicationFactor && stats.totalAzs === replicationFactor
+          ? FaultToleranceType.AZ_LEVEL
+          : stats.totalRegions < replicationFactor && stats.totalAzs < replicationFactor
+            ? FaultToleranceType.NODE_LEVEL
+            : FaultToleranceType.NONE;
 
   const regionAndResilience: ResilienceAndRegionsProps = {
     singleAvailabilityZone: '',
@@ -316,28 +382,44 @@ export const convertProxySettingsToFormValues = (
 ): ProxyAdvancedProps => {
   const secureWebProxy = proxyConfig.https_proxy?.split(':');
   const webProxy = proxyConfig.http_proxy?.split(':');
+
   return {
     secureWebProxy: !!proxyConfig.https_proxy,
     webProxy: !!proxyConfig.http_proxy,
     byPassProxyList: (proxyConfig.no_proxy_list?.length ?? 0) > 0,
     byPassProxyListValues: proxyConfig.no_proxy_list ?? [],
     enableProxyServer: proxyConfig.http_proxy || proxyConfig.https_proxy ? true : false,
-    secureWebProxyPort: secureWebProxy?.[1] ? parseInt(secureWebProxy[1]) : undefined,
-    secureWebProxyServer: secureWebProxy?.[0] ?? '',
-    webProxyPort: webProxy?.[1] ? parseInt(webProxy[1]) : undefined,
-    webProxyServer: webProxy?.[0] ?? ''
+    secureWebProxyPort: secureWebProxy?.[2] ? parseInt(secureWebProxy[2]) : undefined,
+    secureWebProxyServer:
+      secureWebProxy?.[0] && secureWebProxy?.[1]
+        ? `${secureWebProxy?.[0]}:${secureWebProxy?.[1]}`
+        : '',
+    webProxyPort: webProxy?.[2] ? parseInt(webProxy[2]) : undefined,
+    webProxyServer: webProxy?.[0] && webProxy?.[1] ? `${webProxy?.[0]}:${webProxy?.[1]}` : ''
   };
 };
 
-export const hasDedicatedNodes = (universeData: Universe): boolean => {
-  return some(universeData?.info?.node_details_set, (node) => node.dedicated_to);
+/** Whether a cluster uses dedicated master/t-server nodes (spec flag or live node details). */
+export const hasDedicatedNodesForCluster = (
+  universeData: Universe,
+  cluster?: ClusterSpec
+): boolean => {
+  if (!cluster) return false;
+  if (cluster.node_spec?.dedicated_nodes) return true;
+  return some(universeData?.info?.node_details_set, (node) => {
+    if (!node.dedicated_to) return false;
+    if (node.placement_uuid) return node.placement_uuid === cluster.uuid;
+    // Legacy universes may omit placement_uuid on primary-cluster nodes.
+    return cluster.cluster_type === ClusterSpecClusterType.PRIMARY;
+  });
 };
 
 export const countMasterAndTServerNodesByPlacementRegion = (
   universeData: Universe,
   placementRegion: PlacementRegion,
   render = true,
-  t: TFunction
+  t: TFunction,
+  clusterUuid: string
 ) => {
   const dedicatedNodesCount: Partial<Record<NodeDetailsDedicatedTo, number>> = {
     [NodeDetailsDedicatedTo.MASTER]: 0,
@@ -345,7 +427,10 @@ export const countMasterAndTServerNodesByPlacementRegion = (
   };
 
   placementRegion?.az_list?.forEach((az) => {
-    const nodeDetailsaz = filter(universeData?.info?.node_details_set, { az_uuid: az.uuid });
+    const nodeDetailsaz = filter(universeData?.info?.node_details_set, {
+      az_uuid: az.uuid,
+      placement_uuid: clusterUuid
+    });
     if (!isEmpty(nodeDetailsaz)) {
       nodeDetailsaz.forEach((node) => {
         node.dedicated_to === NodeDetailsDedicatedTo.MASTER
@@ -367,20 +452,42 @@ export const countMasterAndTServerNodesByPlacementRegion = (
   });
 };
 
+export const getPlacementSpecFromCluster = (cluster: ClusterSpec | ClusterPartitionSpec): ClusterPlacementSpec | null => {
+  if('partitions_spec' in cluster && cluster.partitions_spec) {
+    return cluster.partitions_spec.find((partition) => partition.default_partition)?.placement ?? null;
+  }
+  if('placement_spec' in cluster && cluster.placement_spec) {
+    return cluster.placement_spec;
+  }
+  if ('placement' in cluster && cluster.placement) {
+    return cluster.placement;
+  }
+  return null;
+};
+
 export const countMasterAndTServerNodes = (
   universeData: Universe,
-  placement: ClusterPlacementSpec
+  cluster?: ClusterSpec | ClusterPartitionSpec
 ) => {
   const dedicatedNodesCount: Partial<Record<NodeDetailsDedicatedTo, number>> = {
     [NodeDetailsDedicatedTo.MASTER]: 0,
     [NodeDetailsDedicatedTo.TSERVER]: 0
   };
-  const azLists = placement?.cloud_list.flatMap((cloud) =>
+
+  if (!cluster) return dedicatedNodesCount;
+
+  const placementSpec = getPlacementSpecFromCluster(cluster);
+  if (!placementSpec) return dedicatedNodesCount;
+
+  const azLists = placementSpec?.cloud_list.flatMap((cloud) =>
     cloud!.region_list!.flatMap((region) => region.az_list)
   );
 
   azLists?.forEach((az) => {
-    const nodeDetailsaz = filter(universeData?.info?.node_details_set, { az_uuid: az?.uuid });
+    const nodeDetailsaz = filter(universeData?.info?.node_details_set, {
+      az_uuid: az?.uuid,
+      placement_uuid: cluster.uuid
+    });
     if (!isEmpty(nodeDetailsaz)) {
       nodeDetailsaz.forEach((node) => {
         node.dedicated_to === NodeDetailsDedicatedTo.MASTER
@@ -391,3 +498,98 @@ export const countMasterAndTServerNodes = (
   });
   return dedicatedNodesCount;
 };
+
+/** Count dedicated nodes when node_details omit placement_uuid (legacy primary clusters). */
+function countLegacyDedicatedNodes(
+  universeData: Universe,
+  cluster: ClusterSpec
+): { tserver: number; master: number } {
+  let tserver = 0;
+  let master = 0;
+  universeData.info?.node_details_set?.forEach((node) => {
+    if (!node.dedicated_to) return;
+    const matchesCluster = node.placement_uuid
+      ? node.placement_uuid === cluster.uuid
+      : cluster.cluster_type === ClusterSpecClusterType.PRIMARY;
+    if (!matchesCluster) return;
+    if (node.dedicated_to === NodeDetailsDedicatedTo.MASTER) {
+      master += 1;
+    } else {
+      tserver += 1;
+    }
+  });
+  return { tserver, master };
+}
+
+/**
+ * Total display node count when dedicated masters are enabled (tservers + masters).
+ * Returns undefined for colocated-master clusters — callers should use pricing/spec `num_nodes`.
+ */
+export function getDedicatedClusterDisplayNodeTotal(
+  universeData: Universe | undefined,
+  cluster: ClusterSpec | undefined,
+  apiNumNodes?: number
+): number | undefined {
+  if (!universeData || !cluster || !hasDedicatedNodesForCluster(universeData, cluster)) {
+    return undefined;
+  }
+
+  let tserver = 0;
+  let master = 0;
+
+  const legacy = countLegacyDedicatedNodes(universeData, cluster);
+  if (legacy.tserver > 0 || legacy.master > 0) {
+    tserver = legacy.tserver;
+    master = legacy.master;
+  } else if (cluster.partitions_spec?.length) {
+    cluster.partitions_spec.forEach((partition) => {
+      if (!partition.placement) return;
+      const counts = getDedicatedTserverMasterDisplayCounts(
+        universeData,
+        cluster,
+        partition.placement
+      );
+      tserver += counts.tserver;
+      master += counts.master;
+    });
+  } else {
+    const placement = getPlacementSpecFromCluster(cluster);
+    if (placement) {
+      ({ tserver, master } = getDedicatedTserverMasterDisplayCounts(universeData, cluster, placement));
+    } else {
+      const fromDetails = countMasterAndTServerNodes(universeData, cluster);
+      tserver = fromDetails[NodeDetailsDedicatedTo.TSERVER] ?? 0;
+      master = fromDetails[NodeDetailsDedicatedTo.MASTER] ?? 0;
+    }
+  }
+
+  if (tserver <= 0) {
+    tserver = apiNumNodes ?? cluster.num_nodes ?? 0;
+  }
+  if (master <= 0) {
+    master = cluster.replication_factor ?? 0;
+  }
+
+  const total = tserver + master;
+  return total > 0 ? total : undefined;
+}
+
+export function useIsUniverseReady() {
+  const { universeData } = useEditUniverseContext();
+  return !universeData?.info?.update_in_progress && !universeData?.info?.universe_paused;
+}
+
+/** Disable mutate CTAs when the universe is busy/paused or owned by the K8s operator. */
+export function useIsUniverseEditActionDisabled() {
+  const isUniverseReady = useIsUniverseReady();
+  const { isK8OperatorEditBlocked = false } = useEditUniverseContext();
+  return !isUniverseReady || isK8OperatorEditBlocked;
+}
+
+export function useK8OperatorEditBlockedTooltip(): string {
+  const { isK8OperatorEditBlocked = false } = useEditUniverseContext();
+  const { t } = useTranslation();
+  return isK8OperatorEditBlocked
+    ? t('blockedByKubernetesOperator', { keyPrefix: 'universeActions' })
+    : '';
+}

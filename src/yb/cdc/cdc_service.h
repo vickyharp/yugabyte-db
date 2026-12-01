@@ -29,6 +29,8 @@
 #include "yb/rpc/rpc.h"
 #include "yb/rpc/rpc_context.h"
 
+#include "yb/tablet/tablet_fwd.h"
+
 #include "yb/util/net/net_util.h"
 #include "yb/util/one_time_bool.h"
 #include "yb/util/semaphore.h"
@@ -96,6 +98,13 @@ struct TabletCDCCheckpointInfo {
   HybridTime cdc_sdk_safe_time = HybridTime::kInvalid;
 };
 
+struct RollbackBarrierInfo {
+  int64_t cdc_min_replicated_index;
+  OpId cdc_sdk_min_checkpoint_op_id;
+  HybridTime cdc_sdk_safe_time;
+  MonoDelta cdc_sdk_op_id_expiration;
+};
+
 struct ReplicationSlotHashRange {
   ReplicationSlotHashRange() = delete;
   explicit ReplicationSlotHashRange(uint32_t start, uint32_t end)
@@ -112,8 +121,7 @@ using StreamIdSet = std::set<xrepl::StreamId>;
 using StreamIdHybridTimeMap = std::unordered_map<xrepl::StreamId, HybridTime>;
 using TableIdToStreamIdMap =
     std::unordered_map<TableId, std::pair<TabletId, std::unordered_set<xrepl::StreamId>>>;
-using RollBackTabletIdCheckpointMap =
-    std::unordered_map<const std::string*, std::pair<int64_t, OpId>>;
+using RollBackTabletIdCheckpointMap = std::unordered_map<const std::string*, RollbackBarrierInfo>;
 
 // Non-exhaustive list of simulated error codes for the errors that can occur in GetChanges().
 // Currently these error codes are being employed to test errors retryable by virtual WAL.
@@ -125,10 +133,7 @@ using RollBackTabletIdCheckpointMap =
   TEST_SIMULATE_ERROR( \
       PeerNotReadyToServe, 3, LeaderNotReadyToServe, "Not ready to serve requested tablet id") \
   TEST_SIMULATE_ERROR(LogSegmentFooterNotFound, 4, NotFound, "Footer for segment not found") \
-  TEST_SIMULATE_ERROR( \
-      LogIndexCacheEntryNotFound, 5, NotFound, "Log index cache entry for op index not found") \
-  TEST_SIMULATE_ERROR( \
-      LogReaderNotInitialized, 6, IllegalState, "LogReader is not initialized")
+  TEST_SIMULATE_ERROR(LogReaderNotInitialized, 5, IllegalState, "LogReader is not initialized")
 
 enum TestSimulateErrorCode : int32_t {
 #define TEST_SIMULATE_ERROR(name, value, status_code, message) name = value,
@@ -204,6 +209,10 @@ class CDCServiceImpl : public CDCServiceIf {
     const UpdatePublicationTableListRequestPB* req,
     UpdatePublicationTableListResponsePB* resp, rpc::RpcContext context) override;
 
+  void InvalidateStreamMetadataCache(
+      const InvalidateStreamMetadataCacheRequestPB* req,
+      InvalidateStreamMetadataCacheResponsePB* resp, rpc::RpcContext context) override;
+
 
   Result<TabletCheckpoint> TEST_GetTabletInfoFromCache(const TabletStreamInfo& producer_tablet);
 
@@ -246,10 +255,11 @@ class CDCServiceImpl : public CDCServiceIf {
       const MonoDelta& cdc_sdk_op_id_expiration,
       RollBackTabletIdCheckpointMap* rollback_tablet_id_map,
       const HybridTime cdc_sdk_safe_time = HybridTime::kInvalid,
-      bool initial_retention_barrier = false);
+      bool initial_retention_barrier = false,
+      tablet::CDCRetentionBarrierMoveSelector barrier_move_selector = {});
 
   void RollbackCdcReplicatedIndexEntry(
-      const std::string& tablet_id, const std::pair<int64_t, OpId>& rollback_checkpoint_info);
+      const std::string& tablet_id, const RollbackBarrierInfo& rollback_info);
 
   Result<SetCDCCheckpointResponsePB> SetCDCCheckpoint(
       const SetCDCCheckpointRequestPB& req, CoarseTimePoint deadline) override;
@@ -299,8 +309,10 @@ class CDCServiceImpl : public CDCServiceIf {
 
   static bool IsCDCSDKSnapshotBootstrapRequest(const CDCSDKCheckpointPB& req_checkpoint);
 
-  // Returns a list of catalog tables which gets streamed. (Currently 'pg_publication_rel' &
-  // 'pg_class' are the only catalog tables which gets streamed).
+  // Returns a list of catalog tables which gets streamed. (Currently 'pg_class',
+  // 'pg_publication_rel', 'pg_replication_origin' and 'pg_publication' are streamed. When
+  // ysql_yb_enable_replication_slot_transactional_ddl is enabled, 'pg_attribute', 'pg_namespace'
+  // and 'pg_publication_rel_prpubid_index' are also streamed).
   // 'namespace_id' is the id of namespace on which stream was created.
   static Result<std::vector<TableId>> GetStreamableCatalogTables(const NamespaceId& namespace_id);
 
@@ -340,8 +352,13 @@ class CDCServiceImpl : public CDCServiceIf {
   // Retrieves the cdc_min_replicated_index for a given tablet.
   // Returns the min index that is still required for xCluster replication.
   // Returns max if the tablet is not replicated by xCluster.
+  // Returns 0 if the map is stale.
   int64_t GetXClusterMinRequiredIndex(const TabletId& tablet_id)
-        EXCLUDES(xcluster_replication_maps_mutex_);
+      EXCLUDES(xcluster_replication_maps_mutex_);
+
+  // Returns nullopt if the map is stale.
+  std::optional<int64_t> TryGetXClusterMinRequiredIndex(const TabletId& tablet_id)
+      EXCLUDES(xcluster_replication_maps_mutex_);
 
   auto GetXClusterMinRequiredIndexFunc() {
     return std::bind_front(&CDCServiceImpl::GetXClusterMinRequiredIndex, this);
@@ -350,6 +367,10 @@ class CDCServiceImpl : public CDCServiceIf {
   bool HasCDCMasterBgTaskRunOnce() const {
     return cdc_master_bg_task_ran_once_.load(std::memory_order_acquire);
   }
+
+  // Releases the WAL, intent and history retention barriers of the sys catalog tablet on every
+  // master. Only called on the master leader.
+  Status ReleaseSysCatalogRetentionBarriers();
 
  private:
   friend class XClusterProducerBootstrap;
@@ -438,7 +459,8 @@ class CDCServiceImpl : public CDCServiceIf {
 
   Status UpdateTabletPeerWithCheckpoint(
       const TabletId& tablet_id, TabletCDCCheckpointInfo* tablet_info,
-      bool enable_update_local_peer_min_index, bool ignore_rpc_failures = true);
+      bool enable_update_local_peer_min_index, bool ignore_rpc_failures = true,
+      tablet::CDCRetentionBarrierMoveSelector barrier_move_selector = {});
 
   Result<client::internal::RemoteTabletPtr> GetRemoteTablet(
       const TabletId& tablet_id, const bool use_cache = true);
@@ -462,7 +484,8 @@ class CDCServiceImpl : public CDCServiceIf {
 
   Status UpdatePeersCdcMinReplicatedIndex(
       const TabletId& tablet_id, const TabletCDCCheckpointInfo& cdc_checkpoint_min,
-      bool ignore_failures = true, bool initial_retention_barrier = false);
+      bool ignore_failures = true, bool initial_retention_barrier = false,
+      tablet::CDCRetentionBarrierMoveSelector barrier_move_selector = {});
 
   struct ChildrenTabletMeta {
     TabletStreamInfo parent_tablet_info;
@@ -498,8 +521,10 @@ class CDCServiceImpl : public CDCServiceIf {
   void CDCMasterBgTask();
 
   // Computes sys_catalog barrier info into TabletCDCCheckpointInfo. Also returns per-gRPC-stream
-  // min(cdc_sdk_safe_time) for gRPC slot entry updates.
-  Result<std::pair<TabletCDCCheckpointInfo, StreamIdHybridTimeMap>>
+  // min(cdc_sdk_safe_time) for gRPC slot entry updates. Returns std::nullopt when no CDCSDK
+  // stream entry is visible in cdc_state, signalling that there is nothing for the caller to
+  // advance or update on this BG task iteration.
+  Result<std::optional<std::pair<TabletCDCCheckpointInfo, StreamIdHybridTimeMap>>>
   PopulateSysCatalogTabletCheckPointInfo(TableIdToStreamIdMap* expired_tables_map);
 
   // Writes computed restart_time values to gRPC slot entries in cdc_state.

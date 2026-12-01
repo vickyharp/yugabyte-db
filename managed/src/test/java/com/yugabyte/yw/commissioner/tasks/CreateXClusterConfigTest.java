@@ -36,6 +36,7 @@ import static org.yb.CommonTypes.YQLDatabase.YQL_DATABASE_PGSQL;
 
 import com.google.protobuf.ByteString;
 import com.yugabyte.yw.common.ModelFactory;
+import com.yugabyte.yw.common.NodeUniverseContext;
 import com.yugabyte.yw.common.ShellResponse;
 import com.yugabyte.yw.common.TestUtils;
 import com.yugabyte.yw.common.gflags.GFlagsValidation;
@@ -98,7 +99,7 @@ import org.yb.client.SetupUniverseReplicationResponse;
 import org.yb.client.SnapshotInfo;
 import org.yb.client.SnapshotScheduleInfo;
 import org.yb.client.XClusterCreateOutboundReplicationGroupResponse;
-import org.yb.client.YBClient;
+import org.yb.client.YBClientApi;
 import org.yb.master.CatalogEntityInfo;
 import org.yb.master.MasterDdlOuterClass;
 import org.yb.master.MasterTypes;
@@ -122,7 +123,7 @@ public class CreateXClusterConfigTest extends CommissionerBaseTest {
   private String namespace1Name;
   private String namespace1Id;
   private XClusterConfigCreateFormData createFormData;
-  private YBClient mockClient;
+  private YBClientApi mockClient;
 
   @Before
   public void setUp() throws Exception {
@@ -188,7 +189,7 @@ public class CreateXClusterConfigTest extends CommissionerBaseTest {
     createFormData.targetUniverseUUID = targetUniverseUUID;
     createFormData.tables = exampleTables;
 
-    mockClient = mock(YBClient.class);
+    mockClient = mock(YBClientApi.class);
     when(mockYBClient.getUniverseClient(any())).thenReturn(mockClient);
     when(mockYBClient.getClientWithConfig(any())).thenReturn(mockClient);
     when(mockOperatorStatusUpdaterFactory.create()).thenReturn(mockOperatorStatusUpdater);
@@ -528,7 +529,7 @@ public class CreateXClusterConfigTest extends CommissionerBaseTest {
     when(mockClient.listSnapshotSchedules(eq(targetPitrUUID))).thenReturn(targetListPITRResponse);
     when(mockClient.listSnapshotSchedules(null)).thenReturn(sourceListPITRResponse);
     when(mockClient.listSnapshots(snapshotUUID, true)).thenReturn(listSnapshotsResponse);
-    when(mockNodeUniverseManager.runCommand(any(), any(), anyList(), any()))
+    when(mockNodeUniverseManager.runCommand(any(NodeUniverseContext.class), anyList()))
         .thenReturn(successShellResponse);
     when(mockClient.isCreateXClusterReplicationDone(anyString(), anySet()))
         .thenReturn(isDoneResponse);

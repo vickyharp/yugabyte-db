@@ -20,11 +20,13 @@
 #include <memory>
 #include <utility>
 
+#include <boost/preprocessor/punctuation/remove_parens.hpp>
 #include <boost/preprocessor/seq/for_each.hpp>
 
 #include "yb/client/client_fwd.h"
 
 #include "yb/common/consistent_read_point.h"
+#include "yb/common/pg_types.h"
 #include "yb/common/read_hybrid_time.h"
 #include "yb/common/transaction.h"
 
@@ -50,10 +52,13 @@ class WriteBuffer;
 
 namespace tserver {
 
+class PgSessionGuard;
+
 #define PG_CLIENT_SESSION_METHODS \
     (AlterDatabase) \
+    (AlterPublicationAddTables) \
     (AlterTable) \
-    (BackfillIndex) \
+    (StartTableBackfill) \
     (CreateDatabase) \
     (CreateReplicationSlot) \
     (CreateTable) \
@@ -63,8 +68,8 @@ namespace tserver {
     (DropTable) \
     (DropTablegroup) \
     (FetchData) \
-    (FinishTransaction) \
     (RollbackToSubTransaction) \
+    (RestartTransactionForRetry) \
     (TruncateTable) \
     (WaitForBackendsCatalogVersion) \
     (AcquireAdvisoryLock) \
@@ -87,11 +92,14 @@ namespace tserver {
 // If such method responds with error Status, it will be handled by the upper layer that will fill
 // response with error status and call context.RespondSuccess.
 #define PG_CLIENT_SESSION_ASYNC_METHODS \
+    (BackfillIndex) \
+    (FinishTransaction) \
     /**/
 
 #define PG_CLIENT_SESSION_ASYNC_LW_METHODS \
     (AcquireObjectLock) \
     (GetTableKeyRanges) \
+    (WaitForLockersMultiple) \
     /**/
 
 YB_STRONGLY_TYPED_BOOL(IsDDL);
@@ -103,6 +111,13 @@ struct PgClientSessionMetrics {
   EventStatsPtr vector_index_fetch_us;
   EventStatsPtr vector_index_collect_us;
   EventStatsPtr vector_index_reduce_us;
+  EventStatsPtr vector_index_partitions_queried;
+};
+
+struct PgClientSessionDbHistoryRetentionPin {
+  PgOid db_oid = kPgInvalidOid;
+  HybridTime read_time;
+  pid_t pid = -1;
 };
 
 struct PgClientSessionContext {
@@ -122,28 +137,43 @@ struct PgClientSessionContext {
 #ifdef __linux__
   TServerCgroupManager* cgroup_manager;
 #endif
+  // Set only when FLAGS_TEST_enable_pg_client_mock is on.
+  PgClientServiceMockImpl* TEST_mock_service = nullptr;
 };
 
-using RequestProcessingPreconditionWaiter = LWFunction<Status(size_t, CoarseTimePoint)>;
+using RequestProcessingPreconditionWaiter =
+    LWFunction<Status(const ::yb::tserver::LWPgRequestSequenceNumPB&, CoarseTimePoint)>;
 
 class PgClientSession final {
  private:
   using SharedThisSource = std::shared_ptr<void>;
 
  public:
+  class Impl;
   using TransactionBuilder = std::function<client::YBTransactionPtr(
       IsDDL, TransactionFullLocality, CoarseTimePoint, client::ForceCreateTransaction)>;
 
   PgClientSession(
-      TransactionBuilder&& transaction_builder, SharedThisSource shared_this_source,
-      client::YBClient& client, std::reference_wrapper<const PgClientSessionContext> context,
+      SharedThisSource shared_this_source, rpc::Scheduler& scheduler,
+      TransactionBuilder&& transaction_builder, client::YBClient& client,
+      std::reference_wrapper<const PgClientSessionContext> context,
       uint64_t id, pid_t pid, uint64_t lease_epoch,
-      tserver::TSLocalLockManagerPtr ts_local_lock_manager, rpc::Scheduler& scheduler);
+      tserver::TSLocalLockManagerPtr ts_local_lock_manager,
+      std::optional<docdb::ObjectLockSharedStateHolder> object_lock_shared_state);
   ~PgClientSession();
 
   uint64_t id() const;
+  pid_t pid() const;
 
-  void SetupSharedObjectLocking(PgSessionLockOwnerTagShared& object_lock_shared);
+  // The database recorded for the session's backend; kInvalidOid if none yet.
+  PgOid TEST_database_oid() const;
+
+  struct SharedDataDescriptor {
+    PgSessionObjectLockData& object_lock;
+    std::atomic<uint64_t>& oldest_read_point_serial_no;
+  };
+
+  void SetupSharedData(const SharedDataDescriptor& descriptor);
 
   void Perform(
       LWPgPerformRequestPB& req, LWPgPerformResponsePB& resp, rpc::RpcContext&& context,
@@ -161,40 +191,55 @@ class PgClientSession final {
   bool ReadyToShutdown() const;
   void CompleteShutdown();
 
+  // Returns the read-time pin this session currently contributes to its database's history
+  // retention pin.
+  // Safe to call from another thread without holding the session lock.
+  PgClientSessionDbHistoryRetentionPin GetDbHistoryRetentionPin() const;
+
+  // If PG has not published a non-zero oldest-read-point serial, clear the pin and
+  // return true. Otherwise leave the pin alone and return false.
+  bool ClearNonPublishedOldestReadPointSerial();
+
+  void ClearReadTimePin();
+
+  // Map the PG-published SHMEM oldest read-point serial to a HybridTime pin. Caller must hold the
+  // session lock (Perform always calls this; heartbeat uses try_lock).
+  void RefreshHistoryRetentionPinFromSharedMemory();
+
   Result<ReadHybridTime> GetTxnSnapshotReadTime(
       const PgPerformOptionsPB& options, CoarseTimePoint deadline);
 
   Status SetTxnSnapshotReadTime(const PgPerformOptionsPB& options, CoarseTimePoint deadline);
 
-  #define PG_CLIENT_SESSION_METHOD_DECLARE_IMPL(ret, ctx_type, prefix, method) \
+  #define PG_CLIENT_SESSION_METHOD_DECLARE_IMPL(ret, context, prefix, method) \
     ret method( \
         const YB_PG_CLIENT_METHOD_ARG(prefix, method, Request)& req, \
         YB_PG_CLIENT_METHOD_ARG(prefix, method, Response)* resp, \
-        ctx_type context);
+        BOOST_PP_REMOVE_PARENS context);
 
   #define PG_CLIENT_SESSION_METHOD_DECLARE(r, data_tuple, method) \
     PG_CLIENT_SESSION_METHOD_DECLARE_IMPL( \
-        BOOST_PP_TUPLE_ELEM(3, 0, data_tuple), BOOST_PP_TUPLE_ELEM(3, 1, data_tuple), \
+        BOOST_PP_TUPLE_ELEM(3, 0, data_tuple), (BOOST_PP_TUPLE_ELEM(3, 1, data_tuple)), \
         BOOST_PP_TUPLE_ELEM(3, 2, data_tuple), method)
 
   BOOST_PP_SEQ_FOR_EACH(
-        PG_CLIENT_SESSION_METHOD_DECLARE, (Status, rpc::RpcContext*, BOOST_PP_NIL),
+        PG_CLIENT_SESSION_METHOD_DECLARE, (Status, (rpc::RpcContext*), BOOST_PP_NIL),
         PG_CLIENT_SESSION_METHODS);
   BOOST_PP_SEQ_FOR_EACH(
-        PG_CLIENT_SESSION_METHOD_DECLARE, (Status, rpc::RpcContext*, (LW)),
+        PG_CLIENT_SESSION_METHOD_DECLARE, (Status, (rpc::RpcContext*), (LW)),
         PG_CLIENT_SESSION_LW_METHODS);
   BOOST_PP_SEQ_FOR_EACH(
         PG_CLIENT_SESSION_METHOD_DECLARE,
-        (void, rpc::RpcContext&&, BOOST_PP_NIL), PG_CLIENT_SESSION_ASYNC_METHODS);
+        (void, (rpc::RpcContext&&, PgSessionGuard&), BOOST_PP_NIL),
+        PG_CLIENT_SESSION_ASYNC_METHODS);
 BOOST_PP_SEQ_FOR_EACH(
         PG_CLIENT_SESSION_METHOD_DECLARE,
-        (void, rpc::RpcContext&&, (LW)), PG_CLIENT_SESSION_ASYNC_LW_METHODS);
+        (void, (rpc::RpcContext&&, PgSessionGuard&), (LW)), PG_CLIENT_SESSION_ASYNC_LW_METHODS);
 
   #undef PG_CLIENT_SESSION_METHOD_DECLARE
   #undef PG_CLIENT_SESSION_METHOD_DECLARE_IMPL
 
  private:
-  class Impl;
   std::unique_ptr<Impl> impl_;
 };
 

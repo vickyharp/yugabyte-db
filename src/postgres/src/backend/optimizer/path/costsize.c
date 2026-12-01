@@ -102,10 +102,14 @@
 /* YB includes */
 #include "access/sysattr.h"
 #include "access/table.h"
+#include "access/yb_scan_plan.h"
 #include "catalog/pg_statistic.h"
 #include "catalog/pg_statistic_ext.h"
 #include "catalog/pg_type_d.h"
+#include "commands/defrem.h"
 #include "executor/ybExpr.h"
+#include "optimizer/planner.h"
+#include "optimizer/yb_merge_scan.h"
 #include "optimizer/ybplan.h"
 #include "pg_yb_utils.h"
 #include "utils/syscache.h"
@@ -167,6 +171,7 @@ double		yb_seq_block_cost = DEFAULT_SEQ_PAGE_COST;
 double		yb_random_block_cost = DEFAULT_RANDOM_PAGE_COST;
 double		yb_docdb_next_cpu_cycles = YB_DEFAULT_DOCDB_NEXT_CPU_CYCLES;
 double		yb_seek_cost_factor = YB_DEFAULT_SEEK_COST_FACTOR;
+double		yb_prev_cost_factor = YB_DEFAULT_PREV_COST_FACTOR;
 int			yb_docdb_merge_cpu_cycles = YB_DEFAULT_DOCDB_MERGE_CPU_CYCLES;
 int			yb_docdb_remote_filter_overhead_cycles = YB_DEFAULT_DOCDB_REMOTE_FILTER_OVERHEAD_CYCLES;
 
@@ -176,6 +181,8 @@ double		yb_inter_zone_roundtrip_cost = YB_DEFAULT_INTER_ZONE_ROUNDTRIP_COST;
 double		yb_inter_zone_transfer_cost = YB_DEFAULT_INTER_ZONE_TRANSFER_COST;
 double		yb_local_roundtrip_cost = YB_DEFAULT_LOCAL_ROUNDTRIP_COST;
 double		yb_local_transfer_cost = YB_DEFAULT_LOCAL_TRANSFER_COST;
+double		yb_merge_scan_row_cost_factor = YB_DEFAULT_MERGE_SCAN_ROW_COST_FACTOR;
+double		yb_merge_scan_stream_cost_factor = YB_DEFAULT_MERGE_SCAN_STREAM_COST_FACTOR;
 
 
 double		recursive_worktable_factor = DEFAULT_RECURSIVE_WORKTABLE_FACTOR;
@@ -242,7 +249,6 @@ static bool cost_qual_eval_walker(Node *node, cost_qual_eval_context *context);
 static void get_restriction_qual_cost(PlannerInfo *root, RelOptInfo *baserel,
 									  ParamPathInfo *param_info,
 									  QualCost *qpqual_cost);
-static List *yb_get_bnl_extra_quals(JoinPath *joinpath);
 static bool has_indexed_join_quals(NestPath *path);
 static double approx_tuple_count(PlannerInfo *root, JoinPath *path,
 								 List *quals);
@@ -265,10 +271,17 @@ static void set_rel_width(PlannerInfo *root, RelOptInfo *rel);
 static double relation_byte_size(double tuples, int width);
 static double page_size(double tuples, int width);
 static double get_parallel_divisor(Path *path);
-static Cost yb_compute_result_transfer_cost(Cardinality result_tuples,
-											int32 result_width,
-											Cost roundtrip_cost,
-											Cost transfer_cost);
+
+/* YB declarations */
+static List *yb_get_bnl_extra_quals(JoinPath *joinpath);
+static Cost yb_get_lsm_seek_cost(Cardinality num_tuples,
+								 int num_key_value_pairs_per_tuple,
+								 int num_sst_files);
+static void yb_get_roundtrip_transfer_costs(Oid tablespace_id,
+											Cost *roundtrip_cost,
+											Cost *transfer_cost);
+static Cardinality yb_first_fetch_limit(PlannerInfo *root, Path *path,
+										bool has_local_quals);
 
 
 /*
@@ -575,6 +588,28 @@ cost_gather_merge(GatherMergePath *path, PlannerInfo *root,
 	path->path.total_cost = (startup_cost + run_cost + input_total_cost);
 }
 
+static bool
+ybShouldPenalizeMergeOption(IndexPath *path)
+{
+	bool penalize = false;
+	if (path->indexinfo->yb_options != NIL)
+	{
+		int mergeOptionValue = ybGetValueForMergeOption(path->indexinfo->yb_options);
+		if (mergeOptionValue >= 0)
+		{
+			if (path->yb_index_path_info.merge_scan_info == NULL)
+			{
+				if (mergeOptionValue == 1)
+					penalize = true;
+			}
+			else if (mergeOptionValue == 0)
+				penalize = true;
+		}
+	}
+
+	return penalize;
+}
+
 /*
  * cost_index
  *	  Determines and returns the cost of scanning a relation using an index.
@@ -651,7 +686,8 @@ cost_index(IndexPath *path, PlannerInfo *root, double loop_count,
 											  path->indexclauses);
 	}
 
-	if (!enable_indexscan)
+	if (!enable_indexscan ||
+		ybShouldPenalizeMergeOption(path) /* YB */ )
 		startup_cost += disable_cost;
 	/* we don't need to check enable_indexonlyscan; indxpath.c does that */
 
@@ -3295,19 +3331,170 @@ initial_cost_nestloop(PlannerInfo *root, JoinCostWorkspace *workspace,
 	bool		yb_costing_bnl = yb_batch_size > 1 && !yb_legacy_bnl_cost;
 
 	/*
+	 * YB: the source data costs a modern BNL pays before its first output
+	 * tuple, charged to startup_cost where those costs are added below, the
+	 * way merge join charges its scan-start selectivities.  In BNL batch
+	 * units: the leading empty batches (from yb_outer_skip_rows), then the
+	 * first productive batch -- additive, not max, since the empty prefix is
+	 * processed before the first productive batch.  yb_outer_startup_frac is
+	 * the outer run cost's share (outer rows pulled before the first output
+	 * tuple); yb_inner_startup_run_cost is the inner probe work, which for
+	 * the first productive batch counts only when the BNL sorts its output
+	 * (see there).  Gated on modern BNL costing via yb_costing_bnl.
+	 */
+	double		yb_outer_startup_frac = 0.0;
+	Cost		yb_inner_startup_run_cost = 0.0;
+
+	if (yb_costing_bnl && outer_path_rows > 0)
+	{
+		double		batch_keys;
+		double		skip_rows = workspace->yb_outer_skip_rows;
+		double		first_size;
+		double		first_keys;
+		double		first_batch_rows;
+		double		startup_outer_rows;
+		bool		empty_first_batch;
+		double		empty_full_batches;
+		Cost		rescan_run_cost = inner_rescan_total_cost -
+			inner_rescan_start_cost;
+		Cost		empty_probe_full;
+		Cost		empty_probe_first;
+
+		if (skip_rows < 0.0)
+			skip_rows = 0.0;
+
+		/*
+		 * Keys spanned by one inner probe, exactly as the inner path was
+		 * costed: yb_batch_expr_size() caps the pushed-down batch by the
+		 * outer cardinality (get_loop_count), so a probe covers
+		 * Min(yb_bnl_batch_size, outer rows) keys, not always a full batch.
+		 * This is the divisor for the per-key run cost (using a hard-coded
+		 * batch would under-charge per_key when the outer is small).
+		 */
+		batch_keys = (outer_path_rows < yb_bnl_batch_size) ?
+			outer_path_rows : yb_bnl_batch_size;
+
+		/*
+		 * Batches are fixed windows over the outer stream: the first holds
+		 * yb_first_batch_size rows when the LIMIT trims it, every later one
+		 * yb_bnl_batch_size (nodeYbBatchedNestloop.c).  The batch holding the
+		 * first matching outer row, skip_rows in, is the first productive one,
+		 * so the outer rows pulled before the first output tuple run to the
+		 * end of that batch, and the batches before it are the empty ones.
+		 */
+		if (workspace->yb_first_batch_size > 0 &&
+			workspace->yb_first_batch_size < yb_bnl_batch_size)
+			first_size = (double) workspace->yb_first_batch_size;
+		else
+			first_size = (double) yb_bnl_batch_size;
+		first_keys = Min(first_size, batch_keys);
+
+		Assert(skip_rows <= outer_path_rows);
+		if (skip_rows < first_size)
+		{
+			empty_first_batch = false;
+			empty_full_batches = 0.0;
+			first_batch_rows = first_keys;
+			startup_outer_rows = first_size;
+		}
+		else
+		{
+			empty_first_batch = true;
+			empty_full_batches = floor((skip_rows - first_size) /
+									   yb_bnl_batch_size);
+			first_batch_rows = batch_keys;
+			startup_outer_rows = first_size +
+				(empty_full_batches + 1.0) * yb_bnl_batch_size;
+		}
+		if (startup_outer_rows > outer_path_rows)
+			startup_outer_rows = outer_path_rows;
+
+		/*
+		 * Inner probe cost of an empty batch: one round trip and a seek per
+		 * probed key, no transfer.  For an index inner we re-derive the seek
+		 * and round-trip terms exactly as yb_cost_index computes them (those
+		 * locals are not persisted on the path; estimated_num_nexts and
+		 * estimated_num_prevs over-count empty probes, so they are not usable
+		 * here).  For any other inner path we keep the probe's run cost.
+		 * Never charge an empty batch more than a productive one of the same
+		 * key count.
+		 */
+		empty_probe_full = rescan_run_cost;
+		empty_probe_first = rescan_run_cost * first_keys / batch_keys;
+		if (IsA(inner_path, IndexPath))
+		{
+			IndexOptInfo *index = ((IndexPath *) inner_path)->indexinfo;
+
+			if (index != NULL && index->tuples > 0)
+			{
+				Cost		index_roundtrip_cost;
+				Cost		index_transfer_cost;
+				Cost		per_merge_cost;
+				Cost		index_per_seek_cost;
+				Cost		probe_cost;
+
+				yb_get_roundtrip_transfer_costs(index->reltablespace,
+												&index_roundtrip_cost,
+												&index_transfer_cost);
+				per_merge_cost = (YB_DEFAULT_NUM_KEY_VALUE_PAIRS_PER_TUPLE *
+								  yb_docdb_merge_cpu_cycles *
+								  cpu_operator_cost);
+				index_per_seek_cost =
+					yb_get_lsm_seek_cost(index->tuples,
+										 YB_DEFAULT_NUM_KEY_VALUE_PAIRS_PER_TUPLE,
+										 YB_DEFAULT_NUM_SST_FILES_PER_TABLE) +
+					per_merge_cost;
+				probe_cost = index_roundtrip_cost +
+					batch_keys * index_per_seek_cost;
+				if (probe_cost < empty_probe_full)
+					empty_probe_full = probe_cost;
+				probe_cost = index_roundtrip_cost +
+					first_keys * index_per_seek_cost;
+				if (probe_cost < empty_probe_first)
+					empty_probe_first = probe_cost;
+			}
+		}
+
+		/*
+		 * Inner probe work done before the first output tuple: the empty
+		 * batches, then the first productive batch only when the BNL sorts
+		 * its output, since then the whole batch is probed before the first
+		 * tuple: its per-key RUN portion scaled to the key count; its FIXED
+		 * overhead (inner_rescan_start_cost == inner_path->startup_cost) is
+		 * charged with the paths' startup costs below, so adding it again
+		 * here would double-count.  An unsorted BNL emits on the batch's
+		 * first response, which inner_path->startup_cost stands for, as it
+		 * does for a plain nested loop's first probe; charging more would
+		 * rank BNL behind NL on startup whenever their totals tie.
+		 */
+		yb_inner_startup_run_cost = empty_full_batches * empty_probe_full;
+		if (empty_first_batch)
+			yb_inner_startup_run_cost += empty_probe_first;
+		if (workspace->yb_sorted_batches)
+			yb_inner_startup_run_cost +=
+				first_batch_rows * rescan_run_cost / batch_keys;
+
+		yb_outer_startup_frac = startup_outer_rows / outer_path_rows;
+	}
+
+	/*
 	 * NOTE: clearly, we must pay both outer and inner paths' startup_cost
 	 * before we can start returning tuples, so the join's startup cost is
 	 * their sum.  We'll also pay the inner path's rescan startup cost
 	 * multiple times.
 	 */
 	startup_cost += outer_path->startup_cost + inner_path->startup_cost;
-	run_cost += outer_path->total_cost - outer_path->startup_cost;
+	/* YB: outer rows a BNL pulls before its first output tuple are startup */
+	startup_cost += (outer_path->total_cost - outer_path->startup_cost) *
+		yb_outer_startup_frac;
+	run_cost += (outer_path->total_cost - outer_path->startup_cost) *
+		(1.0 - yb_outer_startup_frac);
 	if (outer_path_rows > yb_batch_size)
 		run_cost += (outer_path_rows - yb_batch_size) * inner_rescan_start_cost
 			/ yb_batch_size;
 
 	inner_run_cost = inner_path->total_cost - inner_path->startup_cost;
-	inner_rescan_run_cost = (inner_rescan_total_cost - inner_rescan_start_cost);
+	inner_rescan_run_cost = inner_rescan_total_cost - inner_rescan_start_cost;
 
 	if ((jointype == JOIN_SEMI || jointype == JOIN_ANTI ||
 		 extra->inner_unique) && !yb_costing_bnl)
@@ -3330,12 +3517,20 @@ initial_cost_nestloop(PlannerInfo *root, JoinCostWorkspace *workspace,
 		/*
 		 * In the case of a BNL, yb_batch_size would be whatever the batch
 		 * batch size of outer tuples we are working with. We effectively
-		 * rescan the inner path for each outer tuple batch.
+		 * rescan the inner path for each outer tuple batch.  The probe work a
+		 * BNL does before its first output tuple (yb_inner_startup_run_cost)
+		 * is startup, never more than the inner run cost as a whole.
 		 */
-		run_cost += inner_run_cost;
+		Cost		yb_inner_total_run_cost = inner_run_cost;
+
 		if (outer_path_rows > yb_batch_size)
-			run_cost += ((outer_path_rows - yb_batch_size) / yb_batch_size) *
+			yb_inner_total_run_cost +=
+				((outer_path_rows - yb_batch_size) / yb_batch_size) *
 				inner_rescan_run_cost;
+		if (yb_inner_startup_run_cost > yb_inner_total_run_cost)
+			yb_inner_startup_run_cost = yb_inner_total_run_cost;
+		startup_cost += yb_inner_startup_run_cost;
+		run_cost += yb_inner_total_run_cost - yb_inner_startup_run_cost;
 	}
 
 	/* CPU costs left for later */
@@ -3417,9 +3612,10 @@ final_cost_nestloop(PlannerInfo *root, NestPath *path,
 	/* cost of inner-relation source data (we already dealt with outer rel) */
 
 	/*
-	 * YB: We exclude BNL semi/anti joins from this because BNL's still pull
-	 * all innerrel tuples instead of stopping prematurely. It still needs
-	 * the adjustment to ntuples that is done after this branch statement.
+	 * YB: a modern-costed BNL takes the normal-case branch instead: its
+	 * batched probe fetches all matches for the whole batch in one scan, so
+	 * there is no per-outer-row early stop to model, and the per-probe inner
+	 * row estimate already reflects the per-key match rate.
 	 */
 	if ((path->jpath.jointype == JOIN_SEMI || path->jpath.jointype == JOIN_ANTI ||
 		 extra->inner_unique) && !yb_costing_bnl)
@@ -3549,19 +3745,6 @@ final_cost_nestloop(PlannerInfo *root, NestPath *path,
 
 		/* Compute number of tuples processed (not number emitted!) */
 		ntuples = (outer_path_rows / yb_batch_size) * inner_path_rows;
-
-		if ((path->jpath.jointype == JOIN_SEMI || path->jpath.jointype == JOIN_ANTI
-			 || extra->inner_unique) && !yb_legacy_bnl_cost)
-		{
-			Assert(yb_is_batched);
-			double		outer_matched_rows;
-			Selectivity inner_scan_frac;
-
-			outer_matched_rows =
-				rint(outer_path_rows * extra->semifactors.outer_match_frac);
-			inner_scan_frac = 2.0 / (extra->semifactors.match_count + 1.0);
-			ntuples = outer_matched_rows * inner_path_rows * inner_scan_frac;
-		}
 	}
 
 	/* CPU costs */
@@ -6699,30 +6882,24 @@ yb_data_transfer_cost(Cardinality round_trips,
 }
 
 /*
- * yb_compute_result_transfer_cost
- *		Computes the cost of transferring result tuples to PG over network.
- *
- * This function takes into account the paging limits enforced by
- * `yb_fetch_size_limit` and `yb_fetch_row_limit` to compute the size and
- * number of result pages. It considers the cost of round trip latency for
- * RPC requests for each page and the cost of transferring the data given the
- * bandwidth of the connection.
+ * yb_get_pagination_metrics
+ *		Computes the page count and size based on the `yb_fetch_size_limit` and
+ * `yb_fetch_row_limit` GUC parameter values.
+ *  The `page_size` can be a NULL pointer.
  */
-static Cost
-yb_compute_result_transfer_cost(Cardinality result_tuples,
-								int32 result_width,
-								Cost roundtrip_cost,
-								Cost transfer_cost)
+static void
+yb_get_pagination_metrics(Cardinality result_tuples,
+						  int32 result_width,
+						  Cardinality *num_pages,
+						  Cardinality *page_size)
 {
-	Cardinality	num_result_pages;
-	Cardinality	result_page_size;
+	Cardinality	psize;
 
-	/* Network costs */
 	if (yb_fetch_size_limit == 0 &&
 		yb_fetch_row_limit == 0)
 	{
-		num_result_pages = 1;
-		result_page_size = result_tuples * result_width;
+		*num_pages = 1;
+		psize = result_tuples * result_width;
 	}
 	else if (yb_fetch_size_limit > 0 &&
 			 (yb_fetch_row_limit == 0 ||
@@ -6730,51 +6907,17 @@ yb_compute_result_transfer_cost(Cardinality result_tuples,
 	{
 		int			max_results_per_page = yb_fetch_size_limit / result_width;
 
-		num_result_pages = ceil(result_tuples / max_results_per_page);
-		result_page_size = (fmin(result_tuples, max_results_per_page) *
-							result_width);
+		*num_pages = ceil(result_tuples / max_results_per_page);
+		psize = fmin(result_tuples, max_results_per_page) * result_width;
 	}
 	else
 	{
-		num_result_pages = ceil(result_tuples / yb_fetch_row_limit);
-		result_page_size = (fmin(result_tuples, yb_fetch_row_limit) *
-							result_width);
+		*num_pages = ceil(result_tuples / yb_fetch_row_limit);
+		psize = fmin(result_tuples, yb_fetch_row_limit) * result_width;
 	}
 
-	return yb_data_transfer_cost(num_result_pages,
-								 num_result_pages * result_page_size,
-								 roundtrip_cost,
-								 transfer_cost);
-}
-
-/*
- * yb_get_num_result_pages
- *		Returns the number of result pages will be transferred over network.
- */
-static Cardinality
-yb_get_num_result_pages(Cardinality result_tuples, int32 result_width)
-{
-	Cardinality	num_result_pages = 0;
-
-	if (yb_fetch_size_limit == 0 &&
-		yb_fetch_row_limit == 0)
-	{
-		num_result_pages = 1;
-	}
-	else if (yb_fetch_size_limit > 0 &&
-			 (yb_fetch_row_limit == 0 ||
-			  result_width * yb_fetch_row_limit > yb_fetch_size_limit))
-	{
-		int			max_results_per_page = yb_fetch_size_limit / result_width;
-
-		num_result_pages = ceil(result_tuples / max_results_per_page);
-	}
-	else
-	{
-		num_result_pages = ceil(result_tuples / yb_fetch_row_limit);
-	}
-
-	return num_result_pages;
+	if (page_size)
+		*page_size = psize;
 }
 
 /*
@@ -6831,179 +6974,224 @@ yb_get_lsm_seek_cost(Cardinality num_tuples, int num_key_value_pairs_per_tuple,
 }
 
 /*
- * yb_get_baserel_primary_index
- *		Return the primary index of the base table or NULL if no primary index
- *		exists
+ * yb_get_base_table_ybctid_width
+ *		Returns the width of the ybctid of the base table `baserel_oid`.
+ *
+ * The width follows the table's DocDB key, so it is read from the relation
+ * rather than from the primary key index in the rel's indexlist: scan hints
+ * prune that list, and a pruned primary key must not make a keyed table look
+ * like one keyed by ybrowid.
  */
-static IndexOptInfo *
-yb_get_baserel_primary_index(RelOptInfo *baserel)
+static int32
+yb_get_base_table_ybctid_width(Oid baserel_oid)
 {
-	IndexOptInfo *pk_index = NULL;
-	ListCell   *lc;
+	Relation	baserel = table_open(baserel_oid, NoLock);
+	Bitmapset  *pkey = YBGetTablePrimaryKeyBms(baserel);
+	int32		ybctid_width;
 
-	foreach(lc, baserel->indexlist)
+	if (bms_is_empty(pkey))
 	{
-		IndexOptInfo *index = (IndexOptInfo *) lfirst(lc);
+		/* Base table has no primary key */
+		ybctid_width = UUID_YBCTID_WIDTH;
+	}
+	else
+	{
+		AttrNumber	minattr = YBGetFirstLowInvalidAttributeNumber(baserel);
+		int			member = -1;
 
-		if (!index->hypothetical)
+		/*
+		 * Add 1 byte for null indicator and 8 bytes for size of the ybctid.
+		 */
+		ybctid_width = 9;
+
+		/* Aggregate the width of the key columns */
+		while ((member = bms_next_member(pkey, member)) >= 0)
 		{
-			Relation	index_rel = RelationIdGetRelation(index->indexoid);
+			AttrNumber	attnum = member + minattr;
 
-			if (index_rel->rd_index->indisprimary)
-			{
-				pk_index = index;
-				RelationClose(index_rel);
-				break;
-			}
-			RelationClose(index_rel);
+			/*
+			 * attlen is negative if the attribute has variable length.  Add 1
+			 * byte because DocDB uses double null termination.  Read it
+			 * before get_attavgwidth(), whose syscache miss can process
+			 * invalidations that rebuild rd_att.
+			 */
+			if (TupleDescAttr(baserel->rd_att, attnum - 1)->attlen < 0)
+				++ybctid_width;
+
+			/*
+			 * For each key column, add 1 byte for value type and estimated
+			 * average width of the column.
+			 */
+			ybctid_width += get_attavgwidth(baserel_oid, attnum) + 1;
+		}
+
+		/* Add 1 byte for the kGroupEnd(!). */
+		++ybctid_width;
+
+		if (YbGetTableProperties(baserel)->num_hash_key_columns > 0)
+		{
+			/*
+			 * If there were hash and range keys, then the key is prefixed
+			 * with a 16 bit hash value of the hash columns. Add 1 byte for
+			 * the hash value type and 2 bytes for the hash value. Also add 1
+			 * byte for group termination between hash and range keys.
+			 */
+			ybctid_width += 4;
 		}
 	}
-	return pk_index;
+
+	table_close(baserel, NoLock);
+
+	return ybctid_width;
 }
 
 
 /*
  * yb_get_ybctid_width
- *		Returns the width of the ybctid for the `index` of the `baserel`.
+ *		Returns the width of the ybctid for the `index` of the base table
+ *		`baserel_oid`.
  */
 static int32
-yb_get_ybctid_width(Oid baserel_oid, RelOptInfo *baserel,
-					IndexOptInfo *index, bool is_primary_index)
+yb_get_ybctid_width(Oid baserel_oid, IndexOptInfo *index, bool is_primary_index)
 {
 	int32		ybctid_width = 0;
 
-	if (index != NULL && index->yb_cached_ybctid_size > 0)
-	{
-		/*
-		 * Aside from performance improvement, this caching has another
-		 * purpose. When a hint is used to influence the choice of an index,
-		 * pg_hint_plan extension removes the index choice available in
-		 * restrict_indexes.
-		 *
-		 * To compute the width of the secondary index ybctid, we need to find
-		 * the primary index. However, as explained above, if the user forces
-		 * using a secondary index with a hint, then the primary index of the
-		 * base table becomes invisible to the cost model, instead it seems as
-		 * if the base table does not have a primary index.
-		 *
-		 * Since all paths are explored before the hint plan is applied, by
-		 * caching the ybctid widht during this first pass, we can avoid the
-		 * above problem.
-		 */
-		ybctid_width = index->yb_cached_ybctid_size;
-	}
-	else
-	{
-		if (index == NULL)
-		{
-			/* Base table has no primary key */
-			ybctid_width = UUID_YBCTID_WIDTH;
-		}
-		else
-		{
-			/*
-			 * Add 1 byte for null indicator and 8 bytes for size of the ybctid.
-			 */
-			ybctid_width += 9;
+	/* The primary key index is the base table itself. */
+	if (is_primary_index)
+		return yb_get_base_table_ybctid_width(baserel_oid);
 
-			/* Aggregate the width of the key columns in the index */
-			for (int i = 0; i < index->nkeycolumns; i++)
+	/* Saves recomputation only; the width does not depend on the indexlist. */
+	if (index->yb_cached_ybctid_size > 0)
+		return index->yb_cached_ybctid_size;
+
+	/*
+	 * Add 1 byte for null indicator and 8 bytes for size of the ybctid.
+	 */
+	ybctid_width += 9;
+
+	/* Aggregate the width of the key columns in the index */
+	for (int i = 0; i < index->nkeycolumns; i++)
+	{
+		/* We ignore system columns for which index->indexkeys[i] < 0 */
+		if (index->indexkeys[i] == 0)	/* Index key is an expression */
+		{
+			ybctid_width += get_attavgwidth(index->indexoid, i + 1) + 1;
+
+			if (!index->hypothetical)
 			{
-				/* We ignore system columns for which index->indexkeys[i] < 0 */
-				if (index->indexkeys[i] == 0)	/* Index key is an expression */
-				{
-					ybctid_width += get_attavgwidth(index->indexoid, i + 1) + 1;
+				Relation	indexrel = index_open(index->indexoid,
+												  NoLock);
+				Form_pg_attribute att = TupleDescAttr(indexrel->rd_att,
+													  i);
 
-					if (!index->hypothetical)
-					{
-						Relation	indexrel = index_open(index->indexoid,
-														  NoLock);
-						Form_pg_attribute att = TupleDescAttr(indexrel->rd_att,
-															  i + 1);
-
-						if (att->attlen < 0)
-						{
-							/*
-							 * attlen is negative if the attribute has variable
-							 * length. Add 1 byte because DocDB uses double
-							 * null termination.
-							 */
-							++ybctid_width;
-						}
-
-						index_close(indexrel, NoLock);
-					}
-				}
-				else if (index->indexkeys[i] > 0)	/* Index key is user
-													 * column */
+				if (att->attlen < 0)
 				{
 					/*
-					 * For each key column, add 1 byte for value type and
-					 * estimated average width of the column.
+					 * attlen is negative if the attribute has variable
+					 * length. Add 1 byte because DocDB uses double
+					 * null termination.
 					 */
-					ybctid_width +=
-						get_attavgwidth(baserel_oid, index->indexkeys[i]) + 1;
-
-					Relation	baserel = table_open(baserel_oid, NoLock);
-					Form_pg_attribute att = TupleDescAttr(baserel->rd_att,
-														  index->indexkeys[i] - 1);
-
-					if (att->attlen < 0)
-					{
-						/*
-						 * attlen is negative if the attribute has variable
-						 * length. Add 1 byte because DocDB uses double
-						 * null termination.
-						 */
-						++ybctid_width;
-					}
-					table_close(baserel, NoLock);
+					++ybctid_width;
 				}
+
+				index_close(indexrel, NoLock);
 			}
+		}
+		else if (index->indexkeys[i] > 0)	/* Index key is user
+											 * column */
+		{
+			/*
+			 * For each key column, add 1 byte for value type and
+			 * estimated average width of the column.
+			 */
+			ybctid_width +=
+				get_attavgwidth(baserel_oid, index->indexkeys[i]) + 1;
 
-			/* Add 1 byte for the kGroupEnd(!). */
-			++ybctid_width;
+			Relation	baserel = table_open(baserel_oid, NoLock);
+			Form_pg_attribute att = TupleDescAttr(baserel->rd_att,
+												  index->indexkeys[i] - 1);
 
-			if (index->nhashcolumns > 0)
+			if (att->attlen < 0)
 			{
 				/*
-				 * If there were hash and range keys, then the key is prefixed
-				 * with a 16 bit hash value of the hash columns. Add 1 byte
-				 * for the hash value type and 2 bytes for the hash value. Also
-				 * add 1 byte for group termination between hash and range keys.
-				 */
-				ybctid_width += 4;
-			}
-
-			if (!is_primary_index)
-			{
-				/*
-				 * In the secondary index, the ybctid of the base table is part of
-				 * the secondary index key. It is stored in string encoded format.
-				 */
-				IndexOptInfo *base_table_primary_index = yb_get_baserel_primary_index(baserel);
-				int32		base_table_ybctid_width = yb_get_ybctid_width(baserel_oid,
-																		  baserel,
-																		  base_table_primary_index,
-																		  true /* is_primary_index */ );
-
-				/*
-				 * We need to subtract 2 from the base table ybctid length to
-				 * get the length of the string encoding. The ybctid length
-				 * includes 9 bytes for the null indicator and size of the
-				 * ybctid, which are not part of the string encoding. However,
-				 * the string encoding needs 7 additional bytes, 1 for the
-				 * value type, 4 bytes for separator and 2 bytes for double
+				 * attlen is negative if the attribute has variable
+				 * length. Add 1 byte because DocDB uses double
 				 * null termination.
 				 */
-				ybctid_width += base_table_ybctid_width - 2;
+				++ybctid_width;
 			}
-
-			index->yb_cached_ybctid_size = ybctid_width;
+			table_close(baserel, NoLock);
 		}
 	}
 
+	/* Add 1 byte for the kGroupEnd(!). */
+	++ybctid_width;
+
+	if (index->nhashcolumns > 0)
+	{
+		/*
+		 * If there were hash and range keys, then the key is prefixed
+		 * with a 16 bit hash value of the hash columns. Add 1 byte
+		 * for the hash value type and 2 bytes for the hash value. Also
+		 * add 1 byte for group termination between hash and range keys.
+		 */
+		ybctid_width += 4;
+	}
+
+	/*
+	 * In the secondary index, the ybctid of the base table is part of the
+	 * secondary index key. It is stored in string encoded format.
+	 *
+	 * We need to subtract 2 from the base table ybctid length to get the
+	 * length of the string encoding. The ybctid length includes 9 bytes for
+	 * the null indicator and size of the ybctid, which are not part of the
+	 * string encoding. However, the string encoding needs 7 additional bytes,
+	 * 1 for the value type, 4 bytes for separator and 2 bytes for double null
+	 * termination.
+	 */
+	ybctid_width += yb_get_base_table_ybctid_width(baserel_oid) - 2;
+
+	index->yb_cached_ybctid_size = ybctid_width;
+
 	return ybctid_width;
+}
+
+/*
+ * yb_expand_whole_row_attrs
+ *		Replaces the whole-row entry of attrs, a bitmap offset by minattr as in
+ *		pull_varattnos_min_attr(), with every non-dropped column of the
+ *		relation.
+ *
+ * DocDB has no whole-row result: the executor requests each non-dropped
+ * column instead (see ybcBuildRequiredAttrs()).  A column also referenced on
+ * its own is already in attrs, so it is counted once.
+ */
+static Bitmapset *
+yb_expand_whole_row_attrs(Bitmapset *attrs, AttrNumber minattr, Oid relid)
+{
+	int			wholerow_index;
+	Relation	rel;
+	TupleDesc	tupdesc;
+
+	wholerow_index = YBAttnumToBmsIndexWithMinAttr(minattr, InvalidAttrNumber);
+	if (!bms_is_member(wholerow_index, attrs))
+		return attrs;
+
+	attrs = bms_del_member(attrs, wholerow_index);
+
+	rel = table_open(relid, NoLock);
+	tupdesc = RelationGetDescr(rel);
+	for (AttrNumber attnum = 1; attnum <= tupdesc->natts; attnum++)
+	{
+		if (TupleDescAttr(tupdesc, attnum - 1)->attisdropped)
+			continue;
+
+		attrs = bms_add_member(attrs,
+							   YBAttnumToBmsIndexWithMinAttr(minattr, attnum));
+	}
+	table_close(rel, NoLock);
+
+	return attrs;
 }
 
 /*
@@ -7029,10 +7217,36 @@ yb_get_docdb_result_width(Path *path, PlannerInfo *root, bool is_index_path,
 						  List *index_conditions, List *local_clauses,
 						  RelOptInfo *baserel, Oid baserel_oid)
 {
+	Query	   *parse = root->parse;
 	ListCell   *lc;
 	Bitmapset  *attrs = NULL;
 	int32		result_width = 0;
 	IndexPath  *index_path = NULL;
+
+	/*
+	 * Whether the planner has already committed to fetching ybctid for this
+	 * rel (target of an UPDATE/DELETE/MERGE, or a SELECT row mark).
+	 * Mirrors ybcBuildRequiredAttrs() in yb_scan.c.
+	 */
+	bool		ybctid_required_by_cmd_or_rowmark =
+		((parse->commandType == CMD_UPDATE ||
+		  parse->commandType == CMD_DELETE ||
+		  parse->commandType == CMD_MERGE) &&
+		 baserel->relid == (Index) parse->resultRelation);
+
+	if (!ybctid_required_by_cmd_or_rowmark)
+	{
+		foreach(lc, root->rowMarks)
+		{
+			PlanRowMark *rc = (PlanRowMark *) lfirst(lc);
+
+			if (rc->rti == baserel->relid)
+			{
+				ybctid_required_by_cmd_or_rowmark = true;
+				break;
+			}
+		}
+	}
 
 	if (is_index_path)
 	{
@@ -7095,10 +7309,17 @@ yb_get_docdb_result_width(Path *path, PlannerInfo *root, bool is_index_path,
 		}
 	}
 
+	/* True if the per-attribute loop below sees ybctid in its source set. */
+	bool		ybctid_in_pathtarget_or_local_clauses = false;
+
 	/* TODO(#20956): Columns needed for rechecking need to be added */
 	if (bms_num_members(attrs) > 0)
 	{
 		int			bms_index = -1;
+
+		attrs = yb_expand_whole_row_attrs(attrs,
+										  YBFirstLowInvalidAttributeNumber + 1,
+										  baserel_oid);
 
 		while ((bms_index = bms_first_member(attrs)) >= 0)
 		{
@@ -7106,17 +7327,23 @@ yb_get_docdb_result_width(Path *path, PlannerInfo *root, bool is_index_path,
 			result_width += 1;
 
 			/* Adjust for system attributes. */
-			AttrNumber	attnum = YBBmsIndexToAttnumWithMinAttr(YBFirstLowInvalidAttributeNumber,
-															   bms_index);
+			AttrNumber	attnum =
+				YBBmsIndexToAttnumWithMinAttr(YBFirstLowInvalidAttributeNumber + 1,
+											  bms_index);
 
 			if (attnum < 0)
 			{
+				if (attnum == YBTupleIdAttributeNumber)
+					ybctid_in_pathtarget_or_local_clauses = true;
 				/* Ignore system attributes */
 				continue;
 			}
 
+			/* The whole-row entry was replaced by its columns above. */
+			Assert(attnum > 0);
+
 			Relation	baserel = table_open(baserel_oid, NoLock);
-			Form_pg_attribute att = TupleDescAttr(baserel->rd_att, attnum);
+			Form_pg_attribute att = TupleDescAttr(baserel->rd_att, attnum - 1);
 
 			if (att->attlen < 0)
 			{
@@ -7128,8 +7355,35 @@ yb_get_docdb_result_width(Path *path, PlannerInfo *root, bool is_index_path,
 			}
 			table_close(baserel, NoLock);
 
-			result_width += get_attavgwidth(baserel_oid, attnum + 1);
+			result_width += get_attavgwidth(baserel_oid, attnum);
 		}
+	}
+
+	/*
+	 * Add the ybctid result column when the request includes it (projected,
+	 * or required by an UPDATE/DELETE/MERGE/rowmark).  DocDB writes it into
+	 * the result tuple for any base-table fetch, including PK Index Scans
+	 * (PgsqlReadOperation::PopulateResultSet's TupleIdEncoder), regardless of
+	 * colocation.  Only Index Only Scans are excluded: they do no base-table
+	 * fetch.  Skip when no column data is returned: the result_width == 0
+	 * fallback below already counts ybctid as the full response payload.
+	 */
+	bool		include_ybctid_target =
+		(!is_index_only &&
+		 (ybctid_required_by_cmd_or_rowmark ||
+		  ybctid_in_pathtarget_or_local_clauses));
+
+	if (include_ybctid_target && result_width > 0)
+	{
+		int32		ybctid_target_width =
+			yb_get_base_table_ybctid_width(baserel_oid);
+
+		/* Avoid double-counting the null indicator the loop already charged. */
+		if (ybctid_in_pathtarget_or_local_clauses)
+			ybctid_target_width -= 1;
+
+		if (ybctid_target_width > 0)
+			result_width += ybctid_target_width;
 	}
 
 	/*
@@ -7163,7 +7417,6 @@ yb_get_docdb_result_width(Path *path, PlannerInfo *root, bool is_index_path,
 		{
 			Assert(index_path != NULL);
 			result_width = yb_get_ybctid_width(baserel_oid,
-											   baserel,
 											   index_path->indexinfo,
 											   is_primary_index);
 		}
@@ -7179,11 +7432,7 @@ yb_get_docdb_result_width(Path *path, PlannerInfo *root, bool is_index_path,
 			 * DocDB sends the columns needed for these filters, and does not need
 			 * to send the ybctid.
 			 */
-			IndexOptInfo *primary_index = yb_get_baserel_primary_index(baserel);
-
-			result_width =
-				yb_get_ybctid_width(baserel_oid, baserel, primary_index,
-									true /* is_primary_index */ );
+			result_width = yb_get_base_table_ybctid_width(baserel_oid);
 		}
 	}
 
@@ -7197,7 +7446,7 @@ yb_get_docdb_result_width(Path *path, PlannerInfo *root, bool is_index_path,
  *  We get the "distance" of the tablespace from the local zone and use that
  *  to determine the round trip and transfer costs.
  */
-void
+static void
 yb_get_roundtrip_transfer_costs(Oid tablespace_id,
 								Cost *roundtrip_cost,
 								Cost *transfer_cost)
@@ -7238,6 +7487,100 @@ yb_get_roundtrip_transfer_costs(Oid tablespace_id,
 }
 
 /*
+ * Number of executor processes that issue DocDB RPCs for a partial path:
+ * workers, plus the leader when parallel_leader_participation is on.
+ * Used as the per-RPC-page divisor.  Distinct from get_parallel_divisor,
+ * which models per-worker CPU-row decay and is used for path-selection cost.
+ */
+static double
+yb_num_executors(Path *path)
+{
+	if (path->parallel_workers <= 0)
+		return 1.0;
+	return path->parallel_workers +
+		(parallel_leader_participation ? 1.0 : 0.0);
+}
+
+/*
+ * Per-executor (= per-loop) page count for a parallel-range index walk.  The
+ * swept on-disk volume is split into ceil(volume / yb_parallel_range_size)
+ * parallel ranges (at least one range exists overall), which the executors
+ * pull from a shared queue, so the average work per executor is
+ * total_ranges / num_executors.  This mirrors PG's own parallel costing,
+ * which divides the work by the parallel divisor rather than charging each
+ * worker a whole unit: when there are fewer ranges than executors the share
+ * is legitimately fractional (e.g. 1 range across 5 executors -> 0.2), which
+ * is exactly what the EXPLAIN metric (total Storage Read Requests / nloops)
+ * averages to.  Flooring the per-executor share at 1 would wrongly assert
+ * every executor issues an RPC even when most sit idle, so the only floor is
+ * on the total range count.  The optional SAOP floor still applies per
+ * executor for IN-list probes that re-issue the scan on every executor.
+ */
+static Cardinality
+yb_parallel_partition_pages(Cardinality range_tuples, int32 row_width,
+							double num_executors,
+							Cardinality saop_floor)
+{
+	Cardinality	total_pages = ceil(range_tuples * row_width /
+									   yb_parallel_range_size);
+
+	/* At least one parallel range exists overall. */
+	if (total_pages < 1.0)
+		total_pages = 1.0;
+
+	Cardinality	pages = total_pages / num_executors;
+
+	if (saop_floor > pages)
+		pages = saop_floor;
+	return pages;
+}
+
+/*
+ * yb_charge_startup_cost_by_first_batch
+ *	  Charge a row-proportional cost of a YB scan stream, the first response's
+ *	  share of it to startup_cost and the rest to run_cost.
+ *
+ * Before a YB scan returns its first row, DocDB must produce and ship the
+ * whole first response, so the row-proportional costs (nexts, per-row seeks,
+ * storage filter evaluation, block reads, transfer bytes) belong to startup
+ * in the first response's share of the stream's rows.  Per-request costs
+ * (the first seek and roundtrip, per-page seeks and roundtrips) are not
+ * row-proportional: the callers charge them directly, since scaling a fixed
+ * per-request cost by a row share would dilute it across the whole scan.
+ */
+static void
+yb_charge_startup_cost_by_first_batch(Cost cost, double first_batch_frac,
+									  Cost *startup_cost, Cost *run_cost)
+{
+	Cost		startup_share = fmax(cost, 0.0) * first_batch_frac;
+
+	*startup_cost += startup_share;
+	*run_cost += cost - startup_share;
+}
+
+static void
+yb_add_remote_filter_cost(PlannerInfo *root,
+						  List *filters,
+						  Cardinality num_tuples,
+						  double first_batch_frac,
+						  Cost *startup_cost,
+						  Cost *run_cost)
+{
+	QualCost	qual_cost;
+	Cost		per_tuple_qual_cost;
+
+	cost_qual_eval(&qual_cost, filters, root);
+	per_tuple_qual_cost = (qual_cost.per_tuple +
+						   (yb_docdb_remote_filter_overhead_cycles *
+							cpu_operator_cost));
+
+	*startup_cost += qual_cost.startup;
+	yb_charge_startup_cost_by_first_batch(per_tuple_qual_cost * num_tuples,
+										  first_batch_frac,
+										  startup_cost, run_cost);
+}
+
+/*
  * yb_cost_seqscan
  *		Determines and returns the cost of scanning a relation sequentially.
  *		This is simlar to cost_seqscan function but tailored for YB.
@@ -7268,7 +7611,6 @@ yb_cost_seqscan(Path *path, PlannerInfo *root, RelOptInfo *baserel,
 	Cost		per_merge_cost = 0.0;
 	Cost		per_seek_cost = 0.0;
 	Cost		per_next_cost = 0.0;
-	Cost		result_transfer_cost = 0.0;
 	List	   *pushed_down_clauses = NIL;
 	List	   *local_clauses = NIL;
 	ListCell   *lc;
@@ -7280,6 +7622,9 @@ yb_cost_seqscan(Path *path, PlannerInfo *root, RelOptInfo *baserel,
 	Cardinality	adjusted_baserel_tuples = baserel->tuples;
 	Cost		roundtrip_cost;
 	Cost		transfer_cost;
+	Cardinality	first_fetch_limit;
+	Cardinality	first_batch_rows;
+	double		first_batch_frac;
 
 	/* Fetch required info about the relation */
 	Relation	relation = relation_open(reloid, NoLock);
@@ -7302,9 +7647,7 @@ yb_cost_seqscan(Path *path, PlannerInfo *root, RelOptInfo *baserel,
 	/* Compute tuple width */
 	tuple_width = yb_get_relation_data_width(baserel, reloid);
 
-	/* Block fetch cost from disk */
 	num_blocks = ceil(baserel->tuples * tuple_width / YB_DEFAULT_DOCDB_BLOCK_SIZE);
-	run_cost += yb_seq_block_cost * num_blocks;
 
 	/* DocDB costs for merging key-value pairs to form tuples */
 	per_merge_cost = (num_key_value_pairs_per_tuple *
@@ -7347,7 +7690,6 @@ yb_cost_seqscan(Path *path, PlannerInfo *root, RelOptInfo *baserel,
 												   NIL, /* index_conditions */
 												   local_clauses,
 												   baserel, reloid);
-	path->yb_plan_info.estimated_docdb_result_width = docdb_result_width;
 
 	yb_get_roundtrip_transfer_costs(tablespace_id,
 									&roundtrip_cost,
@@ -7358,9 +7700,10 @@ yb_cost_seqscan(Path *path, PlannerInfo *root, RelOptInfo *baserel,
 	{
 		double		parallel_divisor = get_parallel_divisor(path);
 
+		/* See yb_num_executors for divisor choice. */
 		num_result_pages = ceil(baserel->tuples * tuple_width /
 								(double) yb_parallel_range_size /
-								parallel_divisor);
+								yb_num_executors(path));
 
 		remote_filtered_rows = clamp_row_est(remote_filtered_rows /
 											 parallel_divisor);
@@ -7369,56 +7712,88 @@ yb_cost_seqscan(Path *path, PlannerInfo *root, RelOptInfo *baserel,
 												parallel_divisor);
 
 		path->rows = clamp_row_est(path->rows / parallel_divisor);
-
-		result_transfer_cost = yb_data_transfer_cost(num_result_pages,
-													 remote_filtered_rows *
-													 docdb_result_width,
-													 roundtrip_cost,
-													 transfer_cost);
 	}
 	else
-	{
-		num_result_pages = yb_get_num_result_pages(remote_filtered_rows,
-												   docdb_result_width);
-		result_transfer_cost = yb_compute_result_transfer_cost(remote_filtered_rows,
-															   docdb_result_width,
-															   roundtrip_cost,
-															   transfer_cost);
-	}
+		yb_get_pagination_metrics(remote_filtered_rows, docdb_result_width,
+								  &num_result_pages, NULL);
+
+	num_seeks = num_result_pages;
+	num_nexts = (num_result_pages - 1) + (adjusted_baserel_tuples - 1);
+
+	/*
+	 * First response page sizing: a full page, unless the executor will trim
+	 * the request to a pushed-down LIMIT bound (yb_first_fetch_limit).
+	 * A parallel range is fetched whole regardless of any LIMIT, so its
+	 * "page" is the per-executor range and never trims.  The first response's
+	 * share of the rows splits the row-proportional costs below between
+	 * startup_cost and run_cost (yb_charge_startup_cost_by_first_batch).
+	 */
+	first_fetch_limit = yb_first_fetch_limit(root, path,
+												 local_clauses != NIL);
+	first_batch_rows = remote_filtered_rows / fmax(num_result_pages, 1.0);
+	if (first_fetch_limit > 0)
+		first_batch_rows = fmin(first_fetch_limit, first_batch_rows);
+	first_batch_frac = fmin(first_batch_rows / remote_filtered_rows, 1.0);
+
+	/* Block fetch cost from disk */
+	startup_cost += yb_seq_block_cost;
+	yb_charge_startup_cost_by_first_batch((num_blocks - 1) * yb_seq_block_cost,
+										  first_batch_frac,
+										  &startup_cost, &run_cost);
+
+	/* Add cost of first seek to startup cost */
+	startup_cost += per_seek_cost;
+	run_cost += (num_seeks - 1) * per_seek_cost;
+	yb_charge_startup_cost_by_first_batch(num_nexts * per_next_cost,
+										  first_batch_frac,
+										  &startup_cost, &run_cost);
 
 	/* Network roundtrip cost is added to startup cost */
 	startup_cost += roundtrip_cost;
-	run_cost += result_transfer_cost;
+	run_cost += (num_result_pages - 1) * roundtrip_cost;
+	yb_charge_startup_cost_by_first_batch(remote_filtered_rows *
+										  docdb_result_width *
+										  transfer_cost / MEGA,
+										  first_batch_frac,
+										  &startup_cost, &run_cost);
 
-	cost_qual_eval(&qual_cost, pushed_down_clauses, root);
-	startup_cost += qual_cost.startup;
-	run_cost +=
-		(qual_cost.per_tuple + list_length(pushed_down_clauses) *
-		 yb_docdb_remote_filter_overhead_cycles *
-		 cpu_operator_cost) *
-		adjusted_baserel_tuples;
+	yb_add_remote_filter_cost(root, pushed_down_clauses,
+							  adjusted_baserel_tuples, first_batch_frac,
+							  &startup_cost, &run_cost);
 
 	/* tlist eval costs are paid per output row, not per tuple scanned */
 	startup_cost += path->pathtarget->cost.startup;
 	run_cost += path->pathtarget->cost.per_tuple * path->rows;
 
-	num_seeks = num_result_pages;
-	num_nexts = (num_result_pages - 1) + (adjusted_baserel_tuples - 1);
-
-	path->yb_plan_info.estimated_num_nexts_prevs = num_nexts;
+	path->yb_plan_info.estimated_docdb_result_width = docdb_result_width;
 	path->yb_plan_info.estimated_num_seeks = num_seeks;
+	path->yb_plan_info.estimated_num_nexts = num_nexts;
+	path->yb_plan_info.estimated_num_prevs = 0;
 	path->yb_plan_info.estimated_num_table_result_pages = num_result_pages;
 	path->yb_plan_info.estimated_num_index_result_pages = 0;
-	path->yb_plan_info.estimated_num_bmscan_nexts_prevs = 0;
+	path->yb_plan_info.estimated_num_bmscan_nexts = 0;
+	path->yb_plan_info.estimated_num_bmscan_prevs = 0;
 	path->yb_plan_info.estimated_num_bmscan_seeks = 0;
 	path->yb_plan_info.estimated_num_bmscan_result_pages = 0;
-
-	run_cost += (num_seeks * per_seek_cost) + (num_nexts * per_next_cost);
+	path->yb_plan_info.first_fetch_limit = first_fetch_limit;
 
 	/* Local filter costs */
 	cost_qual_eval(&qual_cost, local_clauses, root);
 	startup_cost += qual_cost.startup;
 	run_cost += qual_cost.per_tuple * remote_filtered_rows;
+
+	/*
+	 * A fractional parallel per-executor page count (< 1) credits negative
+	 * per-page terms to run_cost.  If the first response's share moved to
+	 * startup_cost leaves run_cost below zero, fold the deficit back so that
+	 * startup_cost never exceeds total_cost.
+	 */
+	if (run_cost < 0.0)
+	{
+		startup_cost += run_cost;
+		run_cost = 0.0;
+	}
+
 	path->startup_cost = startup_cost;
 	path->total_cost = startup_cost + run_cost;
 }
@@ -7487,6 +7862,11 @@ yb_exist_conditions_on_all_hash_keys(IndexOptInfo *index,
  * This logic can be reused to identify non-strictest index conditions, and use
  * them as filters instead. The decision should also be propagated forward to
  * pggate to remove duplicate logic from `YbBindScanKeys`.
+ *
+ * 'strictest_in_batch_share', when not NULL, receives the share of the batch
+ * size that the strictest condition carries when it is a batched IN list that
+ * shares its batch with the batched conditions on other columns
+ * (yb_batched_clauses), and 0 otherwise.
  */
 static void
 yb_analyze_conditions_on_current_column(PlannerInfo *root,
@@ -7495,7 +7875,8 @@ yb_analyze_conditions_on_current_column(PlannerInfo *root,
 										int index_col,
 										List *index_conditions,
 										YbIndexCondTypes *strictest_condition_type,
-										int *strictest_in_expr_array_length)
+										int *strictest_in_expr_array_length,
+										double *strictest_in_batch_share)
 {
 	/* Check if exist equality or IN conditions on the index column */
 	bool		in_expr = false;
@@ -7505,6 +7886,8 @@ yb_analyze_conditions_on_current_column(PlannerInfo *root,
 	ListCell   *lc;
 
 	*strictest_in_expr_array_length = INT_MAX;
+	if (strictest_in_batch_share)
+		*strictest_in_batch_share = 0;
 
 	foreach(lc, index_conditions)
 	{
@@ -7532,13 +7915,16 @@ yb_analyze_conditions_on_current_column(PlannerInfo *root,
 
 					int			in_expr_array_length;
 
-					in_expr_array_length = yb_batch_expr_size(root,
-															  baserel->relid,
-															  other_operand);
+					in_expr_array_length =
+						(int) rint(yb_batch_expr_size(root, baserel->relid,
+													  other_operand));
 
 					if (*strictest_in_expr_array_length > in_expr_array_length)
 					{
 						*strictest_in_expr_array_length = in_expr_array_length;
+						if (strictest_in_batch_share)
+							*strictest_in_batch_share =
+								castNode(YbBatchedExpr, other_operand)->share;
 					}
 				}
 				else
@@ -7584,6 +7970,8 @@ yb_analyze_conditions_on_current_column(PlannerInfo *root,
 			if (*strictest_in_expr_array_length > in_expr_array_length)
 			{
 				*strictest_in_expr_array_length = in_expr_array_length;
+				if (strictest_in_batch_share)
+					*strictest_in_batch_share = 0;
 			}
 		}
 		else if (IsA(clause, NullTest))
@@ -7601,6 +7989,8 @@ yb_analyze_conditions_on_current_column(PlannerInfo *root,
 	if (equality_expr)
 	{
 		*strictest_condition_type |= EQUALITY_EXPR;
+		if (strictest_in_batch_share)
+			*strictest_in_batch_share = 0;
 	}
 	else if (in_expr)
 	{
@@ -7697,12 +8087,25 @@ yb_estimate_seeks_nexts_in_index_scan(PlannerInfo *root,
 	{
 		YbIndexCondTypes current_column_strictest_cond_type = 0;
 		int			strictest_in_expr_array_length;
+		double		strictest_in_batch_share;
 
 		yb_analyze_conditions_on_current_column(root, baserel, index,
 												index_col,
 												index_conditions_on_each_column[index_col],
 												&current_column_strictest_cond_type,
-												&strictest_in_expr_array_length);
+												&strictest_in_expr_array_length,
+												&strictest_in_batch_share);
+
+		/*
+		 * The IN list of this column.  A batched IN list that shares its
+		 * batch with other columns counts its share of the batch size: the
+		 * shares cross into one target per tuple of the batch
+		 * (yb_batched_clauses).
+		 */
+		Cardinality	in_list_length = strictest_in_expr_array_length;
+
+		if (strictest_in_batch_share > 0)
+			in_list_length = strictest_in_batch_share;
 
 		Selectivity selectivity_current_key_conds;
 
@@ -7744,15 +8147,19 @@ yb_estimate_seeks_nexts_in_index_scan(PlannerInfo *root,
 				 * we cap the number of seeks by the number of unique values
 				 * of current key for each group of prefix keys. Otherwise we
 				 * may absurdbly over-estimate seeks for IN filters.
+				 *
+				 * A batched IN list that shares its batch with other columns
+				 * is not capped: the shares multiply to the tuples of the
+				 * batch, each of which is a target, and a cap on one share
+				 * would drop tuples from that count.
 				 */
-				if (index_col > 0)
+				if (index_col > 0 && strictest_in_batch_share == 0)
 				{
 					Cardinality	num_unique_values_per_prefix_group =
 						num_groups_of_index_key_prefixes[index_col] /
 						num_groups_of_index_key_prefixes[index_col - 1];
 
-					if (num_unique_values_per_prefix_group <
-						strictest_in_expr_array_length)
+					if (num_unique_values_per_prefix_group < in_list_length)
 					{
 						*num_seeks += num_unique_values_per_prefix_group;
 						*num_nexts += MAX_NEXTS_TO_AVOID_SEEK *
@@ -7760,16 +8167,14 @@ yb_estimate_seeks_nexts_in_index_scan(PlannerInfo *root,
 					}
 					else
 					{
-						*num_seeks += strictest_in_expr_array_length;
-						*num_nexts += MAX_NEXTS_TO_AVOID_SEEK *
-							strictest_in_expr_array_length;
+						*num_seeks += in_list_length;
+						*num_nexts += MAX_NEXTS_TO_AVOID_SEEK * in_list_length;
 					}
 				}
 				else
 				{
-					*num_seeks += strictest_in_expr_array_length;
-					*num_nexts += MAX_NEXTS_TO_AVOID_SEEK *
-						strictest_in_expr_array_length;
+					*num_seeks += in_list_length;
+					*num_nexts += MAX_NEXTS_TO_AVOID_SEEK * in_list_length;
 				}
 
 				/*
@@ -7833,6 +8238,15 @@ yb_estimate_seeks_nexts_in_index_scan(PlannerInfo *root,
 								  yb_get_attdistinctcount(baserel_oid,
 														  index->indexkeys[0]));
 			}
+
+			/*
+			 * The share of a batched IN list that shares its batch with
+			 * other columns is the number of this column's values per value
+			 * of the columns before it.
+			 */
+			if (strictest_in_batch_share > 0)
+				num_unique_values_per_prefix_key_group =
+					strictest_in_batch_share;
 
 			if ((current_column_strictest_cond_type &
 				 (LOWER_BOUND_INEQUALITY_EXPR |
@@ -7900,9 +8314,8 @@ yb_estimate_seeks_nexts_in_index_scan(PlannerInfo *root,
 				 */
 				if (current_column_strictest_cond_type & IN_EXPR)
 				{
-					*num_seeks += strictest_in_expr_array_length;
-					*num_nexts += MAX_NEXTS_TO_AVOID_SEEK *
-						strictest_in_expr_array_length;
+					*num_seeks += in_list_length;
+					*num_nexts += MAX_NEXTS_TO_AVOID_SEEK * in_list_length;
 				}
 				else if (current_column_strictest_cond_type &
 						 (EQUALITY_EXPR |
@@ -7925,6 +8338,1288 @@ yb_estimate_seeks_nexts_in_index_scan(PlannerInfo *root,
 	pfree(num_groups_of_index_key_prefixes);
 }
 
+static Bitmapset *
+yb_get_non_pushable_attnums(IndexOptInfo *index)
+{
+	Bitmapset  *non_pushable_attnums = NULL;
+	int			phys_natts = index->ncolumns - index->yb_num_decoded_pk_cols;
+
+		for (int i = phys_natts; i < index->ncolumns; i++)
+			non_pushable_attnums = bms_add_member(non_pushable_attnums,
+												  index->indexkeys[i]);
+	return non_pushable_attnums;
+}
+
+/*
+ * yb_remove_or_quals_implied_by_indexclauses
+ *	  Remove from an index path's non-index conditions the OR clauses that
+ *	  the path's index conditions imply.
+ *
+ * create_indexscan_plan() removes each non-index condition that
+ * predicate_implied_by() proves from the index conditions, so the plan has
+ * no filter for that condition.  extract_nonindex_conditions() leaves the
+ * proof out as not worth its planning time, because upstream uses the result
+ * only to estimate the cost of evaluating the quals.  yb_cost_index() also
+ * estimates from the result the rows that the scan's filters keep.  A
+ * BitmapOr comes from an OR clause.  Each input of the BitmapOr takes its
+ * index conditions from one arm of the clause and has the whole clause among
+ * its non-index conditions.  When the index conditions are the whole arm,
+ * they imply the clause, and counting the clause as a filter underestimates
+ * the rows of the scan.
+ *
+ * Unlike create_indexscan_plan(), this function tries the proof for OR
+ * clauses only, so that an index path without an OR clause pays no planning
+ * time for the proof.
+ *
+ * Unlike create_indexscan_plan(), this function proves from the index
+ * clauses of the path, not from the index conditions that
+ * fix_indexqual_references() builds for the plan.  The plan's list has each
+ * index clause that a batched nested loop join batches in its batched form
+ * and adds the derived stream clauses of a merge scan, so the two proofs can
+ * differ for an OR clause whose proof needs one of those clauses.
+ *
+ * qual_clauses is a list of RestrictInfos and is modified in place.
+ * indexclauses is a list of IndexClauses.
+ */
+static List *
+yb_remove_or_quals_implied_by_indexclauses(List *qual_clauses,
+										   List *indexclauses)
+{
+	List	   *indexquals = NIL;	/* not computed till needed */
+	ListCell   *lc;
+
+	foreach(lc, qual_clauses)
+	{
+		RestrictInfo *rinfo = lfirst_node(RestrictInfo, lc);
+
+		/* predicate_implied_by() assumes its first input is immutable */
+		if (!restriction_is_or_clause(rinfo) ||
+			contain_mutable_functions((Node *) rinfo->clause))
+			continue;
+
+		if (indexquals == NIL)
+			indexquals =
+				get_actual_clauses(get_quals_from_indexclauses(indexclauses));
+
+		if (predicate_implied_by(list_make1(rinfo->clause), indexquals, false))
+			qual_clauses = foreach_delete_current(qual_clauses, lc);
+	}
+
+	return qual_clauses;
+}
+
+static Selectivity
+yb_bitmap_index_selectivity(IndexPath *path,
+							PlannerInfo *root,
+							List *qpquals,
+							Oid baserel_oid,
+							List *index_conds)
+{
+	IndexOptInfo *index = path->indexinfo;
+	List	   *filter_quals;
+	List	   *all_index_quals = NIL;
+	List	   *index_remote_quals = NIL;
+	List	   *selectivity_quals;
+	Selectivity	sel;
+
+	if (path->yb_bitmap_idx_pushdowns)
+		filter_quals = path->yb_bitmap_idx_pushdowns;
+	else
+		filter_quals = qpquals;		/* single scan node bitmap plan */
+
+	if (filter_quals)
+	{
+		bool		index_only = (path->path.pathtype == T_IndexOnlyScan);
+		List	   *local_quals = NIL;
+		List	   *rel_remote_quals = NIL;
+		List	   *rel_colrefs = NIL;
+		List	   *index_colrefs = NIL;
+		Bitmapset  *non_pushable_attnums = NULL;
+
+		if (index_only && index->yb_num_decoded_pk_cols > 0)
+			non_pushable_attnums = yb_get_non_pushable_attnums(index);
+
+		yb_extract_pushdown_restrictinfos(filter_quals,
+										  index,
+										  true, /* bitmapindex */
+										  &local_quals,
+										  &rel_remote_quals,
+										  &rel_colrefs,
+										  &index_remote_quals,
+										  &index_colrefs,
+										  baserel_oid,
+										  non_pushable_attnums);
+
+		bms_free(non_pushable_attnums);
+		list_free(local_quals);
+		list_free(rel_remote_quals);
+		list_free(rel_colrefs);
+		list_free(index_colrefs);
+	}
+
+	all_index_quals = list_concat(index_remote_quals, index_conds);
+
+	/*
+	 * As in genericcostestimate(), a partial index's predicate counts when
+	 * the quals do not imply it: the bitmap holds rows of the index only.
+	 */
+	selectivity_quals = add_predicate_to_index_quals(index, all_index_quals);
+
+	sel = clauselist_selectivity(root, selectivity_quals,
+								 index->rel->relid, JOIN_INNER, NULL);
+
+	if (selectivity_quals != all_index_quals)
+		list_free(selectivity_quals);
+	list_free(all_index_quals);
+
+	return sel;
+}
+
+/*
+ * yb_base_table_result_pages
+ *	  Number of read responses (pages) the base-table fetch of a scan takes.
+ *
+ * Three sources:
+ *   - precomputed_result_pages > 0: caller already sized the page count
+ *     (e.g. colocated parallel, where DocDB bundles index+table into a
+ *     single RPC per parallel index range).  Used as-is; the floor/cap
+ *     blocks below still apply.
+ *   - parallel without precomputed: byte-cap by the RPC layer's
+ *     max-response size (parallel scans lift yb_fetch_*_limit; see
+ *     yb_scan.c).
+ *   - serial without precomputed: yb_get_pagination_metrics().
+ */
+static Cardinality
+yb_base_table_result_pages(Path *path,
+						   Cardinality tuples,
+						   Cardinality result_tuples,
+						   int32 docdb_result_width,
+						   Cardinality precomputed_result_pages,
+						   Cardinality max_result_pages,
+						   Cardinality ybctid_batches_floor,
+						   bool fetch_via_ybctid_batches)
+{
+	Cardinality	result_pages;
+
+	if (precomputed_result_pages > 0.0)
+		result_pages = precomputed_result_pages;
+	else if (path->parallel_workers > 0)
+	{
+		Cardinality	page_cap = (Cardinality) YBCGetMaxRpcResponseSize();
+
+		result_pages = ceil(result_tuples * docdb_result_width / page_cap);
+		if (result_pages < 1.0)
+			result_pages = 1.0;
+	}
+	else
+	{
+		yb_get_pagination_metrics(result_tuples, docdb_result_width,
+								  &result_pages, NULL);
+	}
+
+	/*
+	 * For ybctid-batched fetches (non-colocated index scan, bitmap heap
+	 * scan), the table-fetch RPC count cannot fall below the number of
+	 * ybctid batches the executor sends.  Two independent lower bounds
+	 * apply: the row-based batch count (yb_fetch_row_limit; 0 means no
+	 * floor) and the per-worker fan-out from the index side
+	 * (ybctid_batches_floor), since byte-size pagination can split one
+	 * row-batch into multiple ybctid pages.  Colocated scans bundle the
+	 * index walk and table fetch into a single RPC and bypass both.
+	 */
+	if (fetch_via_ybctid_batches)
+	{
+		int32		ybctid_batch_size = (yb_fetch_row_limit > 0
+										 ? yb_fetch_row_limit : INT_MAX);
+		Cardinality	ybctid_batch_count =
+			ceil(tuples / (Cardinality) ybctid_batch_size);
+
+		if (result_pages < ybctid_batch_count)
+			result_pages = ybctid_batch_count;
+		if (result_pages < ybctid_batches_floor)
+			result_pages = ybctid_batches_floor;
+	}
+
+	if (max_result_pages > 0.0 && result_pages > max_result_pages)
+		result_pages = max_result_pages;
+
+	return result_pages;
+}
+
+/*
+ * yb_add_base_table_fetch_cost
+ *	  Cost of looking up `tuples` base-table rows and shipping the
+ *	  `result_tuples` that pass the storage filters in `result_pages`
+ *	  responses (yb_base_table_result_pages); the row-proportional part is
+ *	  split by first_batch_frac (yb_charge_startup_cost_by_first_batch).
+ */
+static void
+yb_add_base_table_fetch_cost(Cardinality tuples,
+							 Cardinality result_tuples,
+							 int32 docdb_result_width,
+							 Cardinality result_pages,
+							 Cost per_seek_cost,
+							 Cost per_next_cost,
+							 Oid tablespace_id,
+							 double first_batch_frac,
+							 Cardinality *num_seeks,
+							 Cardinality *num_nexts,
+							 Cost *startup_cost,
+							 Cost *run_cost)
+{
+	Cost		per_roundtrip_cost;
+	Cost		per_mb_transfer_cost;
+
+	/* Base table lookup cost */
+	*num_seeks += tuples;
+	*num_nexts += tuples;
+
+	/* Add cost of first seek to startup cost */
+	*startup_cost += per_seek_cost;
+	yb_charge_startup_cost_by_first_batch((tuples - 1) * per_seek_cost,
+										  first_batch_frac,
+										  startup_cost, run_cost);
+	yb_charge_startup_cost_by_first_batch(tuples * per_next_cost,
+										  first_batch_frac,
+										  startup_cost, run_cost);
+
+	/* Result transfer cost */
+	yb_get_roundtrip_transfer_costs(tablespace_id,
+									&per_roundtrip_cost,
+									&per_mb_transfer_cost);
+
+	/* Network roundtrip cost is added to startup cost */
+	*startup_cost += per_roundtrip_cost;
+	*run_cost += (result_pages - 1) * per_roundtrip_cost;
+	yb_charge_startup_cost_by_first_batch(result_tuples * docdb_result_width *
+										  per_mb_transfer_cost / MEGA,
+										  first_batch_frac,
+										  startup_cost, run_cost);
+
+	/*
+	 * Seeks for pages beyond the first.  A fractional parallel per-executor
+	 * page count (< 1, when there are fewer parallel ranges than executors)
+	 * means an executor often processes zero pages and therefore zero seeks --
+	 * never a negative number, so clamp the surplus at zero.
+	 */
+	Cardinality	extra_result_pages = fmax(0.0, result_pages - 1);
+
+	*num_seeks += extra_result_pages;
+	*run_cost += extra_result_pages * per_seek_cost;
+}
+
+/*
+ * yb_saop_const_bounds
+ *		Smallest and largest non-null element of an IN-list condition's Const
+ *		array, as Consts of the element type, and the element count.  Returns
+ *		false when the array is not a plain Const or its element type has no
+ *		btree ordering; an empty or all-null array returns true with no bounds
+ *		and 'num_elems' 0.
+ */
+static bool
+yb_saop_const_bounds(ScalarArrayOpExpr *saop, Const **min_const,
+					 Const **max_const, int *num_elems)
+{
+	Node	   *rhs;
+	Const	   *arr_const;
+	ArrayType  *arrayval;
+	Oid			elemtype;
+	int16		elmlen;
+	bool		elmbyval;
+	char		elmalign;
+	Datum	   *elemValues;
+	bool	   *elemNulls;
+	int			numElems;
+	TypeCacheEntry *typeCache;
+	Oid			ltOp;
+	FmgrInfo	cmpFmgr;
+	bool		first = true;
+	Datum		minVal = 0;
+	Datum		maxVal = 0;
+
+	*min_const = NULL;
+	*max_const = NULL;
+	*num_elems = 0;
+
+	if (list_length(saop->args) != 2)
+		return false;
+	rhs = (Node *) lsecond(saop->args);
+
+	/* Only handle a plain Const array; bail out on coercions. */
+	if (!IsA(rhs, Const))
+		return false;
+	arr_const = (Const *) rhs;
+	if (arr_const->constisnull)
+		return true;
+
+	arrayval = DatumGetArrayTypeP(arr_const->constvalue);
+	elemtype = ARR_ELEMTYPE(arrayval);
+	get_typlenbyvalalign(elemtype, &elmlen, &elmbyval, &elmalign);
+	deconstruct_array(arrayval, elemtype, elmlen, elmbyval, elmalign,
+					  &elemValues, &elemNulls, &numElems);
+	if (numElems <= 0)
+		return true;
+
+	typeCache = lookup_type_cache(elemtype, TYPECACHE_BTREE_OPFAMILY);
+	if (typeCache->btree_opf == InvalidOid)
+		return false;
+	ltOp = get_opfamily_member(typeCache->btree_opf, elemtype, elemtype,
+							   BTLessStrategyNumber);
+	if (!OidIsValid(ltOp))
+		return false;
+	fmgr_info(get_opcode(ltOp), &cmpFmgr);
+
+	for (int i = 0; i < numElems; i++)
+	{
+		if (elemNulls[i])
+			continue;
+		if (first)
+		{
+			minVal = maxVal = elemValues[i];
+			first = false;
+		}
+		else if (DatumGetBool(FunctionCall2Coll(&cmpFmgr, saop->inputcollid,
+												maxVal, elemValues[i])))
+			maxVal = elemValues[i];
+		else if (DatumGetBool(FunctionCall2Coll(&cmpFmgr, saop->inputcollid,
+												elemValues[i], minVal)))
+			minVal = elemValues[i];
+	}
+	if (first)
+		return true;
+
+	*min_const = makeConst(elemtype, -1, arr_const->constcollid, elmlen,
+						   minVal, false, elmbyval);
+	*max_const = makeConst(elemtype, -1, arr_const->constcollid, elmlen,
+						   maxVal, false, elmbyval);
+	*num_elems = numElems;
+	return true;
+}
+
+/*
+ * yb_estimate_saop_bounding_range_selectivity
+ *      For an IN-list-style ScalarArrayOpExpr (col OP ANY (Const_array)),
+ *      estimate the selectivity of the bounding range
+ *      [min(array), max(array)] -- the index range actually walked to
+ *      expand the IN-list, as opposed to the much smaller matched
+ *      selectivity (sparse IN-lists ~ 1, clustered IN-lists ~ 0).
+ *
+ *      Returns false (outputs unchanged) when the clause is not a SAOP,
+ *      the rhs is not a non-null Const array, the executor cannot bind the
+ *      array to the index column, or no btree comparator is available for
+ *      the element type and the SAOP operator.
+ */
+static bool
+yb_estimate_saop_bounding_range_selectivity(PlannerInfo *root,
+											RestrictInfo *rinfo,
+											Index baserel_relid,
+											Selectivity *selectivity,
+											int *num_array_elements)
+{
+	ScalarArrayOpExpr *saop;
+	Node	   *lhs;
+	Const	   *minConst;
+	Const	   *maxConst;
+	int			numElems;
+	Oid			elemtype;
+	TypeCacheEntry *typeCache;
+	Oid			lefttype;
+	Oid			righttype;
+	Oid			leOp;
+	Oid			geOp;
+	Expr	   *geExpr;
+	Expr	   *leExpr;
+	List	   *cl;
+
+	if (rinfo == NULL || !IsA(rinfo->clause, ScalarArrayOpExpr))
+		return false;
+
+	saop = (ScalarArrayOpExpr *) rinfo->clause;
+	if (!yb_saop_const_bounds(saop, &minConst, &maxConst, &numElems))
+		return false;
+	if (minConst == NULL)
+	{
+		*selectivity = 0.0;
+		*num_array_elements = 0;
+		return true;
+	}
+
+	/*
+	 * The executor binds the IN-list to the index only for the type pairs
+	 * YbIsScanCompatible accepts, e.g. not (name, text); otherwise no
+	 * bounding range is walked.
+	 */
+	op_input_types(saop->opno, &lefttype, &righttype);
+	if (!YbIsScanCompatible(lefttype, righttype,
+							false /* is_value_scalar */ , (Datum) 0))
+		return false;
+
+	/*
+	 * Look up btree '<=', '>=' for the SAOP operator's input types in the
+	 * element type's opfamily, to bound lhs.
+	 */
+	lhs = (Node *) linitial(saop->args);
+	elemtype = minConst->consttype;
+	typeCache = lookup_type_cache(elemtype, TYPECACHE_BTREE_OPFAMILY);
+	leOp = get_opfamily_member(typeCache->btree_opf, lefttype, righttype,
+							   BTLessEqualStrategyNumber);
+	geOp = get_opfamily_member(typeCache->btree_opf, lefttype, righttype,
+							   BTGreaterEqualStrategyNumber);
+	if (!OidIsValid(leOp) || !OidIsValid(geOp))
+		return false;
+
+	/*
+	 * Build (lhs >= minVal AND lhs <= maxVal) and ask the regular
+	 * selectivity machinery to evaluate the bounding range.  This
+	 * picks up histogram-based range estimates where available.
+	 */
+	geExpr = make_opclause(geOp, BOOLOID, false,
+						   (Expr *) lhs, (Expr *) minConst,
+						   InvalidOid, saop->inputcollid);
+	leExpr = make_opclause(leOp, BOOLOID, false,
+						   (Expr *) lhs, (Expr *) maxConst,
+						   InvalidOid, saop->inputcollid);
+	cl = list_make2(geExpr, leExpr);
+
+	*selectivity = clauselist_selectivity(root, cl, baserel_relid,
+										  JOIN_INNER, NULL);
+	*num_array_elements = numElems;
+	return true;
+}
+
+/*
+ * yb_distinct_skip_cost
+ *		Seek-forward share and nexts (or prevs) of one distinct scan skip that
+ *		has to cover 'distance' rows to reach the next group.
+ *
+ * A forward skip goes through SeekForward, which tries MAX_NEXTS_TO_AVOID_SEEK
+ * nexts before it seeks; with the next that read the row, a group of up to
+ * MAX_NEXTS_TO_AVOID_SEEK + 1 rows is left with nexts alone.  A backward skip
+ * goes through SeekPrevDocKey, which seeks unconditionally, so only a one-row
+ * group, where the read itself lands on the previous group, avoids the seek,
+ * and every other skip costs one seek plus the prev that follows it.  Both
+ * shares ramp linearly over the last row before the threshold, so that the
+ * estimate moves continuously with the group size instead of flipping at it.
+ */
+static void
+yb_distinct_skip_cost(Cardinality distance, bool backward,
+					  double *seek_forward_share, Cardinality *skip_nexts)
+{
+	if (backward)
+	{
+		*seek_forward_share = fmin(fmax(2.0 - distance, 0.0), 1.0);
+		*skip_nexts = 1.0 + (1.0 - *seek_forward_share);
+	}
+	else
+	{
+		const Cardinality nexts_max = MAX_NEXTS_TO_AVOID_SEEK + 1;
+
+		*seek_forward_share = fmin(fmax(nexts_max + 1.0 - distance, 0.0), 1.0);
+		*skip_nexts = fmin(distance, nexts_max);
+	}
+}
+
+/*
+ * yb_distinct_group_size_profile
+ *		Averages yb_distinct_skip_cost over the groups of a single-column
+ *		prefix using the column's MCV frequencies, each MCV value being one
+ *		group of freq * tuples rows and the values outside the list sharing the
+ *		remaining rows evenly; the skip of every group starts after the
+ *		'passed_share' of its rows.  Returns false without MCV statistics.
+ *
+ * The mean group size misjudges a skewed column: the frequent values form
+ * groups that seek while the long tail skips with nexts, and the mean sits
+ * between the two regimes.  The profile covers the whole column: a range
+ * condition on it narrows the group count but not the mix of group sizes.
+ */
+static bool
+yb_distinct_group_size_profile(PlannerInfo *root, Node *prefix_expr,
+							   Cardinality tuples, Cardinality ndv,
+							   double passed_share, bool backward,
+							   double *seek_forward_share,
+							   Cardinality *skip_nexts)
+{
+	VariableStatData vardata;
+	AttStatsSlot sslot;
+	double		mcv_freq = 0.0;
+	double		share_sum = 0.0;
+	Cardinality	nexts_sum = 0.0;
+	Cardinality	rest_groups;
+
+	examine_variable(root, prefix_expr, 0, &vardata);
+	if (!HeapTupleIsValid(vardata.statsTuple) ||
+		!get_attstatsslot(&sslot, vardata.statsTuple, STATISTIC_KIND_MCV,
+						  InvalidOid, ATTSTATSSLOT_NUMBERS))
+	{
+		ReleaseVariableStats(vardata);
+		return false;
+	}
+
+	for (int i = 0; i < sslot.nnumbers; i++)
+	{
+		double		share;
+		Cardinality	nexts;
+
+		mcv_freq += sslot.numbers[i];
+		yb_distinct_skip_cost(fmax(sslot.numbers[i] * tuples, 1.0) *
+							  (1.0 - passed_share),
+							  backward, &share, &nexts);
+		share_sum += share;
+		nexts_sum += nexts;
+	}
+
+	rest_groups = fmax(ndv - sslot.nnumbers, 0.0);
+	if (rest_groups > 0.0)
+	{
+		double		share;
+		Cardinality	nexts;
+
+		yb_distinct_skip_cost(fmax((1.0 - fmin(mcv_freq, 1.0)) * tuples /
+								   rest_groups, 1.0) * (1.0 - passed_share),
+							  backward, &share, &nexts);
+		share_sum += rest_groups * share;
+		nexts_sum += rest_groups * nexts;
+	}
+
+	*seek_forward_share = share_sum / (sslot.nnumbers + rest_groups);
+	*skip_nexts = nexts_sum / (sslot.nnumbers + rest_groups);
+
+	free_attstatsslot(&sslot);
+	ReleaseVariableStats(vardata);
+	return true;
+}
+
+/*
+ * The values an equality or IN-list index condition lists, without the NULL
+ * elements.  'cmptype' is the type the opfamily compares them as, which for
+ * a polymorphic opfamily (anyenum) is not their own type 'valuetype'.
+ */
+typedef struct YbListedValues
+{
+	Oid			eq_op;			/* the condition's = operator */
+	Oid			inputcollid;
+	bool		is_in_list;		/* = ANY, not a single equality */
+	Oid			valuetype;
+	Oid			cmptype;
+	int16		typlen;
+	bool		typbyval;
+	int			nvalues;
+	Datum	   *values;
+} YbListedValues;
+
+/*
+ * yb_get_listed_values
+ *		Returns the values of 'clause' when it is an equality or an IN-list
+ *		(= ANY) condition of opfamily 'opfamily' with a constant comparison
+ *		value, NULL otherwise.
+ */
+static YbListedValues *
+yb_get_listed_values(Expr *clause, Oid opfamily)
+{
+	YbListedValues *lv;
+	Node	   *rhs;
+	Oid			opno;
+	int			strategy;
+	Oid			lefttype;
+
+	if (is_opclause(clause) && list_length(((OpExpr *) clause)->args) == 2)
+	{
+		opno = ((OpExpr *) clause)->opno;
+		rhs = get_rightop(clause);
+	}
+	else if (IsA(clause, ScalarArrayOpExpr) &&
+			 ((ScalarArrayOpExpr *) clause)->useOr &&
+			 list_length(((ScalarArrayOpExpr *) clause)->args) == 2)
+	{
+		opno = ((ScalarArrayOpExpr *) clause)->opno;
+		rhs = (Node *) lsecond(((ScalarArrayOpExpr *) clause)->args);
+	}
+	else
+		return NULL;
+	if (!IsA(rhs, Const) || ((Const *) rhs)->constisnull ||
+		get_op_opfamily_strategy(opno, opfamily) != BTEqualStrategyNumber)
+		return NULL;
+
+	lv = (YbListedValues *) palloc(sizeof(YbListedValues));
+	lv->eq_op = opno;
+	get_op_opfamily_properties(opno, opfamily, false,
+							   &strategy, &lefttype, &lv->cmptype);
+	if (is_opclause(clause))
+	{
+		lv->inputcollid = ((OpExpr *) clause)->inputcollid;
+		lv->is_in_list = false;
+		lv->valuetype = ((Const *) rhs)->consttype;
+		get_typlenbyval(lv->valuetype, &lv->typlen, &lv->typbyval);
+		lv->nvalues = 1;
+		lv->values = (Datum *) palloc(sizeof(Datum));
+		lv->values[0] = ((Const *) rhs)->constvalue;
+	}
+	else
+	{
+		ArrayType  *arrayval = DatumGetArrayTypeP(((Const *) rhs)->constvalue);
+		char		typalign;
+		Datum	   *elems;
+		bool	   *nulls;
+		int			nelems;
+
+		lv->inputcollid = ((ScalarArrayOpExpr *) clause)->inputcollid;
+		lv->is_in_list = true;
+		lv->valuetype = ARR_ELEMTYPE(arrayval);
+		get_typlenbyvalalign(lv->valuetype, &lv->typlen, &lv->typbyval,
+							 &typalign);
+		deconstruct_array(arrayval, lv->valuetype, lv->typlen, lv->typbyval,
+						  typalign, &elems, &nulls, &nelems);
+		lv->values = (Datum *) palloc(sizeof(Datum) * Max(nelems, 1));
+		lv->nvalues = 0;
+		for (int i = 0; i < nelems; i++)
+		{
+			if (!nulls[i])
+				lv->values[lv->nvalues++] = elems[i];
+		}
+	}
+	return lv;
+}
+
+/*
+ * yb_index_rows_before_value
+ *		Selectivity of the values of 'indexkey' that a scan meeting them in
+ *		ascending ('ascending') or descending order meets before 'value', the
+ *		comparison value of operator 'op', plus the rows of 'value' itself when
+ *		'exclusive'.  'value' need not be a constant.
+ */
+static Selectivity
+yb_index_rows_before_value(PlannerInfo *root, RelOptInfo *baserel,
+						   Expr *indexkey, Oid opfamily, Oid op, Expr *value,
+						   Oid inputcollid, bool ascending, bool exclusive)
+{
+	int			strategy;
+	Oid			lefttype;
+	Oid			righttype;
+	Oid			before_op;
+	Expr	   *before;
+
+	get_op_opfamily_properties(op, opfamily, false,
+							   &strategy, &lefttype, &righttype);
+	if (ascending)
+		strategy = exclusive ? BTLessEqualStrategyNumber :
+			BTLessStrategyNumber;
+	else
+		strategy = exclusive ? BTGreaterEqualStrategyNumber :
+			BTGreaterStrategyNumber;
+	before_op = get_opfamily_member(opfamily, lefttype, righttype, strategy);
+	if (!OidIsValid(before_op))
+		return 0.0;
+	before = make_opclause(before_op, BOOLOID, false, indexkey, value,
+						   InvalidOid, inputcollid);
+	return clauselist_selectivity(root, list_make1(before), baserel->relid,
+								  JOIN_INNER, NULL);
+}
+
+/*
+ * yb_index_first_listed_value
+ *		Index into first->values of the value, in ascending ('ascending') or
+ *		descending order, that the constant conditions 'ranges' and the other
+ *		listed values 'lists' accept, or -1 when none does.
+ *
+ * DocDB drops the listed values a range condition on the column rejects,
+ * checks an equality against every list, and intersects IN lists of the same
+ * element type; it leaves an IN list of another element type to a recheck.
+ * A condition the opfamily has no operator for, at the listed values' type,
+ * counts as accepting.
+ */
+static int
+yb_index_first_listed_value(YbListedValues *first, List *ranges, List *lists,
+							Oid opfamily, bool ascending)
+{
+	int			nchecks = list_length(ranges) + list_length(lists) - 1;
+	FmgrInfo   *check_fns = (FmgrInfo *) palloc0(sizeof(FmgrInfo) *
+												 Max(nchecks, 1));
+	bool	   *check_valid = (bool *) palloc0(sizeof(bool) * Max(nchecks, 1));
+	Oid			lt_op;
+	FmgrInfo	lt_fn;
+	int			first_match = -1;
+	int			c;
+	ListCell   *lc;
+
+	lt_op = get_opfamily_member(opfamily, first->cmptype, first->cmptype,
+								BTLessStrategyNumber);
+	if (!OidIsValid(lt_op))
+		return -1;
+	fmgr_info(get_opcode(lt_op), &lt_fn);
+
+	c = 0;
+	foreach(lc, ranges)
+	{
+		OpExpr	   *op = (OpExpr *) lfirst(lc);
+		int			strategy;
+		Oid			lefttype;
+		Oid			righttype;
+		Oid			check_op;
+
+		get_op_opfamily_properties(op->opno, opfamily, false,
+								   &strategy, &lefttype, &righttype);
+		check_op = get_opfamily_member(opfamily, first->cmptype, righttype,
+									   strategy);
+		if ((check_valid[c] = OidIsValid(check_op)))
+			fmgr_info(get_opcode(check_op), &check_fns[c]);
+		c++;
+	}
+	for_each_from(lc, lists, 1)
+	{
+		YbListedValues *other = (YbListedValues *) lfirst(lc);
+		Oid			check_op;
+
+		check_op = get_opfamily_member(opfamily, first->cmptype,
+									   other->cmptype, BTEqualStrategyNumber);
+		check_valid[c] = OidIsValid(check_op) &&
+			!(first->is_in_list && other->is_in_list &&
+			  first->valuetype != other->valuetype);
+		if (check_valid[c])
+			fmgr_info(get_opcode(check_op), &check_fns[c]);
+		c++;
+	}
+
+	for (int i = 0; i < first->nvalues; i++)
+	{
+		Datum		value = first->values[i];
+		bool		accepted = true;
+
+		c = 0;
+		foreach(lc, ranges)
+		{
+			OpExpr	   *op = (OpExpr *) lfirst(lc);
+			Const	   *rhs = (Const *) get_rightop((Expr *) op);
+
+			if (accepted && check_valid[c])
+				accepted = DatumGetBool(FunctionCall2Coll(&check_fns[c],
+														  op->inputcollid,
+														  value,
+														  rhs->constvalue));
+			c++;
+		}
+		for_each_from(lc, lists, 1)
+		{
+			YbListedValues *other = (YbListedValues *) lfirst(lc);
+			bool		listed = !check_valid[c];
+
+			for (int j = 0; j < other->nvalues && !listed; j++)
+				listed = DatumGetBool(FunctionCall2Coll(&check_fns[c],
+														other->inputcollid,
+														value,
+														other->values[j]));
+			accepted = accepted && listed;
+			c++;
+		}
+		if (!accepted)
+			continue;
+		if (first_match < 0 ||
+			DatumGetBool(FunctionCall2Coll(&lt_fn, first->inputcollid,
+										   ascending ? value :
+										   first->values[first_match],
+										   ascending ?
+										   first->values[first_match] :
+										   value)))
+			first_match = i;
+	}
+	return first_match;
+}
+
+/*
+ * yb_distinct_rows_before_match
+ *		Fraction of the rows of index column 'indexcol' that the scan meets
+ *		before the first row its index conditions 'conds' accept, within each
+ *		value of the index columns before it.  For the key column past a
+ *		distinct prefix, that is the share of a group the scan steps over to
+ *		reach the group's first match.
+ *
+ * The scan meets the column's values in ascending order when it runs forward
+ * over an ASC column or backward over a DESC one, and in descending order
+ * otherwise.  When an equality or IN-list condition lists constant values,
+ * DocDB binds only the listed values that every other condition on the
+ * column accepts (yb_enable_advanced_index_cond_fold, on by default), so no
+ * match comes before the first of those in that order, and it decides.
+ * Otherwise the tightest bound on the side the scan comes from decides: a
+ * lower bound (>, >= or =) in ascending order, an upper bound (<, <= or =)
+ * in descending order, at its estimated position when its comparison value
+ * is not a constant.  The rows before a value are those that precede it in
+ * that order, plus the value's own rows when the bound excludes it.  A
+ * listed value no row holds counts as present, as it does in the group
+ * count (TODO(#34776)).
+ *
+ * No NULL passes these conditions or IS NOT NULL, so when one is present the
+ * NULLs the scan meets first are before the match too, unless the index
+ * predicate keeps NULLs out of the index.
+ */
+static Selectivity
+yb_distinct_rows_before_match(PlannerInfo *root, RelOptInfo *baserel,
+							  IndexOptInfo *index, int indexcol, List *conds,
+							  bool backward)
+{
+	Expr	   *indexkey =
+		((TargetEntry *) list_nth(index->indextlist, indexcol))->expr;
+	Oid			opfamily = index->opfamily[indexcol];
+	bool		ascending = (backward == (index->reverse_sort != NULL &&
+										  index->reverse_sort[indexcol]));
+	bool		rejects_nulls = false;
+	List	   *lists = NIL;
+	List	   *ranges = NIL;
+	List	   *bounds = NIL;
+	Selectivity before = 0.0;
+	ListCell   *lc;
+
+	foreach(lc, conds)
+	{
+		Expr	   *clause = lfirst_node(RestrictInfo, lc)->clause;
+		YbListedValues *lv;
+
+		if (is_opclause(clause))
+		{
+			OpExpr	   *op = (OpExpr *) clause;
+			Node	   *rhs = get_rightop(clause);
+
+			if (list_length(op->args) != 2 ||
+				get_op_opfamily_strategy(op->opno, opfamily) == 0)
+				continue;
+			rejects_nulls = true;
+			if ((lv = yb_get_listed_values(clause, opfamily)) != NULL)
+				lists = lappend(lists, lv);
+			else if (!IsA(rhs, Const))
+				bounds = lappend(bounds, op);
+			else if (!((Const *) rhs)->constisnull)
+			{
+				ranges = lappend(ranges, op);
+				bounds = lappend(bounds, op);
+			}
+		}
+		else if (IsA(clause, ScalarArrayOpExpr))
+		{
+			ScalarArrayOpExpr *saop = (ScalarArrayOpExpr *) clause;
+
+			/* DocDB binds an array condition only when it is an IN-list. */
+			if (!saop->useOr ||
+				get_op_opfamily_strategy(saop->opno, opfamily) !=
+				BTEqualStrategyNumber)
+				continue;
+			rejects_nulls = true;
+			if ((lv = yb_get_listed_values(clause, opfamily)) != NULL)
+				lists = lappend(lists, lv);
+		}
+		else if (IsA(clause, NullTest) &&
+				 ((NullTest *) clause)->nulltesttype == IS_NOT_NULL)
+			rejects_nulls = true;
+	}
+
+	if (lists != NIL)
+	{
+		YbListedValues *first = (YbListedValues *) linitial(lists);
+		int			first_match;
+		Const	   *match;
+
+		first_match = yb_index_first_listed_value(first, ranges, lists,
+												  opfamily, ascending);
+
+		/* No listed value passes the other conditions: nothing matches. */
+		if (first_match < 0)
+			return 0.0;
+		match = makeConst(first->valuetype, -1,
+						  get_typcollation(first->valuetype), first->typlen,
+						  first->values[first_match], false, first->typbyval);
+		before = yb_index_rows_before_value(root, baserel, indexkey, opfamily,
+											first->eq_op, (Expr *) match,
+											first->inputcollid, ascending,
+											false);
+	}
+	else
+	{
+		foreach(lc, bounds)
+		{
+			OpExpr	   *op = (OpExpr *) lfirst(lc);
+			Expr	   *rhs = (Expr *) get_rightop((Expr *) op);
+			int			strategy = get_op_opfamily_strategy(op->opno,
+															 opfamily);
+			bool		exclusive;
+
+			if (strategy == (ascending ? BTGreaterStrategyNumber :
+							 BTLessStrategyNumber))
+				exclusive = true;
+			else if (strategy == BTEqualStrategyNumber ||
+					 strategy == (ascending ? BTGreaterEqualStrategyNumber :
+								  BTLessEqualStrategyNumber))
+				exclusive = false;
+			else
+				continue;
+			before = fmax(before,
+						  yb_index_rows_before_value(root, baserel, indexkey,
+													 opfamily, op->opno, rhs,
+													 op->inputcollid,
+													 ascending, exclusive));
+		}
+	}
+
+	if (rejects_nulls && index->nulls_first != NULL &&
+		index->nulls_first[indexcol] != backward)
+	{
+		NullTest   *not_null = makeNode(NullTest);
+
+		not_null->arg = indexkey;
+		not_null->nulltesttype = IS_NOT_NULL;
+		not_null->argisrow = false;
+		not_null->location = -1;
+		if (!predicate_implied_by(list_make1(not_null), index->indpred,
+								  false))
+		{
+			VariableStatData vardata;
+
+			examine_variable(root, (Node *) indexkey, baserel->relid,
+							 &vardata);
+			if (HeapTupleIsValid(vardata.statsTuple))
+				before += ((Form_pg_statistic)
+						   GETSTRUCT(vardata.statsTuple))->stanullfrac;
+			ReleaseVariableStats(vardata);
+		}
+	}
+
+	return fmin(before, 1.0);
+}
+
+/*
+ * yb_estimate_distinct_index_scan
+ *		Estimates the DocDB work of a distinct index scan, which returns one
+ *		row per distinct value of the index's leading 'prefixlen' key columns.
+ *
+ * DocDB reads the first row of each prefix group that satisfies the index
+ * conditions, then skips to the next group; yb_distinct_skip_cost gives what
+ * a skip costs in each scan direction.  The storage filters reference prefix
+ * columns only, since the planner widens the prefix over every column a
+ * non-index predicate uses, so each sees one value per group and passes or
+ * rejects the group as a whole from that one row.
+ *
+ * Groups are counted the way yb_estimate_seeks_nexts_in_index_scan counts the
+ * unique values per prefix group: an equality condition leaves one value, an
+ * IN-list at most its element count.  The distance a skip covers is the swept
+ * range divided by the groups visited, where only leading equality conditions
+ * and the first range or IN-list condition after them narrow the sweep;
+ * conditions past that point pick values inside each value of the columns
+ * before them, which the next paragraph covers.  For a single-column prefix
+ * under a range condition or none, the column's MCV frequencies replace that
+ * mean distance (yb_distinct_group_size_profile).
+ *
+ * A condition on a prefix column after the first picks values inside each
+ * value of the columns before it.  The scan enters each of those values from
+ * the previous value's last group and steps over the rows the condition
+ * rejects before the first value it accepts (yb_distinct_rows_before_match).
+ * The step lands on the first group of the value, positioned for the
+ * conditions on the later columns too, and the distance between groups
+ * leaves the rows it crosses out.  When equalities and IN lists pin every
+ * column before it, DocDB moves to the next combination of their values with
+ * the condition's near bound already in its seek target.  The step is then
+ * not charged; DocDB still pays it past a far bound that is exclusive or
+ * absent.
+ *
+ * Conditions on key columns past the prefix pick rows inside each group and
+ * are taken as independent of the prefix: with selectivity s over a group of m
+ * rows, the group holds a match with probability 1 - (1 - s)^m.  Every group
+ * visited, unless an entry step landed on it, pays a seek-forward (or
+ * backward) over the rows the scan meets before any value that the conditions
+ * on the first key column past the prefix accept, counted the same way.
+ * Conditions on later key columns position the scan too, inside the rows of
+ * the first value the columns before them accept, and that positioning is not
+ * charged.  A group with a match is then left by a skip that starts from the
+ * matched row; a group without one is left from where the positioning landed,
+ * without a row read:
+ *
+ *   one group:  [rows before the first match] [match] [rest] | next group
+ *                positioning                   read    exit
+ *
+ *   seeks     = 1 + entry_seeks                             entering values
+ *               + positioned_groups * (1 - position_share)  positioning
+ *               + groups * key_yield * (1 - seek_forward_share)
+ *                                                           exit, matched
+ *               + groups * unmatched_seeks                  exit, unmatched
+ *   dir_steps = entry_steps                                 entering values
+ *               + positioned_groups * position_steps        positioning
+ *               + groups * key_yield * skip_nexts           read and exit
+ *               + groups * unmatched_steps                  exit, unmatched
+ *
+ * where positioned_groups leaves out the groups the entry steps landed on.
+ * When every prefix column is pinned and an IN list pins one of them, the
+ * scan ends with the last group's row and does not skip after it.  A prefix
+ * that equalities alone pin is one group, which the scan leaves by a skip
+ * like any other.
+ *
+ * 'index_conditions_selectivity' covers all index conditions,
+ * 'storage_filter_selectivity' the storage filters DocDB evaluates on the
+ * rows it reads, and 'backward' the scan direction.
+ *
+ * Outputs: the seeks and the direction steps (nexts forward, prevs backward)
+ * of the index walk, the groups the skip loop visits ('num_groups'), the
+ * groups that yield a row ('num_result_groups'), the rows the storage filters
+ * see ('num_rows_examined') and the seek-forward share ('seek_forward_frac'),
+ * which sizes the block reads.
+ */
+static void
+yb_estimate_distinct_index_scan(PlannerInfo *root,
+								IndexOptInfo *index,
+								RelOptInfo *baserel,
+								int prefixlen,
+								List **index_conditions_on_each_column,
+								Selectivity index_conditions_selectivity,
+								Selectivity storage_filter_selectivity,
+								bool backward,
+								Cardinality *num_seeks,
+								Cardinality *num_dir_steps,
+								Cardinality *num_groups,
+								Cardinality *num_result_groups,
+								Cardinality *num_rows_examined,
+								double *seek_forward_frac)
+{
+	Cardinality	tuples = clamp_row_est(index->tuples);
+	Node	   *first_col_expr = NULL;
+	Cardinality	first_col_ndv = 1.0;
+	bool		profile_groups = false;
+	List	   *prefix_exprs = NIL;
+	Cardinality	prev_ndv = 1.0;
+	Cardinality	groups = 1.0;
+	Selectivity prefix_selectivity = 1.0;
+	Selectivity swept_selectivity = 1.0;
+	bool		swept_range_open = false;
+	bool		prefix_enumerated = true;
+	bool		prefix_listed = false;
+	Cardinality	entered_groups = 0.0;
+	Cardinality	entry_rows = 0.0;
+	double		entry_seeks = 0.0;
+	Cardinality	entry_steps = 0.0;
+	Cardinality	positioned_groups;
+	Cardinality	group_rows;
+	Cardinality	skip_distance;
+	Cardinality	skip_nexts;
+	double		seek_forward_share;
+	Selectivity key_selectivity;
+	double		key_yield;
+	double		passed_share = 0.0;
+	Cardinality	position_rows = 0.0;
+	double		position_share = 1.0;
+	Cardinality	position_steps = 0.0;
+	Cardinality	exit_rows;
+	double		unmatched_seeks;
+	Cardinality	unmatched_steps;
+	double		filter_yield;
+
+	Assert(prefixlen > 0 && prefixlen <= index->nkeycolumns);
+	Assert(*num_seeks == 0);
+	Assert(*num_dir_steps == 0);
+
+	for (int col = 0; col < prefixlen; col++)
+	{
+		List	   *conds = index_conditions_on_each_column[col];
+		YbIndexCondTypes cond_type = 0;
+		int			in_list_length;
+		Selectivity col_selectivity = 1.0;
+		Cardinality	ndv;
+		Cardinality	values_per_group;
+
+		prefix_exprs = lappend(prefix_exprs,
+							   ((TargetEntry *) list_nth(index->indextlist,
+														 col))->expr);
+		ndv = yb_estimate_num_groups(root, prefix_exprs, tuples, NULL, NULL);
+
+		yb_analyze_conditions_on_current_column(root, baserel, index, col,
+												conds, &cond_type,
+												&in_list_length, NULL);
+		if (conds != NIL)
+			col_selectivity = clauselist_selectivity(root, conds,
+													 baserel->relid,
+													 JOIN_INNER, NULL);
+
+		if (col == 0)
+		{
+			first_col_expr = (Node *) llast(prefix_exprs);
+			first_col_ndv = ndv;
+			profile_groups = (prefixlen == 1 &&
+							  !(cond_type & (EQUALITY_EXPR | IN_EXPR)));
+		}
+
+		/*
+		 * Entering each value of the columns before this one, the scan steps
+		 * over the rows this column's conditions reject before the first
+		 * value they accept.  'groups', 'prefix_selectivity' and
+		 * 'prefix_enumerated' still cover the columns before this one.  A
+		 * value an earlier column's step entered is landed by that step,
+		 * whose seek target carries this column's bound too, so only the
+		 * other values pay this column's step.
+		 */
+		if (conds != NIL && !prefix_enumerated && groups > 0.0)
+		{
+			Cardinality	rows_before =
+				clamp_row_est(prefix_selectivity * tuples) / groups *
+				yb_distinct_rows_before_match(root, baserel, index, col, conds,
+											  backward);
+
+			if (rows_before > 0.0)
+			{
+				double		share;
+				Cardinality	steps;
+
+				yb_distinct_skip_cost(rows_before + 1.0, backward,
+									  &share, &steps);
+				entry_rows += groups * rows_before;
+				entry_seeks += (groups - entered_groups) * (1.0 - share);
+				entry_steps += (groups - entered_groups) * (steps - 1.0);
+				entered_groups = groups;
+			}
+		}
+
+		values_per_group = clamp_row_est(col_selectivity * ndv / prev_ndv);
+		if (cond_type & EQUALITY_EXPR)
+			values_per_group = 1.0;
+		else if (cond_type & IN_EXPR)
+			values_per_group = fmin(values_per_group,
+									(Cardinality) in_list_length);
+		groups *= values_per_group;
+		prefix_selectivity *= col_selectivity;
+		if (!(cond_type & (EQUALITY_EXPR | IN_EXPR)))
+			prefix_enumerated = false;
+		if (cond_type & IN_EXPR)
+			prefix_listed = true;
+
+		if (!swept_range_open)
+		{
+			if (cond_type & EQUALITY_EXPR)
+				swept_selectivity *= col_selectivity;
+			else
+			{
+				Selectivity range_selectivity = col_selectivity;
+
+				if (cond_type & IN_EXPR)
+				{
+					/*
+					 * The sweep spans the IN-list's bounding range, not just
+					 * its matches; without constant bounds assume the whole
+					 * column.  Hash order scatters a hash column's values, so
+					 * its list spans the column whatever the values.
+					 */
+					ListCell   *lc;
+
+					range_selectivity = 1.0;
+					foreach(lc, col < index->nhashcolumns ? NIL : conds)
+					{
+						Selectivity bsel;
+						int			nelems;
+
+						if (yb_estimate_saop_bounding_range_selectivity(root,
+																		lfirst_node(RestrictInfo, lc),
+																		baserel->relid,
+																		&bsel,
+																		&nelems))
+							range_selectivity = fmin(range_selectivity, bsel);
+					}
+				}
+				swept_selectivity *= range_selectivity;
+				swept_range_open = true;
+			}
+		}
+		prev_ndv = ndv;
+	}
+	list_free(prefix_exprs);
+
+	groups = clamp_row_est(groups);
+	group_rows = clamp_row_est(prefix_selectivity * tuples) / groups;
+	skip_distance = fmax((clamp_row_est(swept_selectivity * tuples) -
+						  entry_rows) / groups,
+						 group_rows);
+
+	key_selectivity = (prefix_selectivity > 0.0) ?
+		fmin(index_conditions_selectivity / prefix_selectivity, 1.0) : 1.0;
+	key_yield = (key_selectivity >= 1.0) ?
+		1.0 : 1.0 - pow(1.0 - key_selectivity, group_rows);
+	if (prefixlen < index->nkeycolumns &&
+		index_conditions_on_each_column[prefixlen] != NIL)
+	{
+		passed_share =
+			yb_distinct_rows_before_match(root, baserel, index, prefixlen,
+										  index_conditions_on_each_column[prefixlen],
+										  backward);
+		position_rows = group_rows * passed_share;
+	}
+
+	filter_yield = fmin(fmax(storage_filter_selectivity, 0.0), 1.0);
+
+	/*
+	 * The skip starts from the matched row, so it covers the rest of the
+	 * group only; the row read it starts with is not floored away, as the
+	 * positioning may have crossed into the next group and left nothing to
+	 * skip.
+	 */
+	exit_rows = fmax(skip_distance - position_rows, 0.0);
+	yb_distinct_skip_cost(exit_rows, backward,
+						  &seek_forward_share, &skip_nexts);
+	if (profile_groups)
+		yb_distinct_group_size_profile(root, first_col_expr, tuples,
+									   first_col_ndv, passed_share,
+									   backward, &seek_forward_share,
+									   &skip_nexts);
+
+	/*
+	 * A group without a match is left from where the positioning landed,
+	 * without the row read.  Forward that is the seek-forward's nexts over
+	 * the rest of the group, which grow with the rows left, so the mean rows
+	 * left after the positioning carry the groups it crossed entirely.
+	 * Backward the exit is a seek and the prev after it whenever the
+	 * positioning landed inside the group, so the groups it crossed, whose
+	 * rows the scan all meets before the first accepted value, are taken out
+	 * of the share.
+	 */
+	if (backward)
+	{
+		unmatched_seeks = fmax(1.0 - key_yield - pow(passed_share, group_rows),
+							   0.0);
+		unmatched_steps = unmatched_seeks;
+	}
+	else
+	{
+		unmatched_seeks = (1.0 - key_yield) * (1.0 - seek_forward_share);
+		unmatched_steps = (1.0 - key_yield) *
+			fmin(exit_rows, (Cardinality) MAX_NEXTS_TO_AVOID_SEEK);
+	}
+
+	/*
+	 * Reaching the first match is a skip over the rows before it without
+	 * the row read that a skip starts with.
+	 */
+	if (position_rows > 0.0)
+	{
+		yb_distinct_skip_cost(position_rows + 1.0, backward,
+							  &position_share, &position_steps);
+		position_steps -= 1.0;
+	}
+
+	/*
+	 * Every group visited is positioned and left by a skip; only a group
+	 * with a match reads its row, the step the skip starts with.  The groups
+	 * an entry step landed on were positioned by it.  When an IN list's
+	 * values pin a prefix column and the other prefix columns are pinned
+	 * too, the scan ends with the last group's row and does not skip after
+	 * it: forward that saves the skip's seek and nexts, backward only its
+	 * seek.
+	 */
+	*num_groups = groups;
+	*num_result_groups = clamp_row_est(groups * key_yield * filter_yield);
+	*num_rows_examined = clamp_row_est(groups * key_yield);
+	positioned_groups = fmax(groups - entered_groups, 0.0);
+	*num_seeks = 1.0 + entry_seeks +
+		positioned_groups * (1.0 - position_share) +
+		groups * (key_yield * (1.0 - seek_forward_share) + unmatched_seeks);
+	*num_dir_steps = entry_steps + positioned_groups * position_steps +
+		groups * (key_yield * skip_nexts + unmatched_steps);
+	if (prefix_enumerated && prefix_listed)
+	{
+		*num_seeks -= key_yield * (1.0 - seek_forward_share) + unmatched_seeks;
+		if (!backward)
+			*num_dir_steps -= key_yield * (skip_nexts - 1.0) + unmatched_steps;
+	}
+	*seek_forward_frac = seek_forward_share;
+}
+
 /*
  * yb_cost_index
  *		Determines and returns the cost of scanning a relation using an index.
@@ -7945,9 +9640,45 @@ yb_estimate_seeks_nexts_in_index_scan(PlannerInfo *root,
  * number of returned tuples, but they won't reduce the number of tuples
  * we have to fetch from the table, so they don't reduce the scan cost.
  *
+ * YB specific cost components:
+ *								PK	Non-PK	  Non-PK  Index-  Bitmap
+ *									non-colo  colo	  Only	  Scan
+ * =================================================================
+ * (a) index SST file reads			   o		o		o	  Non-PK
+ * (b) index seeks/nexts		 o	   o		o		o		o
+ * (c) ybctid xfer					   o						o
+ * (d) table SST file reads		 o	   o		o				PK
+ * (e) base table seeks/nexts		   o		o
+ * (f) result xfer				 o	   o		o		o
+ *
+ *	 - YB PK storage is the base table itself.	No separate base table fetch
+ *	   step involved in IndexScan path using PK.  No (a), (c) and (e).
+ *	 - Colocated non-PK IndexScan doesn't transfer the ybctids back and forth
+ *	   between DocDB and PG.  No (c).
+ *	 - An IndexScan path represents both IndexScan and BitmapIndexScan
+ *	   execution nodes.	 (See "NOTE" bove.)	 In a bitmap plan, ybctids from
+ *	   multiple BitmapIndexScan nodes are combined together then YbBitmapTableScan
+ *	   fetches corresponding base table rows.  The cost of base table access is
+ *	   computed by `yb_cost_bitmap_table_scan`.
+ *
  * TODO(#20955) : Aggregate pushdown to DocDB is not modeled. We should detect
  * if aggregate functions are being pushed down, in which case we need not
  * transfer rows from DocDB to pggate.
+ *
+ * This scan is costed as if it pulls all of its rows, even when it is the
+ * inner of a Batched Nested Loop whose LIMIT-driven first-batch optimization
+ * pushes a smaller per-batch limit down at run time.  Accounting for that is
+ * left to the consuming BNL node (initial_cost_nestloop), matching
+ * PostgreSQL's convention that only the consumer prices in a LIMIT; pricing it
+ * in here too would double-count the savings.
+ *
+ * A distinct index scan (yb_index_path_info.yb_distinct_prefixlen > 0) is
+ * costed here too: yb_estimate_distinct_index_scan supplies the seeks and
+ * direction steps of its skip loop and the prefix groups it returns, and that
+ * group count takes the place of the matched-tuple count for everything
+ * downstream of the index walk: result transfer, base-table lookups, storage
+ * filter evaluation, the first-response share and the path's row estimate.
+ * Block reads count one block per group visited once the skips seek.
  */
 void
 yb_cost_index(IndexPath *path, PlannerInfo *root, double loop_count,
@@ -7999,6 +9730,7 @@ yb_cost_index(IndexPath *path, PlannerInfo *root, double loop_count,
 	/* TODO: Plug here the actual number of SST files for this index */
 	int			num_sst_files_baserel = YB_DEFAULT_NUM_SST_FILES_PER_TABLE;
 	Cost		per_next_cost;
+	Cost		per_prev_cost;
 	QualCost	qual_cost;
 	List	   *base_table_pushed_down_filters = NIL;
 	List	   *base_table_colrefs = NIL;
@@ -8010,19 +9742,35 @@ yb_cost_index(IndexPath *path, PlannerInfo *root, double loop_count,
 	Cardinality	index_random_pages_fetched;
 	Cardinality	index_sequential_pages_fetched;
 	List	  **index_conditions_on_each_column;
-	int			docdb_result_width;
 	int32		baserel_tuple_width = 0;
+	int32		docdb_result_width;
+	int32		ybctid_width;
 	bool		baserel_is_colocated;
 	bool		need_remote_index_filters;
 	double		parallel_divisor = 1.0;
 	Cost		index_roundtrip_cost;
 	Cost		index_transfer_cost;
-	Cardinality	adjusted_index_tuples = index->tuples;
+	Cardinality	first_fetch_limit;
+	double		index_first_batch_frac;
+	double		table_first_batch_frac;
+	int			distinct_prefixlen = path->yb_index_path_info.yb_distinct_prefixlen;
+	bool		is_distinct_scan = distinct_prefixlen > 0;
+	Cardinality	distinct_groups = 0;
+	Cardinality	distinct_result_groups = 0;
+	Cardinality	distinct_rows_examined = 0;
+	double		distinct_seek_forward_frac = 0.0;
 
 	/* Should only be applied to base relations */
 	Assert(IsA(baserel, RelOptInfo) && IsA(index, IndexOptInfo));
 	Assert(baserel->relid > 0);
 	Assert(baserel->rtekind == RTE_RELATION);
+
+	/*
+	 * Distinct index scans are serial: indxpath.c builds no partial variant
+	 * of them, so the distinct model below never divides by a parallel
+	 * divisor.
+	 */
+	Assert(!(is_distinct_scan && partial_path));
 
 	yb_get_roundtrip_transfer_costs(index_tablespace_id,
 									&index_roundtrip_cost,
@@ -8043,7 +9791,7 @@ yb_cost_index(IndexPath *path, PlannerInfo *root, double loop_count,
 
 			path->path.parallel_workers =
 				yb_compute_parallel_worker(baserel,
-										   YbGetTableDistribution(rel_oid),
+										   YbGetTableDistributionById(rel_oid),
 										   max_parallel_workers_per_gather);
 		}
 		else
@@ -8086,6 +9834,8 @@ yb_cost_index(IndexPath *path, PlannerInfo *root, double loop_count,
 		qpquals = extract_nonindex_conditions(path->indexinfo->indrestrictinfo,
 											  path->indexclauses);
 	}
+	qpquals = yb_remove_or_quals_implied_by_indexclauses(qpquals,
+														 path->indexclauses);
 
 	/*
 	 * Sort the filters into `local_clauses`, `base_table_pushed_down_clauses`
@@ -8099,40 +9849,49 @@ yb_cost_index(IndexPath *path, PlannerInfo *root, double loop_count,
 		!index_only && !index->hypothetical && !is_primary_index;
 
 	Bitmapset  *non_pushable_attnums = NULL;
+
 	if (index_only && index->yb_num_decoded_pk_cols > 0)
-	{
-		int			phys_natts = index->ncolumns - index->yb_num_decoded_pk_cols;
+		non_pushable_attnums = yb_get_non_pushable_attnums(index);
 
-		for (int i = phys_natts; i < index->ncolumns; i++)
-			non_pushable_attnums = bms_add_member(non_pushable_attnums,
-												  index->indexkeys[i]);
-	}
+	yb_extract_pushdown_restrictinfos(qpquals,
+									  need_remote_index_filters ? index : NULL,
+									  false,	/* bitmapindex */
+									  &local_clauses,
+									  &base_table_pushed_down_filters,
+									  &base_table_colrefs,
+									  &index_pushed_down_filters,
+									  &index_colrefs,
+									  baserel_oid,
+									  non_pushable_attnums);
 
-	yb_extract_pushdown_clauses(qpquals,
-								need_remote_index_filters ? index : NULL,
-								false,	/* bitmapindex */
-								&local_clauses,
-								&base_table_pushed_down_filters,
-								&base_table_colrefs,
-								&index_pushed_down_filters,
-								&index_colrefs,
-								baserel_oid,
-								non_pushable_attnums);
-
-	if (non_pushable_attnums)
-		bms_free(non_pushable_attnums);
+	bms_free(non_pushable_attnums);
 
 	/*
-	 * Sort the index conditions into `index_conditions_on_each_column`.
+	 * The index conditions as they are estimated, a batched one in its
+	 * batched form (yb_batched_clauses), sorted into
+	 * `index_conditions_on_each_column`.  The scan's parameterized clauses
+	 * decide which index conditions share a batch, as they do for ppi_rows.
 	 */
+	index_conditions = get_quals_from_indexclauses(path->indexclauses);
+	if (YB_PATH_NEEDS_BATCHED_RELS(&path->path))
+	{
+		Relids		batchedrelids = YB_PATH_REQ_OUTER_BATCHED(&path->path);
+		List	   *groups =
+			yb_clause_batched_groups(path->path.param_info->ppi_clauses,
+									 batchedrelids, baserel->relids);
+
+		index_conditions = yb_batched_clauses(root, baserel, index_conditions,
+											  batchedrelids, groups);
+	}
+
 	index_conditions_on_each_column = palloc0(sizeof(List *) * index->nkeycolumns);
-	index_conditions = NIL;
 	index_col = 0;
+
+	ListCell   *lc_cond = list_head(index_conditions);
 
 	foreach(lc, path->indexclauses)
 	{
 		IndexClause *iclause = lfirst_node(IndexClause, lc);
-		ListCell   *lc2;
 		int			index_qual_col = iclause->indexcol;
 
 		while (index_col != index_qual_col)
@@ -8141,24 +9900,12 @@ yb_cost_index(IndexPath *path, PlannerInfo *root, double loop_count,
 			Assert(index_col < index->nkeycolumns);
 		}
 
-		foreach(lc2, iclause->indexquals)
+		for (int i = 0; i < list_length(iclause->indexquals); i++)
 		{
-			RestrictInfo *rinfo = lfirst_node(RestrictInfo, lc2);
-
-			if (path->path.param_info)
-			{
-				Relids		batched = YB_PATH_REQ_OUTER_BATCHED(&path->path);
-				RestrictInfo *batched_rinfo;
-
-				batched_rinfo =
-					yb_get_batched_restrictinfo(rinfo, batched,
-												path->path.parent->relids);
-				if (batched_rinfo)
-					rinfo = batched_rinfo;
-			}
 			index_conditions_on_each_column[index_col] =
-				lappend(index_conditions_on_each_column[index_col], rinfo);
-			index_conditions = lappend(index_conditions, rinfo);
+				lappend(index_conditions_on_each_column[index_col],
+						lfirst(lc_cond));
+			lc_cond = lnext(index_conditions, lc_cond);
 		}
 	}
 
@@ -8194,20 +9941,89 @@ yb_cost_index(IndexPath *path, PlannerInfo *root, double loop_count,
 		index_conditions_selectivity = 1.0;
 
 	/*
-	 * Estimate number of seeks and only the number of nexts caused by hybrid
-	 * scan.
+	 * Selectivity of the index conditions and remote index filters together;
+	 * the matched tuple count follows once the parallel divisor is known.
+	 */
+	List	   *index_conditions_and_filters = NIL;
+
+	index_conditions_and_filters = list_concat(index_conditions_and_filters,
+											   list_copy(index_conditions));
+	if (need_remote_index_filters)
+	{
+		index_conditions_and_filters = list_concat(index_conditions_and_filters,
+												   list_copy(index_pushed_down_filters));
+	}
+	else
+	{
+		/* Either index only lookup, or primary index lookup */
+		index_conditions_and_filters = list_concat(index_conditions_and_filters,
+												   list_copy(base_table_pushed_down_filters));
+	}
+
+	if (list_length(index_conditions_and_filters) > 0)
+		index_selectivity =
+			clauselist_selectivity(root, index_conditions_and_filters,
+								   baserel->relid, JOIN_INNER, NULL);
+	else
+		index_selectivity = 1.0;
+
+	/*
+	 * Iterator movements are split three ways so that each counter means the
+	 * same thing at every line of this function.
+	 *
+	 * num_dir_steps	steps that follow the scan direction: nexts for a
+	 *					forward scan, prevs for a backward one.  The count is
+	 *					the same either way, so it is estimated without
+	 *					reference to the direction and folded into num_nexts or
+	 *					num_prevs below.
+	 * num_nexts		steps that are always forward whatever the scan
+	 *					direction.  The base table fetch is the main one: it
+	 *					looks tuples up by ybctid, and PgDmlRead::SetForwardScan
+	 *					hands the direction to the secondary index request only,
+	 *					so the table read never receives one.
+	 * num_prevs		steps a backward scan pays on top of its direction
+	 *					steps, and the folded direction steps themselves.
 	 */
 	Cardinality	num_seeks = 0;
-	Cardinality	num_nexts_prevs = 0;
-	Cardinality	num_bmscan_seeks = 0;
-	Cardinality	num_bmscan_nexts_prevs = 0;
+	Cardinality	num_dir_steps = 0;
+	Cardinality	num_nexts = 0;
+	Cardinality	num_prevs = 0;
 
-	if (yb_exist_conditions_on_all_hash_keys_)
+	if (is_distinct_scan)
 	{
+		/*
+		 * The storage filters reference prefix columns only, the planner
+		 * having widened the prefix over them, so DocDB evaluates them on
+		 * the one row it reads per group: their selectivity, the part of
+		 * index_selectivity beyond the index conditions, is a group-level
+		 * yield.
+		 */
+		Selectivity storage_filter_selectivity =
+			(index_conditions_selectivity > 0.0) ?
+			index_selectivity / index_conditions_selectivity : 1.0;
+
+		yb_estimate_distinct_index_scan(root, index, baserel,
+										distinct_prefixlen,
+										index_conditions_on_each_column,
+										index_conditions_selectivity,
+										storage_filter_selectivity,
+										path->indexscandir == BackwardScanDirection,
+										&num_seeks, &num_dir_steps,
+										&distinct_groups,
+										&distinct_result_groups,
+										&distinct_rows_examined,
+										&distinct_seek_forward_frac);
+	}
+	else if (yb_exist_conditions_on_all_hash_keys_)
+	{
+		/*
+		 * The estimator walks the index in scan order and is direction
+		 * agnostic, so its "nexts" are direction steps.
+		 */
 		yb_estimate_seeks_nexts_in_index_scan(root, index, baserel, baserel_oid,
 											  index_conditions_selectivity,
 											  index_conditions_on_each_column,
-											  &num_seeks, &num_nexts_prevs);
+											  &num_seeks, &num_dir_steps);
 	}
 	else
 	{
@@ -8219,42 +10035,56 @@ yb_cost_index(IndexPath *path, PlannerInfo *root, double loop_count,
 		 * find the next keys.
 		 */
 		num_seeks = 1;
-		num_nexts_prevs = index->tuples;
+		num_dir_steps = index->tuples;
 	}
 
-	if (path->indexscandir == BackwardScanDirection && !YbUseFastBackwardScan())
+	if (path->indexscandir == BackwardScanDirection)
 	{
-		/*
-		 * In case of backward index scan without the fast backward scan
-		 * optimization, we need to do additional seeks and nexts.
-		 *
-		 * The seek and next estimates to look up the index for the index
-		 * conditions are the same, but for each row that matches, we must
-		 * first seek to the first key-value pair in DocDB and then do nexts
-		 * to build the tuple.
-		 *
-		 * However, for each tuple we must first seek to the first key-value
-		 * pair for the tuple and then do nexts to build the tuple. At the
-		 * end, we must seek back to the first key-value pair for the tuple
-		 * and do prev to find the last key-value pair of the previous
-		 * tuple. This is why we must add 2 seeks and 1 prev for each tuple.
-		 *
-		 * There is additional logic in this implementation that has not
-		 * been modeled here for the sake of simplicity.
-		 */
-		num_seeks += (index_conditions_selectivity * adjusted_index_tuples * 2);
-		num_nexts_prevs += (index_conditions_selectivity * adjusted_index_tuples);
+		num_prevs += num_dir_steps;
+
+		if (!YbUseFastBackwardScan())
+		{
+			/*
+			 * Without the fast backward scan optimization, each tuple is
+			 * still read in forward order. For each matching tuple, DocDB
+			 * - seeks to the first key-value pair of the tuple,
+			 * - reads the tuple, and nexts past its last key-value pair,
+			 * - seeks back to the first key-value pair of the tuple,
+			 * - prevs to the last key-value pair of the previous tuple.
+			 *
+			 * The prev is the scan direction step, already counted in
+			 * num_dir_steps, so add 2 seeks and 1 next per matching tuple.
+			 * This assumes one key-value pair per tuple, as in a compacted
+			 * table with packed rows; each additional key-value pair would
+			 * cost another next, which is not modeled, as for forward scans.
+			 * A distinct scan reads one row per group with a match, so it
+			 * pays these once per such group; its skips go through
+			 * PreparePrev in both modes and are counted by the skip model.
+			 */
+			Cardinality	tuples_read = is_distinct_scan ?
+				distinct_rows_examined :
+				index_conditions_selectivity * index->tuples;
+
+			num_seeks += tuples_read * 2;
+			num_nexts += tuples_read;
+		}
 	}
+	else
+		num_nexts += num_dir_steps;
 
 	pfree(index_conditions_on_each_column);
 
 	/*
-	 * Estimate the seek and next costs for the index.
+	 * per_merge_cost is the cost of merging DocDB key-value pairs to form a
+	 * PG tuple.
 	 */
-	per_merge_cost = (num_key_value_pairs_per_tuple *
-					  yb_docdb_merge_cpu_cycles *
-					  cpu_operator_cost);
+	per_merge_cost = num_key_value_pairs_per_tuple *
+					 yb_docdb_merge_cpu_cycles *
+					 cpu_operator_cost;
 
+	/*
+	 * Estimate the seek, next and prev costs for the index.
+	 */
 	index_per_seek_cost = 0;
 	if (index->tuples > 0)
 	{
@@ -8275,47 +10105,108 @@ yb_cost_index(IndexPath *path, PlannerInfo *root, double loop_count,
 	per_next_cost = ((yb_docdb_next_cpu_cycles * cpu_operator_cost) +
 					 per_merge_cost);
 
+	/*
+	 * yb_prev_cost_factor scales the iterator step alone.  per_merge_cost is
+	 * the cost of assembling a PG tuple out of key-value pairs once the
+	 * iterator has been positioned, which is the same work in either
+	 * direction, so it is added unscaled.
+	 */
+	per_prev_cost = ((yb_docdb_next_cpu_cycles * yb_prev_cost_factor *
+					  cpu_operator_cost) +
+					 per_merge_cost);
+
 	/* Adjust costing for parallelism, if used. */
+	Cardinality	adjusted_index_tuples = index->tuples;
+	double		num_executors = yb_num_executors(&path->path);
+
 	if (path->path.parallel_workers > 0)
 	{
 		parallel_divisor = get_parallel_divisor(&path->path);
 		adjusted_index_tuples = index->tuples / parallel_divisor;
 		num_seeks = ceil(num_seeks / parallel_divisor);
-		num_nexts_prevs = ceil(num_nexts_prevs / parallel_divisor);
-	}
-
-	run_cost += (num_seeks * index_per_seek_cost) +
-		(num_nexts_prevs * per_next_cost);
-
-	/* Estimate the cost of checking the index conditions and filters */
-	List	   *index_conditions_and_filters = NIL;
-
-	index_conditions_and_filters = list_concat(index_conditions_and_filters,
-											   list_copy(index_conditions));
-	if (need_remote_index_filters)
-	{
-		index_conditions_and_filters = list_concat(index_conditions_and_filters,
-												   list_copy(index_pushed_down_filters));
-	}
-	else
-	{
-		/* Either index only lookup, or primary index lookup */
-		index_conditions_and_filters = list_concat(index_conditions_and_filters,
-												   list_copy(base_table_pushed_down_filters));
+		num_nexts = ceil(num_nexts / parallel_divisor);
+		num_prevs = ceil(num_prevs / parallel_divisor);
+		path->path.rows = clamp_row_est(path->path.rows / parallel_divisor);
 	}
 
 	/*
-	 * Estimate number of index tuples that match the index predicate,
-	 * conditions and remote index filters.
+	 * Index tuples that match the index conditions and remote index filters,
+	 * i.e. the rows the index side hands on, and the rows in range the remote
+	 * index filters are evaluated on.  A distinct index scan hands on one row
+	 * per result group, and its filters see the rows the skip loop examines.
 	 */
-	if (list_length(index_conditions_and_filters) > 0)
-		index_selectivity =
-			clauselist_selectivity(root, index_conditions_and_filters,
-								   baserel->relid, JOIN_INNER, NULL);
-	else
-		index_selectivity = 1.0;
 	num_index_tuples_matched =
 		clamp_row_est(index_selectivity * adjusted_index_tuples);
+
+	Cardinality	num_index_tuples_examined =
+		clamp_row_est(index_conditions_selectivity * adjusted_index_tuples);
+
+	if (is_distinct_scan)
+	{
+		num_index_tuples_matched = distinct_result_groups;
+		num_index_tuples_examined = distinct_rows_examined;
+	}
+
+	/*
+	 * Index tuples covered by the index conditions alone (the swept
+	 * range, before storage/local filters).  Parallel RPC sites
+	 * partition this total across num_executors, so they use the
+	 * undivided total directly.
+	 */
+	Cardinality	num_index_tuples_in_range_total =
+		clamp_row_est(index_conditions_selectivity * index->tuples);
+
+	/*
+	 * IN-list / SAOP probe model: each ScalarArrayOpExpr element becomes
+	 * its own btree probe.  Count probes (num_sa_scans) and the swept
+	 * index range (saop_bounding_range_selectivity) to feed the per-worker
+	 * page floor computed below.  Non-SAOP keeps num_sa_scans == 1.
+	 */
+	double		num_sa_scans = 1.0;
+	Selectivity saop_bounding_range_selectivity = 1.0;
+	bool		any_saop_bounded = false;
+
+	foreach(lc, index_conditions)
+	{
+		RestrictInfo *rinfo = (RestrictInfo *) lfirst(lc);
+
+		if (rinfo == NULL || !IsA(rinfo->clause, ScalarArrayOpExpr))
+			continue;
+
+		Selectivity bsel;
+		int			n_elems;
+
+		if (yb_estimate_saop_bounding_range_selectivity(root, rinfo,
+														baserel->relid,
+														&bsel, &n_elems))
+		{
+			if (n_elems > 1)
+			{
+				num_sa_scans *= n_elems;
+				saop_bounding_range_selectivity *= bsel;
+				any_saop_bounded = true;
+			}
+		}
+		else
+		{
+			/*
+			 * Bounds unavailable (e.g. non-Const rhs); fall back to
+			 * estimate_array_length and leave the bounding selectivity
+			 * at 1.0 (most conservative).
+			 */
+			ScalarArrayOpExpr *saop = (ScalarArrayOpExpr *) rinfo->clause;
+			int			alength = estimate_array_length(lsecond(saop->args));
+
+			if (alength > 1)
+			{
+				num_sa_scans *= alength;
+				any_saop_bounded = true;
+			}
+		}
+	}
+
+	/* Finalised below once index_tuple_width is known. */
+	Cardinality	saop_pages_per_worker = 0;
 
 	/*
 	 * Estimate the selectivity of the final result. We already computed
@@ -8355,6 +10246,298 @@ yb_cost_index(IndexPath *path, PlannerInfo *root, double loop_count,
 		clamp_row_est(adjusted_index_tuples *
 					  all_conditions_and_remote_filters_selectivity);
 
+	if (is_distinct_scan)
+	{
+		/*
+		 * A distinct index scan returns one row per result group; the
+		 * base-table filters of a secondary index scan, then the local
+		 * clauses, apply to those rows.  The local clauses' selectivity is
+		 * taken from the clauses themselves: a ratio against the relation's
+		 * row estimate would also carry the quals a partial index's
+		 * predicate implies, which reach neither the index conditions nor the
+		 * pushed-down filters.
+		 */
+		Selectivity base_filter_selectivity = (index_selectivity > 0.0) ?
+			fmin(all_conditions_and_remote_filters_selectivity /
+				 index_selectivity, 1.0) : 1.0;
+		Selectivity local_selectivity = (local_clauses != NIL) ?
+			clauselist_selectivity(root, local_clauses, baserel->relid,
+								   JOIN_INNER, NULL) : 1.0;
+
+		num_baserel_result_rows =
+			clamp_row_est(distinct_result_groups * base_filter_selectivity);
+		path->path.rows =
+			clamp_row_est(num_baserel_result_rows * local_selectivity);
+	}
+
+	/*
+	 * The LIMIT trim is decided on the final row estimate: for a distinct
+	 * index scan that is its group count, which is what the DISTINCT
+	 * pass-through rule in yb_first_fetch_limit has to see.
+	 */
+	first_fetch_limit = yb_first_fetch_limit(root, &path->path,
+											 local_clauses != NIL);
+
+	index_tuple_width = yb_get_index_tuple_width(index, baserel_oid,
+												 is_primary_index);
+
+	/*
+	 * Per-worker SAOP page floor.  A colocated PK SAOP is dispatched by pggate
+	 * as one ybctid batch to the single colocated tablet
+	 * (SubstituteKeyBindsWithYbctids), so its RPCs do not scale with parallel
+	 * ranges.  Every other path (non-colocated PK, IOS, non-PK, serial)
+	 * sweeps one RPC per parallel-range partition (per executor when parallel).
+	 */
+	if (any_saop_bounded && num_sa_scans > 1.0)
+	{
+		if (is_primary_index && path->path.parallel_workers > 0 &&
+			baserel_is_colocated)
+		{
+			saop_pages_per_worker = 1.0;
+		}
+		else
+		{
+			Cardinality	saop_bounding_range_tuples =
+				clamp_row_est(saop_bounding_range_selectivity * index->tuples);
+			Cardinality	page_cap = (path->path.parallel_workers > 0)
+				? (Cardinality) yb_parallel_range_size
+				: (Cardinality) (yb_fetch_size_limit > 0 ? yb_fetch_size_limit
+														 : yb_parallel_range_size);
+			double		executors = (path->path.parallel_workers > 0
+									 ? num_executors : 1.0);
+
+			saop_pages_per_worker =
+				ceil(ceil(saop_bounding_range_tuples * index_tuple_width /
+						  page_cap) / executors);
+		}
+		saop_pages_per_worker =
+			fmin((double) num_sa_scans, fmax(saop_pages_per_worker, 1.0));
+	}
+
+	/*
+	 * Compute ybctid and the final result width.
+	 */
+	ybctid_width = yb_get_ybctid_width(baserel_oid, index, is_primary_index);
+	path->ybctid_width = ybctid_width;
+
+	docdb_result_width = yb_get_docdb_result_width(&path->path, root,
+												   true,	/* is_index_path */
+												   is_primary_index,
+												   index_only,
+												   index_conditions,
+												   local_clauses,
+												   baserel, baserel_oid);
+
+	/*
+	 * Effective per-row width of an on-disk secondary index entry: the
+	 * indexed columns plus the encoded base-table ybctid that DocDB
+	 * stores with each row.  index_tuple_width's HIDDEN_COLUMNS_SIZE
+	 * filler under-approximates the ybctid encoding, so swap it for
+	 * the real encoded width when sizing parallel-range partitions.
+	 *
+	 * For a PK the entry is the whole base row, so the encoded-key
+	 * overhead (which would also be data-type/composite dependent) is a
+	 * small share of the row width; the HIDDEN_COLUMNS_SIZE filler is
+	 * close enough for partition sizing, so leave index_tuple_width as is.
+	 */
+	int32		disk_index_tuple_width =
+		(is_primary_index ?
+		 index_tuple_width :
+		 (index_tuple_width - HIDDEN_COLUMNS_SIZE + ybctid_width));
+
+	/*
+	 * Compute the cost of transfering ybctids from DocDB.
+	 */
+	Cost		ybctid_transfer_cost;
+	Cardinality	ybctid_num_pages;
+
+	if (path->path.parallel_workers > 0)
+	{
+		/*
+		 * Parallel: per-executor RPC count tracks the swept on-disk index
+		 * volume.  Storage filters can only shrink that stream, so it is
+		 * also a safe upper bound for the post-filter RPC count.
+		 */
+		ybctid_num_pages =
+			yb_parallel_partition_pages(num_index_tuples_in_range_total,
+										disk_index_tuple_width,
+										num_executors, saop_pages_per_worker);
+	}
+	else
+	{
+		/*
+		 * Serial: pggate receives base-table ybctids, not the wider
+		 * secondary-index entries.  Size byte-pagination by the
+		 * base-table ybctid width.
+		 */
+		int32		tmp_ybctid_width =
+			yb_get_base_table_ybctid_width(baserel_oid);
+
+		yb_get_pagination_metrics(num_index_tuples_matched,
+								  tmp_ybctid_width,
+								  &ybctid_num_pages, NULL);
+	}
+
+	ybctid_transfer_cost = yb_data_transfer_cost(ybctid_num_pages,
+												 num_index_tuples_matched *
+												 ybctid_width,
+												 index_roundtrip_cost,
+												 index_transfer_cost);
+
+	/*
+	 * Index access result pages: values for a PK or index-only scan, ybctids
+	 * for a non-colocated secondary index scan.  A colocated secondary index
+	 * scan returns its results with the base-table fetch.
+	 */
+	Cardinality	index_result_num_pages = 0;
+	Cost		index_result_transfer_cost = 0;
+
+	if (is_primary_index || index_only)
+	{
+		if (path->path.parallel_workers > 0)
+			index_result_num_pages =
+				yb_parallel_partition_pages(num_index_tuples_in_range_total,
+											disk_index_tuple_width,
+											num_executors,
+											saop_pages_per_worker);
+		else
+			yb_get_pagination_metrics(num_index_tuples_matched,
+									  docdb_result_width,
+									  &index_result_num_pages, NULL);
+
+		index_result_transfer_cost =
+			yb_data_transfer_cost(index_result_num_pages,
+								  num_index_tuples_matched *
+								  docdb_result_width,
+								  index_roundtrip_cost,
+								  index_transfer_cost);
+	}
+	else if (!baserel_is_colocated)
+	{
+		index_result_num_pages = ybctid_num_pages;
+		index_result_transfer_cost = ybctid_transfer_cost;
+	}
+
+	/* base-table result pages of a non-pk IndexScan path */
+	Cardinality	num_baserel_result_pages = 0;
+
+	if (!is_primary_index && !index_only)
+	{
+		Cardinality	precomputed_result_pages = 0;
+		Cardinality	max_baserel_result_pages = 0;
+
+		if (path->path.parallel_workers > 0)
+		{
+			/*
+			 * Parallel base-table partition pages.  Used as a precomputed
+			 * page count for colocated (DocDB bundles the index walk and
+			 * base-table fetch into a single RPC per parallel index range),
+			 * and as a per-worker cap for non-colocated (filters can only
+			 * shrink the ybctid stream).
+			 */
+			Cardinality	parallel_pages =
+				yb_parallel_partition_pages(num_index_tuples_in_range_total,
+											disk_index_tuple_width,
+											num_executors,
+											saop_pages_per_worker);
+
+			if (baserel_is_colocated)
+				precomputed_result_pages = parallel_pages;
+			else
+				max_baserel_result_pages = parallel_pages;
+		}
+
+		num_baserel_result_pages =
+			yb_base_table_result_pages(&path->path,
+									   num_index_tuples_matched,
+									   num_baserel_result_rows,
+									   docdb_result_width,
+									   precomputed_result_pages,
+									   max_baserel_result_pages,
+									   baserel_is_colocated
+									   ? 0 : ybctid_num_pages, /* ybctid_batches_floor */
+									   !baserel_is_colocated); /* fetch_via_ybctid_batches */
+	}
+
+	/*
+	 * First response sizing per result stream (see yb_first_fetch_limit for
+	 * the LIMIT trim): the share of each stream's rows DocDB produces before
+	 * the scan can return a row (yb_charge_startup_cost_by_first_batch).
+	 * A non-PK Index Scan pulls the first index page (ybctids)
+	 * and then the base-table batch for those ybctids; colocated DocDB
+	 * bundles the two into a single RPC, so they trim as one stream.  PK and
+	 * index-only scans have a single result stream.
+	 */
+	if (!is_primary_index && !index_only)
+	{
+		Cardinality	table_page_rows = num_baserel_result_rows /
+			fmax(num_baserel_result_pages, 1.0);
+
+		if (baserel_is_colocated)
+		{
+			Cardinality	table_first_rows = (first_fetch_limit > 0)
+				? fmin(first_fetch_limit, table_page_rows) : table_page_rows;
+
+			index_first_batch_frac = table_first_batch_frac =
+				fmin(table_first_rows / num_baserel_result_rows, 1.0);
+		}
+		else
+		{
+			Cardinality	index_page_rows = num_index_tuples_matched /
+				fmax(ybctid_num_pages, 1.0);
+			Cardinality	index_first_rows = (first_fetch_limit > 0)
+				? fmin(first_fetch_limit, index_page_rows) : index_page_rows;
+			Cardinality	table_first_rows = table_page_rows *
+				(index_first_rows / fmax(index_page_rows, 1.0));
+
+			index_first_batch_frac =
+				fmin(index_first_rows / num_index_tuples_matched, 1.0);
+			table_first_batch_frac =
+				fmin(table_first_rows / num_baserel_result_rows, 1.0);
+		}
+	}
+	else
+	{
+		Cardinality	page_rows = num_index_tuples_matched /
+			fmax(index_result_num_pages, 1.0);
+		Cardinality	first_rows = (first_fetch_limit > 0)
+			? fmin(first_fetch_limit, page_rows) : page_rows;
+
+		index_first_batch_frac = table_first_batch_frac =
+			fmin(first_rows / num_index_tuples_matched, 1.0);
+	}
+
+	/* Add cost of first seek to startup cost */
+	startup_cost += index_per_seek_cost;
+	yb_charge_startup_cost_by_first_batch((num_seeks - 1) *
+										  index_per_seek_cost,
+										  index_first_batch_frac,
+										  &startup_cost, &run_cost);
+	yb_charge_startup_cost_by_first_batch(num_nexts * per_next_cost,
+										  index_first_batch_frac,
+										  &startup_cost, &run_cost);
+	yb_charge_startup_cost_by_first_batch(num_prevs * per_prev_cost,
+										  index_first_batch_frac,
+										  &startup_cost, &run_cost);
+
+	/* Estimate the cost of evaulating the remote index filters. */
+	if (list_length(index_pushed_down_filters) > 0)
+	{
+		yb_add_remote_filter_cost(root, index_pushed_down_filters,
+								  num_index_tuples_examined,
+								  index_first_batch_frac,
+								  &startup_cost, &run_cost);
+	}
+
+	/*
+	 * The BitmapIndexScan costs dirverges from here as it returns ybctids to
+	 * pggate regardless of colocation whether PK or not.
+	 */
+	Cardinality	bmscan_num_seeks = num_seeks;
+	Cardinality	bmscan_num_nexts = num_nexts;
+	Cardinality	bmscan_num_prevs = num_prevs;
+	Cost		bmscan_total_cost = startup_cost + run_cost;
+
 	/*
 	 * Disk fetch cost.
 	 *
@@ -8375,8 +10558,8 @@ yb_cost_index(IndexPath *path, PlannerInfo *root, double loop_count,
 	 *    need to be fetched once and remain in cache. We should reconsider this
 	 *    in future.
 	 */
-	index_tuple_width = yb_get_index_tuple_width(index, baserel_oid,
-												 is_primary_index);
+	Cost		index_sst_read_cost = 0;
+	Cost		table_sst_read_cost = 0;
 
 	if (!is_primary_index)
 	{
@@ -8385,22 +10568,63 @@ yb_cost_index(IndexPath *path, PlannerInfo *root, double loop_count,
 			ceil(adjusted_index_tuples * index_tuple_width /
 				 YB_DEFAULT_DOCDB_BLOCK_SIZE);
 		index_pages_fetched = clamp_row_est(index_selectivity * index_total_pages);
+		if (is_distinct_scan)
+		{
+			/*
+			 * While the skips are nexts the scan reads the blocks the plain scan
+			 * reads; once they seek it touches one block per group it visits,
+			 * at most the blocks in range.
+			 */
+			Cardinality	range_pages =
+				clamp_row_est(index_conditions_selectivity * index_total_pages);
+
+			index_pages_fetched =
+				clamp_row_est(distinct_seek_forward_frac * index_pages_fetched +
+							  (1.0 - distinct_seek_forward_frac) *
+							  fmin(range_pages, distinct_groups));
+		}
 		index_random_pages_fetched =
-			ceil(num_seeks / (num_seeks + num_nexts_prevs)) * index_pages_fetched;
+			ceil(num_seeks / (num_seeks + num_nexts + num_prevs)) *
+			index_pages_fetched;
 		index_sequential_pages_fetched =
 			index_pages_fetched - index_random_pages_fetched;
 
-		run_cost += index_random_pages_fetched * yb_random_block_cost;
-		run_cost += index_sequential_pages_fetched * yb_seq_block_cost;
+		index_sst_read_cost = index_random_pages_fetched * yb_random_block_cost;
+		index_sst_read_cost += index_sequential_pages_fetched * yb_seq_block_cost;
+
+		startup_cost += yb_random_block_cost;
+		yb_charge_startup_cost_by_first_batch(index_sst_read_cost -
+											  yb_random_block_cost,
+											  index_first_batch_frac,
+											  &startup_cost, &run_cost);
 	}
 	if (!index_only || is_primary_index)
 	{
 		/* Compute the cost of fetching the base table from disk to memory */
-		baserel_tuple_width =
-			yb_get_relation_data_width(baserel, baserel_oid);
+		baserel_tuple_width = yb_get_relation_data_width(baserel, baserel_oid);
 		Cardinality	num_docdb_blocks_fetched = ceil(num_index_tuples_matched *
 													baserel_tuple_width /
 													YB_DEFAULT_DOCDB_BLOCK_SIZE);
+
+		if (is_distinct_scan && is_primary_index)
+		{
+			/*
+			 * While the skips are nexts the PK distinct scan reads the blocks
+			 * the plain scan reads; once they seek it touches one block per
+			 * group it visits, at most the blocks in range.  A secondary index
+			 * distinct scan fetches its result groups' rows by ybctid, so the
+			 * count above holds for it.
+			 */
+			Cardinality	range_blocks = ceil(index_conditions_selectivity *
+											adjusted_index_tuples *
+											baserel_tuple_width /
+											YB_DEFAULT_DOCDB_BLOCK_SIZE);
+
+			num_docdb_blocks_fetched =
+				ceil(distinct_seek_forward_frac * num_docdb_blocks_fetched +
+					 (1.0 - distinct_seek_forward_frac) *
+					 fmin(range_blocks, distinct_groups));
+		}
 
 		/*
 		 * If this is a primary index scan, pages from the disk will likely be
@@ -8408,208 +10632,82 @@ yb_cost_index(IndexPath *path, PlannerInfo *root, double loop_count,
 		 * If this is a secondary index scan, we assume that the pages are
 		 * fetched in random order.
 		 */
-		if (is_primary_index)
-			run_cost += num_docdb_blocks_fetched * yb_seq_block_cost;
-		else
-			run_cost += num_docdb_blocks_fetched * yb_random_block_cost;
+		Cost		per_block_cost = (is_primary_index ? yb_seq_block_cost :
+									  yb_random_block_cost);
+
+		table_sst_read_cost = num_docdb_blocks_fetched * per_block_cost;
+
+		startup_cost += per_block_cost;
+		yb_charge_startup_cost_by_first_batch(table_sst_read_cost -
+											  per_block_cost,
+											  table_first_batch_frac,
+											  &startup_cost, &run_cost);
 	}
 
-	int32		index_ybctid_width = yb_get_ybctid_width(baserel_oid, baserel,
-														 index, false);
-
-	{
-		/*
-		 * If this path is used in a BitmapIndexScan, ybctids from multiple
-		 * indexes will be fetched.  The results will be combined and tuples
-		 * in the result set will be fetched from the base table by the
-		 * YbBitmapTableScan.  Here we have to estimate the cost of fetching
-		 * ybctids for this index, and cache it in path->indextotalcost for
-		 * use in bitmap scan planning.
-		 */
-		Cost		index_ybctid_transfer_cost = yb_compute_result_transfer_cost(num_index_tuples_matched,
-																				 index_ybctid_width,
-																				 index_roundtrip_cost,
-																				 index_transfer_cost);
-
-		Cardinality	index_ybctid_num_result_pages = yb_get_num_result_pages(num_index_tuples_matched,
-																			index_ybctid_width);
-
-		/* Add seeks and nexts for result pages */
-		Cardinality	index_ybctid_num_paging_seeks = index_ybctid_num_result_pages - 1;
-		Cost		index_ybctid_paging_seek_next_costs = (index_ybctid_num_paging_seeks *
-														   index_per_seek_cost);
-
-		num_bmscan_seeks = num_seeks + index_ybctid_num_paging_seeks;
-		num_bmscan_nexts_prevs = num_nexts_prevs;
-		path->indextotalcost =
-			index_roundtrip_cost + startup_cost + run_cost +
-			index_ybctid_transfer_cost + index_ybctid_paging_seek_next_costs;
-		path->indexselectivity = index_selectivity;
-		path->ybctid_width = index_ybctid_width;
-		path->yb_plan_info.estimated_num_bmscan_result_pages = index_ybctid_num_result_pages;
-		path->yb_plan_info.estimated_num_bmscan_nexts_prevs = num_bmscan_nexts_prevs;
-		path->yb_plan_info.estimated_num_bmscan_seeks = num_bmscan_seeks;
-	}
-
-	docdb_result_width = yb_get_docdb_result_width(&path->path, root,
-												   true,	/* is_index_path */
-												   is_primary_index,
-												   index_only,
-												   index_conditions,
-												   local_clauses,
-												   baserel, baserel_oid);
-	path->yb_plan_info.estimated_docdb_result_width = docdb_result_width;
-
-	Cardinality	index_result_num_pages = 0;
+	if (is_primary_index)
+		bmscan_total_cost += table_sst_read_cost;
+	else
+		bmscan_total_cost += index_sst_read_cost;
 
 	/*
-	 * Compute the cost of transferring results over network from DocDB to
-	 * pggate.
+	 * Add the cost of transferring the index access results over the network
+	 * from DocDB to pggate.  Nothing to add at this step for a colocated
+	 * non-PK, non-index-only path: its results ride the base-table fetch.
 	 */
-	if (is_primary_index || (!is_primary_index && !baserel_is_colocated) || index_only)
+	if (is_primary_index || index_only || !baserel_is_colocated)
 	{
-		/*
-		 * Cost of a round trip fetching results from the index.
-		 *
-		 * Primary index is same as the base table in YB. We only need a single
-		 * network round trip to fetch results from primary index, so we handle
-		 * that case here.
-		 *
-		 * In case of secondary index scan, we first need to lookup the
-		 * secondary index and fetch base table ybctids to pggate. In a second
-		 * network round trip, we fetch the results from the base table. We
-		 * estimate the cost of the first round trip here. The first round
-		 * trip is not needed if the basetable is colocated, in this case
-		 * we only have one network roundtrip, this case is handled later.
-		 *
-		 * In case of an index only scan of a secondary index, we only have one
-		 * round trip from the index. This case is handled here too.
-		 */
-
-		int			index_result_width;
-
-		if (is_primary_index || index_only)
-		{
-			/*
-			 * In case of primary index scan or index only scan, we get the
-			 * result of the query from the index directly.
-			 */
-			index_result_width = docdb_result_width;
-		}
-		else
-		{
-			/*
-			 * In case of secondady index only, we get the ybctid of the base
-			 * table from the index.
-			 */
-			index_result_width = index_ybctid_width;
-		}
-
-		Cost		baserel_ybctid_transfer_cost;
-
-		if (path->path.parallel_workers > 0)
-		{
-			index_result_num_pages = ceil(num_index_tuples_matched *
-										  index_result_width /
-										  yb_parallel_range_size);
-			baserel_ybctid_transfer_cost =
-				yb_data_transfer_cost(index_result_num_pages,
-									  num_index_tuples_matched *
-									  index_result_width,
-									  index_roundtrip_cost,
-									  index_transfer_cost);
-		}
-		else
-		{
-			index_result_num_pages =
-				yb_get_num_result_pages(num_index_tuples_matched,
-										index_result_width);
-			baserel_ybctid_transfer_cost =
-				yb_compute_result_transfer_cost(num_index_tuples_matched,
-												index_result_width,
-												index_roundtrip_cost,
-												index_transfer_cost);
-		}
-
-		num_seeks += index_result_num_pages;
-		run_cost += index_result_num_pages * index_per_seek_cost;
+		/* Network roundtrip cost is added to startup cost */
+		startup_cost += index_roundtrip_cost;
+		run_cost += (index_result_num_pages - 1) * index_roundtrip_cost;
+		yb_charge_startup_cost_by_first_batch(index_result_transfer_cost -
+											  index_result_num_pages *
+											  index_roundtrip_cost,
+											  index_first_batch_frac,
+											  &startup_cost, &run_cost);
 
 		/*
-		 * Cost of bringing first page of baserel ybctids from index to pggate
-		 * is added to startup_cost. Cost for remaining pages is added to
-		 * run_cost.
+		 * Seeks for pages beyond the first; clamp the surplus at zero so a
+		 * fractional per-executor page count (< 1) credits no negative seeks.
 		 */
-		startup_cost +=
-			(baserel_ybctid_transfer_cost / index_result_num_pages);
-		run_cost += ((baserel_ybctid_transfer_cost *
-					  (1 - 1 / index_result_num_pages)));
+		Cardinality	extra_index_pages = fmax(0.0, index_result_num_pages - 1);
+
+		num_seeks += extra_index_pages;
+		run_cost += extra_index_pages * index_per_seek_cost;
 	}
 
-	Cardinality	num_baserel_result_pages = 0;
+	/* ybctid transfer cost for bitmap scan */
+	bmscan_total_cost += ybctid_transfer_cost * ybctid_num_pages;
 
+	/* pagination cost (clamp the beyond-first-page surplus at zero) */
+	Cardinality	extra_bmscan_pages = fmax(0.0, ybctid_num_pages - 1);
+
+	bmscan_num_seeks += extra_bmscan_pages;
+	bmscan_total_cost += extra_bmscan_pages * index_per_seek_cost;
+
+	path->indextotalcost = bmscan_total_cost;
+	path->indexselectivity = yb_bitmap_index_selectivity(path,
+														 root,
+														 qpquals,
+														 baserel_oid,
+														 index_conditions);
+
+	/* base table access costs if this is a non-pk IndexScan path */
 	if (!is_primary_index && !index_only)
 	{
-		/*
-		 * We need to lookup the base table only in case this is a
-		 * secondary index scan.
-		 */
-
-		Cost		baserel_roundtrip_cost;
-		Cost		baserel_transfer_cost;
-
 		Relation	base_rel = RelationIdGetRelation(baserel_oid);
 		Oid			baserel_tablespace_id = base_rel->rd_rel->reltablespace;
 
 		RelationClose(base_rel);
 
-		yb_get_roundtrip_transfer_costs(baserel_tablespace_id,
-										&baserel_roundtrip_cost,
-										&baserel_transfer_cost);
-
-		/* Add cost of fetching result from base table */
-		startup_cost += baserel_roundtrip_cost;
-		if (path->path.parallel_workers > 0)
-		{
-			num_baserel_result_pages = ceil(num_baserel_result_rows *
-											docdb_result_width /
-											yb_parallel_range_size);
-
-			run_cost +=
-				yb_data_transfer_cost(num_baserel_result_pages,
-									  num_baserel_result_rows *
-									  docdb_result_width,
-									  baserel_roundtrip_cost,
-									  baserel_transfer_cost);
-		}
-		else
-		{
-			num_baserel_result_pages =
-				yb_get_num_result_pages(num_baserel_result_rows,
-										docdb_result_width);
-			run_cost += yb_compute_result_transfer_cost(num_baserel_result_rows,
-														docdb_result_width,
-														baserel_roundtrip_cost,
-														baserel_transfer_cost);
-		}
-
-		num_seeks += num_baserel_result_pages;
-		run_cost += num_baserel_result_pages * baserel_per_seek_cost;
-	}
-
-	rte = planner_rt_fetch(baserel->relid, root);
-	Assert(rte->rtekind == RTE_RELATION);
-	baserel_oid = rte->relid;
-
-	/*
-	 * Estimate the cost of seeks and nexts needed to fetch the rows from the
-	 * base table in case of a secondary index scan.
-	 */
-	if (!is_primary_index && !index_only)
-	{
-		num_seeks += num_index_tuples_matched;
-		num_nexts_prevs += num_index_tuples_matched;
-		run_cost += (baserel_per_seek_cost * num_index_tuples_matched);
-		run_cost += (per_next_cost * num_index_tuples_matched);
+		yb_add_base_table_fetch_cost(num_index_tuples_matched,
+									 num_baserel_result_rows,
+									 docdb_result_width,
+									 num_baserel_result_pages,
+									 baserel_per_seek_cost, per_next_cost,
+									 baserel_tablespace_id,
+									 table_first_batch_frac,
+									 &num_seeks, &num_nexts,
+									 &startup_cost, &run_cost);
 
 		/*
 		 * Estimate the cost of executing the base_table_pushed_down_filters on
@@ -8617,20 +10715,25 @@ yb_cost_index(IndexPath *path, PlannerInfo *root, double loop_count,
 		 */
 		if (list_length(base_table_pushed_down_filters) > 0)
 		{
-			cost_qual_eval(&qual_cost, base_table_pushed_down_filters, root);
-			Cost		per_tuple_qual_cost = (qual_cost.per_tuple +
-											   (yb_docdb_remote_filter_overhead_cycles *
-												cpu_operator_cost));
-
-			startup_cost += qual_cost.startup;
-			run_cost += per_tuple_qual_cost * num_index_tuples_matched;
+			yb_add_remote_filter_cost(root, base_table_pushed_down_filters,
+									  num_index_tuples_matched,
+									  table_first_batch_frac,
+									  &startup_cost, &run_cost);
 		}
 	}
 
-	path->yb_plan_info.estimated_num_nexts_prevs = num_nexts_prevs;
+	path->yb_plan_info.estimated_ybctid_width = ybctid_width;
+	path->yb_plan_info.estimated_docdb_result_width = docdb_result_width;
 	path->yb_plan_info.estimated_num_seeks = num_seeks;
+	path->yb_plan_info.estimated_num_nexts = num_nexts;
+	path->yb_plan_info.estimated_num_prevs = num_prevs;
 	path->yb_plan_info.estimated_num_table_result_pages = num_baserel_result_pages;
 	path->yb_plan_info.estimated_num_index_result_pages = index_result_num_pages;
+	path->yb_plan_info.estimated_num_bmscan_seeks = bmscan_num_seeks;
+	path->yb_plan_info.estimated_num_bmscan_nexts = bmscan_num_nexts;
+	path->yb_plan_info.estimated_num_bmscan_prevs = bmscan_num_prevs;
+	path->yb_plan_info.estimated_num_bmscan_result_pages = ybctid_num_pages;
+	path->yb_plan_info.first_fetch_limit = first_fetch_limit;
 
 	/* Local filter costs */
 	cost_qual_eval(&qual_cost, local_clauses, root);
@@ -8642,26 +10745,68 @@ yb_cost_index(IndexPath *path, PlannerInfo *root, double loop_count,
 	run_cost += path->path.pathtarget->cost.per_tuple * path->path.rows;
 
 	/* we don't need to check enable_index_onlyscan; indxpath.c does that */
-	if (!enable_indexscan)
+	if (!enable_indexscan || ybShouldPenalizeMergeOption(path))
 		startup_cost += disable_cost;
 
-	/* TODO(#29078): cost this better. */
-	if (path->yb_index_path_info.merge_scan_saop_cols)
+	if (path->yb_index_path_info.merge_scan_info)
 	{
 		/*
-		 * We need merge index scans to cost higher than plain index scans to
-		 * avoid doing merge scan where it doesn't give any gains for upper
-		 * nodes.  Make them cost twice of STD_FUZZ_FACTOR higher, where
-		 * STD_FUZZ_FACTOR = 1.01.
+		 * The merge's own work: per row passed up, a constant overhead plus
+		 * one heap step to pick the next row from the streams, about
+		 * log2(streams) comparisons, on top of the index scan's cost.  A
+		 * merge scan must never beat the same index scan without the merge:
+		 * it wins a slot only where an upper node uses its order.  The floor
+		 * keeps it at least 2 % above that scan where the term is smaller,
+		 * outside add_path's fuzz, so the plain path survives and stays the
+		 * cheapest.  Part of the floor goes on startup_cost: a join or Limit
+		 * over the two scans can be within the fuzz on total cost, and
+		 * add_path then falls back to startup_cost before pathkeys.
 		 */
-		startup_cost *= 1.02;
-		run_cost *= 1.02;
+		int			num_streams =
+			yb_merge_scan_num_streams(path->yb_index_path_info.merge_scan_info->stream_cols);
+		Cardinality merge_rows;
+		Cost		merge_cost;
+		Cost		plain_startup_cost = startup_cost;
+		Cost		plain_total_cost = startup_cost + run_cost;
+
+		/*
+		 * A secondary index with its own read request merges the index
+		 * streams and then fetches base rows by ybctid in merged order, so
+		 * every matched index tuple goes through the heap before the
+		 * base-table filters apply.  A primary key, an index-only scan or an
+		 * embedded secondary index merges the base-table result instead.  As
+		 * elsewhere in this function, a colocated base relation stands in for
+		 * the embedded case.
+		 *
+		 * The planned stream count can be 0 or 1 (an empty or single-element
+		 * IN list, see #36359), and the heap still runs once per row, so
+		 * charge at least one comparison.
+		 */
+		merge_rows = (is_primary_index || index_only || baserel_is_colocated) ?
+			num_baserel_result_rows : num_index_tuples_matched;
+		merge_cost = cpu_operator_cost * merge_rows *
+			(yb_merge_scan_row_cost_factor +
+			 yb_merge_scan_stream_cost_factor * log2(Max(num_streams, 2)));
+		startup_cost = plain_startup_cost * 1.02;
+		run_cost += Max(merge_cost, 0.02 * plain_total_cost) -
+			0.02 * plain_startup_cost;
+	}
+
+	/*
+	 * A fractional parallel per-executor page count (< 1) credits negative
+	 * per-page terms to run_cost.  If the first response's share moved to
+	 * startup_cost leaves run_cost below zero, fold the deficit back so that
+	 * startup_cost never exceeds total_cost.
+	 */
+	if (run_cost < 0.0)
+	{
+		startup_cost += run_cost;
+		run_cost = 0.0;
 	}
 
 	path->path.startup_cost = startup_cost;
 	path->path.total_cost = startup_cost + run_cost;
 }
-
 
 /*
  * yb_get_bitmap_index_quals
@@ -8770,7 +10915,6 @@ yb_get_bitmap_index_quals(PlannerInfo *root, Path *bitmapqual,
 	}
 }
 
-
 /*
  * yb_cost_bitmap_table_scan
  *	  Determines and returns the cost of scanning a relation using a YB bitmap
@@ -8795,9 +10939,7 @@ yb_cost_bitmap_table_scan(Path *path, PlannerInfo *root, RelOptInfo *baserel,
 	Selectivity indexSelectivity;
 	Cost		indexTotalCost;
 	int32		tuple_width = 0;
-	Oid			reloid = planner_rt_fetch(baserel->relid, root)->relid;
-	Cardinality	num_blocks;
-	int			max_nexts_to_avoid_seek = 2;
+	Oid			baserel_oid = planner_rt_fetch(baserel->relid, root)->relid;
 
 	/* TODO: Plug here the actual number of key-value pairs per tuple */
 	int			num_key_value_pairs_per_tuple = YB_DEFAULT_NUM_KEY_VALUE_PAIRS_PER_TUPLE;
@@ -8807,20 +10949,18 @@ yb_cost_bitmap_table_scan(Path *path, PlannerInfo *root, RelOptInfo *baserel,
 	Cost		per_merge_cost = 0.0;
 	Cost		per_seek_cost = 0.0;
 	Cost		per_next_cost = 0.0;
+	double		first_batch_frac;
 	List	   *local_clauses = NIL;
 	List	   *non_index_clauses = NIL;
-	Cardinality	num_nexts;
-	Cardinality	num_seeks;
 	int			docdb_result_width;
 	Cardinality	tuples_fetched;
-	Cardinality	tuples_scanned;
+	Cardinality	pages_fetched;
+	Cardinality	result_tuples;
 	QualCost	qual_cost;
 	List	   *indexquals;
 	ListCell   *l;
 	Cardinality	adjusted_baserel_tuples = baserel->tuples;
-	Cost		baserel_roundtrip_cost;
-	Cost		baserel_transfer_cost;
-	Relation	base_rel = RelationIdGetRelation(reloid);
+	Relation	base_rel = RelationIdGetRelation(baserel_oid);
 	Oid			baserel_tablespace_id = base_rel->rd_rel->reltablespace;
 
 	RelationClose(base_rel);
@@ -8853,7 +10993,7 @@ yb_cost_bitmap_table_scan(Path *path, PlannerInfo *root, RelOptInfo *baserel,
 
 	/* DocDB costs */
 	/* Compute tuple width */
-	tuple_width = yb_get_relation_data_width(baserel, reloid);
+	tuple_width = yb_get_relation_data_width(baserel, baserel_oid);
 
 	/*
 	 * Fetch total cost of obtaining the bitmap, as well as its total
@@ -8862,7 +11002,7 @@ yb_cost_bitmap_table_scan(Path *path, PlannerInfo *root, RelOptInfo *baserel,
 	yb_cost_bitmap_tree_node(bitmapqual, &indexTotalCost, &indexSelectivity, NULL);
 	startup_cost += indexTotalCost;
 
-	/* we fall back to a sequential scan if we exceed work_mem */
+	/* add seqscan cost for the fall-back scenario when we exceed work_mem */
 	if (indexTotalCost > bitmap_exceeded_work_mem_disable_cost)
 	{
 		yb_cost_seqscan(path, root, baserel, param_info);
@@ -8896,44 +11036,59 @@ yb_cost_bitmap_table_scan(Path *path, PlannerInfo *root, RelOptInfo *baserel,
 	}
 
 	/* Determine remote and local quals */
-	List	   *local_quals = NIL;
-	List	   *rel_remote_quals = NIL;
-	List	   *rel_colrefs = NIL;
+	List	   *remote_table_quals = NIL;
+	List	   *table_colrefs = NIL;
 
-	yb_extract_pushdown_clauses(non_index_clauses,
-								NULL,	/* index_info */
-								false,	/* bitmapindex */
-								&local_quals,
-								&rel_remote_quals,
-								&rel_colrefs,
-								NULL,	/* idx_remote_quals */
-								NULL,	/* idx_colrefs */
-								planner_rt_fetch(baserel->relid, root)->relid,
-								NULL);
+	yb_extract_pushdown_restrictinfos(non_index_clauses,
+									  NULL, /* index_info */
+									  false,	/* bitmapindex */
+									  &local_clauses,
+									  &remote_table_quals,
+									  &table_colrefs,
+									  NULL, /* idx_remote_quals */
+									  NULL, /* idx_colrefs */
+									  baserel_oid,
+									  NULL);
 
-	tuples_scanned = clamp_row_est(adjusted_baserel_tuples *
-								   clauselist_selectivity(root, indexquals,
-														  baserel->relid,
-														  JOIN_INNER, NULL));
+	/*
+	 * The scan fetches the tuples that the bitmap holds.  For a bitmap of one
+	 * index, their number follows the selectivity of the Bitmap Index Scan,
+	 * as in compute_bitmap_pages(): that selectivity is estimated from
+	 * RestrictInfos, so extended statistics apply to it.  A BitmapAnd
+	 * multiplies and a BitmapOr adds the selectivities of its inputs, which
+	 * ignores how the quals of the inputs overlap, so the quals of such a
+	 * bitmap are estimated together.
+	 */
+	if (IsA(bitmapqual, IndexPath))
+		tuples_fetched = clamp_row_est(adjusted_baserel_tuples *
+									   indexSelectivity);
+	else
+		tuples_fetched =
+			clamp_row_est(adjusted_baserel_tuples *
+						  clauselist_selectivity(root, indexquals,
+												 baserel->relid, JOIN_INNER,
+												 NULL));
 
-	cost_qual_eval(&qual_cost, rel_remote_quals, root);
-	startup_cost += qual_cost.startup;
-	run_cost +=
-		(qual_cost.per_tuple + list_length(rel_remote_quals) *
-		 yb_docdb_remote_filter_overhead_cycles *
-		 cpu_operator_cost) *
-		tuples_scanned;
+	/*
+	 * DocDB returns the rows of the path before the local filters.  The
+	 * path's row estimate comes from the RestrictInfos of all the scan's
+	 * clauses, including a parameterized scan's join clauses, so extended
+	 * statistics apply to it.  They do not apply to the bare expressions
+	 * that yb_get_bitmap_index_quals() returns.
+	 */
+	result_tuples = path->rows;
+	if (local_clauses != NIL)
+	{
+		Selectivity local_selectivity =
+			clauselist_selectivity(root, local_clauses, baserel->relid,
+								   JOIN_INNER, NULL);
 
-	tuples_fetched =
-		clamp_row_est(adjusted_baserel_tuples *
-					  clauselist_selectivity(root,
-											 list_union(indexquals,
-														rel_remote_quals),
-											 baserel->relid, JOIN_INNER, NULL));
+		result_tuples = (local_selectivity > 0.0) ?
+			clamp_row_est(path->rows / local_selectivity) : tuples_fetched;
+	}
+	result_tuples = Min(result_tuples, tuples_fetched);
 
-	/* Block fetch cost from disk */
-	num_blocks = ceil(tuples_scanned * tuple_width / YB_DEFAULT_DOCDB_BLOCK_SIZE);
-	run_cost += yb_random_block_cost * num_blocks;
+	pages_fetched = ceil(tuples_fetched * tuple_width / YB_DEFAULT_DOCDB_BLOCK_SIZE);
 
 	/* DocDB costs for merging key-value pairs to form tuples */
 	per_merge_cost = (num_key_value_pairs_per_tuple *
@@ -8941,9 +11096,9 @@ yb_cost_bitmap_table_scan(Path *path, PlannerInfo *root, RelOptInfo *baserel,
 					  cpu_operator_cost);
 
 	/* Seek to first key cost */
-	if (tuples_scanned > 0)
+	if (tuples_fetched > 0)
 	{
-		per_seek_cost = (yb_get_lsm_seek_cost(tuples_scanned,
+		per_seek_cost = (yb_get_lsm_seek_cost(baserel->tuples,
 											  num_key_value_pairs_per_tuple,
 											  num_sst_files) +
 						 per_merge_cost);
@@ -8953,22 +11108,70 @@ yb_cost_bitmap_table_scan(Path *path, PlannerInfo *root, RelOptInfo *baserel,
 	per_next_cost = ((yb_docdb_next_cpu_cycles * cpu_operator_cost) +
 					 per_merge_cost);
 
-	/* tlist eval costs are paid per output row, not per tuple scanned */
-	startup_cost += path->pathtarget->cost.startup;
-	run_cost += path->pathtarget->cost.per_tuple * path->rows;
-
 	docdb_result_width = yb_get_docdb_result_width(path, root,
 												   false,	/* is_index_path */
 												   false,	/* is_primary_index */
 												   false,	/* is_index_only */
 												   NIL, /* index_conditions */
 												   local_clauses,
-												   baserel, reloid);
+												   baserel, baserel_oid);
+
+	Cardinality	num_seeks = 0;
+	Cardinality	num_nexts = 0;
+	Cardinality	result_pages =
+		yb_base_table_result_pages(path,
+								   tuples_fetched,
+								   result_tuples,
+								   docdb_result_width,
+								   0,	/* precomputed_result_pages */
+								   0,	/* max_result_pages */
+								   0.0,	/* ybctid_batches_floor */
+								   true);	/* fetch_via_ybctid_batches */
+
+	/*
+	 * Charge the first response batch of the ybctid-driven table fetch to
+	 * startup_cost; the index phase (indexTotalCost) is there already.
+	 * Leaving it in run_cost lets a bitmap path win fuzzy total-cost ties
+	 * against an Index Scan on startup order, inverting their real
+	 * first-row latencies.
+	 * TODO(#23566): model the bitmap table scan LIMIT push down once #21155
+	 * implements it.
+	 */
+	first_batch_frac = 1.0 / fmax(result_pages, 1.0);
+
+	/* Block fetch cost from disk */
+	startup_cost += yb_random_block_cost;
+	yb_charge_startup_cost_by_first_batch((pages_fetched - 1) *
+										  yb_random_block_cost,
+										  first_batch_frac,
+										  &startup_cost, &run_cost);
+
+	yb_add_base_table_fetch_cost(tuples_fetched,
+								 result_tuples,
+								 docdb_result_width,
+								 result_pages,
+								 per_seek_cost,
+								 per_next_cost,
+								 baserel_tablespace_id,
+								 first_batch_frac,
+								 &num_seeks,
+								 &num_nexts,
+								 &startup_cost,
+								 &run_cost);
+
+	yb_add_remote_filter_cost(root, remote_table_quals,
+							  tuples_fetched, first_batch_frac,
+							  &startup_cost, &run_cost);
+
 	path->yb_plan_info.estimated_docdb_result_width = docdb_result_width;
-
-	num_seeks = tuples_scanned;
-	num_nexts = (max_nexts_to_avoid_seek + 1) * tuples_scanned;
-
+	path->yb_plan_info.estimated_num_seeks = num_seeks;
+	path->yb_plan_info.estimated_num_nexts = num_nexts;
+	path->yb_plan_info.estimated_num_prevs = 0;
+	path->yb_plan_info.estimated_num_table_result_pages = result_pages;
+	path->yb_plan_info.estimated_num_bmscan_seeks = 0;
+	path->yb_plan_info.estimated_num_bmscan_nexts = 0;
+	path->yb_plan_info.estimated_num_bmscan_prevs = 0;
+	path->yb_plan_info.first_fetch_limit = 0;
 	/*
 	 * Initialize to -1 to indicate the values are not set.
 	 *
@@ -8976,39 +11179,487 @@ yb_cost_bitmap_table_scan(Path *path, PlannerInfo *root, RelOptInfo *baserel,
 	 * bitmap scans and check to see if we still need to set these
 	 * valuess to -1.
 	 */
-	path->yb_plan_info.estimated_num_table_result_pages = -1;
 	path->yb_plan_info.estimated_num_index_result_pages = -1;
 	path->yb_plan_info.estimated_num_bmscan_result_pages = -1;
-
-	run_cost += (num_seeks * per_seek_cost) + (num_nexts * per_next_cost);
-
-	yb_get_roundtrip_transfer_costs(baserel_tablespace_id,
-									&baserel_roundtrip_cost,
-									&baserel_transfer_cost);
-
-	/* Network roundtrip cost is added to startup cost */
-	startup_cost += baserel_roundtrip_cost;
-
-	if (path->parallel_workers > 0)
-		run_cost += yb_data_transfer_cost(tuples_fetched,
-										  tuples_fetched * docdb_result_width,
-										  baserel_roundtrip_cost,
-										  baserel_transfer_cost);
-	else
-		run_cost += yb_compute_result_transfer_cost(tuples_fetched,
-													docdb_result_width,
-													baserel_roundtrip_cost,
-													baserel_transfer_cost);
 
 	/* Local filter costs */
 	cost_qual_eval(&qual_cost, local_clauses, root);
 	startup_cost += qual_cost.startup;
-	run_cost += qual_cost.per_tuple * tuples_fetched;
+	run_cost += qual_cost.per_tuple * result_tuples;
+
+	/* tlist eval costs are paid per output row, not per tuple scanned */
+	startup_cost += path->pathtarget->cost.startup;
+	run_cost += path->pathtarget->cost.per_tuple * path->rows;
+
+	/*
+	 * A fractional parallel per-executor page count (< 1) credits negative
+	 * per-page terms to run_cost.  If the first response's share moved to
+	 * startup_cost leaves run_cost below zero, fold the deficit back so that
+	 * startup_cost never exceeds total_cost.
+	 */
+	if (run_cost < 0.0)
+	{
+		startup_cost += run_cost;
+		run_cost = 0.0;
+	}
 
 	path->startup_cost = startup_cost;
 	path->total_cost = startup_cost + run_cost;
-	path->yb_plan_info.estimated_num_nexts_prevs = num_nexts;
-	path->yb_plan_info.estimated_num_seeks = num_seeks;
-	path->yb_plan_info.estimated_num_bmscan_nexts_prevs = 0;
-	path->yb_plan_info.estimated_num_bmscan_seeks = 0;
+}
+
+/*
+ * yb_bnl_outer_skip_rows
+ *	  Estimate the number of leading OUTER rows a Batched Nested Loop pulls
+ *	  before it reaches the first outer key that matches anything in the inner,
+ *	  when the outer is sorted on the join key.
+ *
+ * A BNL PROBES the inner by key (a parameterized "key = ANY(batch)" scan), so
+ * the inner is never walked or skipped the way a merge-join inner is -- inner
+ * sortedness is irrelevant.  The inner mismatch manifests entirely as the
+ * outer skipping: low-key (or high-key, for a DESC scan) leading outer batches
+ * probe the inner and return nothing until the outer reaches the inner's
+ * matching range.  That leading prefix is this function's estimate.
+ *
+ * We require only that the OUTER is sorted on a join key: take the leading
+ * outer pathkey and find a mergejoinable join clause whose equivalence class
+ * matches it (no inner pathkey is needed).  Both sides' statistics are used,
+ * in different roles: the INNER supplies a single boundary value, its first
+ * join key in the outer's sort order, and the OUTER's own statistics estimate
+ * the fraction of outer rows that sort before that boundary.  This is the
+ * outer half of what initial_cost_mergejoin derives, and
+ * yb_bnl_outer_skip_selectivity seeds it as mergejoinscansel does and adjusts
+ * it with yb_adjust_scansel_for_restrictions: the outer's own range bounds
+ * remove leading mismatches the full column counts (e.g. "outer.k >= c" with
+ * c >= min(inner.k) has NO leading mismatch, yet the full-column fraction is
+ * large), and the inner's bound on the side where its keys start moves its
+ * first key, since the inner's restrictions apply on every probe.
+ *
+ * Returns 0 (the conservative fallback merge join also uses) when the outer is
+ * unsorted, no mergejoinable join clause matches the leading pathkey, or the
+ * statistics the estimate needs are unavailable.
+ */
+static double
+yb_bnl_outer_skip_rows(PlannerInfo *root, Path *outer_path,
+					   JoinType jointype, List *joinrestrictinfo)
+{
+	double		outer_path_rows = outer_path->rows;
+	PathKey    *opathkey;
+	EquivalenceClass *opeclass;
+	ListCell   *lc;
+
+	if (outer_path->pathkeys == NIL || outer_path_rows <= 0)
+		return 0.0;
+
+	/* An outer-side (LEFT/ANTI) join must scan the whole outer: no skip. */
+	if (jointype == JOIN_LEFT || jointype == JOIN_ANTI)
+		return 0.0;
+
+	opathkey = (PathKey *) linitial(outer_path->pathkeys);
+	opeclass = opathkey->pk_eclass;
+
+	foreach(lc, joinrestrictinfo)
+	{
+		RestrictInfo *rinfo = (RestrictInfo *) lfirst(lc);
+		double		outerstartsel;
+
+		if (rinfo->mergeopfamilies == NIL)
+			continue;
+
+		update_mergeclause_eclasses(root, rinfo);
+
+		/*
+		 * The clause must reference the outer leading pathkey's equivalence
+		 * class on one of its sides; the inner side then supplies the
+		 * boundary key for the leading-mismatch fraction.
+		 */
+		if (rinfo->left_ec != opeclass && rinfo->right_ec != opeclass)
+			continue;
+
+		/*
+		 * Fraction of the filtered outer that sorts before the inner's first
+		 * matching key.  Negative means the needed stats were unavailable:
+		 * fall back to the conservative no-skip estimate.
+		 */
+		outerstartsel =
+			yb_bnl_outer_skip_selectivity(root, (Node *) rinfo->clause,
+										  opathkey->pk_opfamily,
+										  opathkey->pk_strategy,
+										  outer_path->parent->relids);
+		if (outerstartsel < 0.0)
+			return 0.0;
+
+		return rint(outer_path_rows * outerstartsel);
+	}
+	return 0.0;
+}
+
+/*
+ * yb_init_bnl_workspace
+ *	  Populate the BNL-specific fields of `workspace`, ahead of
+ *	  initial_cost_nestloop's startup adjustment.  yb_first_batch_size is
+ *	  also copied onto the NestPath, so createplan.c derives the executor's
+ *	  first-batch factor from the sizing that was actually costed.  For
+ *	  non-BNL paths the fields are reset to their no-op defaults.
+ */
+void
+yb_init_bnl_workspace(JoinCostWorkspace *workspace, PlannerInfo *root,
+					  RelOptInfo *joinrel,
+					  Path *outer_path, Path *inner_path, List *pathkeys,
+					  JoinType jointype, JoinPathExtraData *extra)
+{
+	/*
+	 * The full batch size reads as "first batch not trimmed" to every
+	 * consumer, making it the safe no-op default even for non-YB rels.
+	 */
+	workspace->yb_first_batch_size = yb_bnl_batch_size;
+	workspace->yb_outer_skip_rows = 0.0;
+	workspace->yb_sorted_batches = false;
+
+	if (!IsYugaByteEnabled())
+		return;
+
+	/*
+	 * yb_is_outer_inner_batched matches the gate initial_cost_nestloop uses
+	 * to decide yb_batch_size, and is equivalent here to createplan.c's
+	 * yb_is_nestloop_batched (per the disjointness asserted in
+	 * yb_get_batched_relids).
+	 */
+	if (!yb_is_outer_inner_batched(outer_path, inner_path))
+		return;
+
+	/*
+	 * The fields are consumed only under the modern cost model: legacy BNL
+	 * costing ignores them, and createplan.c's legacy branch derives its own
+	 * first-batch factor.
+	 */
+	if (!yb_enable_base_scans_cost_model)
+		return;
+
+	/* createplan.c sorts each batch's output when the join has pathkeys. */
+	workspace->yb_sorted_batches = (pathkeys != NIL);
+
+	/*
+	 * Decide the LIMIT-driven first-batch outer-row count.  When the
+	 * optimization does not apply, leave yb_first_batch_size at the full
+	 * batch size, matching the executor falling through to a full batch.
+	 */
+	if (yb_bnl_optimize_first_batch && root->limit_tuples > 0)
+	{
+		SemiAntiJoinFactors semifactors;
+		double		output_tuple_per_outer_tuple;
+
+		compute_semi_anti_join_factors(root, joinrel,
+									   outer_path->parent, inner_path->parent,
+									   jointype, NULL, extra->restrictlist,
+									   &semifactors);
+		output_tuple_per_outer_tuple =
+			semifactors.outer_match_frac * semifactors.match_count;
+
+		if (output_tuple_per_outer_tuple > 0)
+		{
+			double		fbs = ceil(root->limit_tuples /
+								   output_tuple_per_outer_tuple);
+
+			if (fbs < 1.0)
+				fbs = 1.0;
+			if (fbs > (double) yb_bnl_batch_size)
+				fbs = (double) yb_bnl_batch_size;
+			workspace->yb_first_batch_size = (int) fbs;
+		}
+	}
+
+	/* Leading empty outer batches, when the outer is sorted on the join key. */
+	workspace->yb_outer_skip_rows =
+		yb_bnl_outer_skip_rows(root, outer_path, jointype,
+							   extra->restrictlist);
+}
+
+/*
+ * yb_first_fetch_limit
+ *	  The row bound the LIMIT clause puts on this scan's first fetch
+ *	  (LIMIT count + OFFSET), or 0 when the executor will not apply one.
+ *
+ * This is not an estimate: it is derived from the query and plan shape.  A
+ * non-constant LIMIT or OFFSET leaves root->yb_limit_tuples at -1, and no
+ * bound is modeled at all.
+ *
+ * A scan running under a Limit node has its first read request trimmed to
+ * LIMIT count + OFFSET (nodeLimit.c stores the sum in
+ * yb_exec_params.plan_limit and pg_doc_op.cc SetRequestPrefetchLimit sizes
+ * the first request from it; any later page reverts to the default fetch
+ * size, see PgsqlReadOp::PrepareNextRequest), unless one of the executor's
+ * cancellation rules applies.  Each rule clears plan_limit, and each check
+ * below mirrors one:
+ *
+ * - a Limit with a known bound (root->yb_limit_tuples) and no grouping,
+ *   aggregation, window function or set-returning function above the scan
+ *   (nodeAgg.c clears the bound; the others consume the whole input before
+ *   producing).  DISTINCT passes: a Unique over the path's own ordering
+ *   keeps the bound, but only the first request is trimmed, so the trim
+ *   counts only when the input's duplication (rows per distinct group over
+ *   the path's rows; duplicates are adjacent in sorted input) leaves the
+ *   bound's rows all distinct.  Otherwise the Unique pulls a default-sized
+ *   second page and the untrimmed costing is the closer estimate.
+ * - serial only: a parallel range is fetched whole, with the row and size
+ *   limits lifted, regardless of any LIMIT
+ *   (yb_scan_apply_next_parallel_range).
+ * - no local quals: execScan.c clears the bound when the scan has a qual to
+ *   evaluate locally.
+ * - pathkeys satisfy query_pathkeys: a Sort above the scan clears the bound
+ *   before pulling its input (nodeSort.c), so the bound reaches the scan
+ *   only when this path needs no sort.  An Incremental Sort on a presorted
+ *   prefix keeps the bound but must read past it to close its last group,
+ *   again pulling a default-sized second page, so it is treated the same
+ *   way.  A path whose uniqkeys already satisfy the DISTINCT (a distinct
+ *   index scan) gets no Sort for the DISTINCT in either scan direction, so
+ *   only the ORDER BY's sort_pathkeys have to be satisfied.
+ * - not parameterized: the inner side of a (batched) nested loop sizes its
+ *   own requests; its LIMIT interaction is the join's to model.
+ *
+ * The bound only sizes the first response's share of the row-proportional
+ * costs (yb_charge_startup_cost_by_first_batch); the scan is still
+ * costed as a full pull, matching PostgreSQL's convention that the consumer
+ * (cost_limit) prices an early stop.  Pricing the trim into total_cost here
+ * too would double-count the savings.  Leaving the later, default-sized
+ * pages in run_cost also matches the executor: only the first request
+ * carries the bound.
+ */
+static Cardinality
+yb_first_fetch_limit(PlannerInfo *root, Path *path, bool has_local_quals)
+{
+	Query	   *parse = root->parse;
+
+	if (root->yb_limit_tuples <= 0 ||
+		path->parallel_workers > 0 ||
+		has_local_quals ||
+		path->param_info != NULL)
+		return 0.0;
+
+	if (!pathkeys_contained_in(root->query_pathkeys, path->pathkeys) &&
+		!(parse->distinctClause &&
+		  yb_has_sufficient_uniqkeys(root, path) &&
+		  pathkeys_contained_in(root->sort_pathkeys, path->pathkeys)))
+		return 0.0;
+
+	if (parse->groupClause ||
+		parse->groupingSets ||
+		parse->hasAggs ||
+		parse->hasWindowFuncs ||
+		parse->hasTargetSRFs ||
+		root->hasHavingQual)
+		return 0.0;
+
+	if (parse->distinctClause)
+	{
+		List	   *distinct_exprs = get_sortgrouplist_exprs(parse->distinctClause,
+														   parse->targetList);
+		Cardinality	ngroups = estimate_num_groups(root, distinct_exprs,
+													  path->rows, NULL, NULL);
+		Cardinality	needed_rows = root->yb_limit_tuples * path->rows /
+			fmax(ngroups, 1.0);
+
+		if (clamp_row_est(needed_rows) > root->yb_limit_tuples)
+			return 0.0;
+	}
+
+	return root->yb_limit_tuples;
+}
+
+/*
+ * yb_batched_clauses
+ *	  The clauses of a parameterized scan of rel in the form the scan is
+ *	  estimated with: a clause that has a batched form over batchedrelids is
+ *	  replaced by that form, and the others are returned as they are.
+ *
+ * A batched clause probes rel with a batch of outer values per rescan, and
+ * eqsel multiplies its per-value selectivity by the number of values
+ * (yb_batch_expr_size).  The batched clauses one batch feeds are zipped into
+ * one row comparison against the batch's tuples (createplan.c), so the batch
+ * probes rel once per tuple, not once per combination of the clauses' values.
+ * Each of those clauses is given a share of the batch size on a copy of its
+ * batched form, and the shares multiply to the batch size.  A clause with a
+ * batch of its own keeps the whole batch size.
+ *
+ * One batch feeds the clauses whose batched relations one join batches:
+ * clauses with a relation in common, since one join batches a relation, and
+ * clauses linked by one of groups.  A caller that passes only some of the
+ * scan's parameterized clauses passes in groups the sets of relations that
+ * those clauses read together (yb_clause_batched_groups).  The links come from
+ * the clauses alone, not from the groups that paths accumulate on the
+ * ParamPathInfo, so the estimate does not depend on the order the paths are
+ * built in.  Clauses on disjoint relations may be fed by nested joins, each
+ * with a batch of its own.
+ *
+ * The shares are assigned in clause order, each at most the reciprocal of its
+ * clause's selectivity, where eqsel would clamp it, and the last clause takes
+ * the rest; the selectivities then multiply to the estimate for the batch in
+ * any clause order.  yb_cost_index passes the clauses in index column order,
+ * so the leading key columns take as many values as they have, and
+ * yb_estimate_seeks_nexts_in_index_scan, which crosses the columns' shares as
+ * IN lists, counts one target per tuple of the batch.
+ *
+ * As var_eq_non_const does for one value, the estimate assumes that a probe
+ * tuple has rows in rel, so it matches at least one.  When the per-value
+ * selectivities multiply to less than one row of rel, rel has fewer rows than
+ * value combinations and its columns are not independent.  The clauses then
+ * carry rows_scale factors that together raise the estimate to one row per
+ * probe tuple, each clause taking as much as keeps its selectivity within
+ * one.  eqsel applies them.  They scale the rows the clauses select and leave
+ * the shares alone, so the seek and next estimate still counts one target per
+ * tuple of the batch.
+ */
+List *
+yb_batched_clauses(PlannerInfo *root, RelOptInfo *rel, List *clauses,
+				   Relids batchedrelids, List *groups)
+{
+	int			nclauses = list_length(clauses);
+	RestrictInfo **batched = palloc0(nclauses * sizeof(RestrictInfo *));
+	Relids	   *relids = palloc0(nclauses * sizeof(Relids));
+	int		   *set = palloc(nclauses * sizeof(int));
+	Selectivity *sel = palloc0(nclauses * sizeof(Selectivity));
+	double	   *share = palloc0(nclauses * sizeof(double));
+	double	   *rows_scale = palloc0(nclauses * sizeof(double));
+	List	   *result = NIL;
+	ListCell   *lc;
+
+	foreach(lc, clauses)
+	{
+		int			i = foreach_current_index(lc);
+
+		batched[i] = yb_get_batched_restrictinfo(lfirst(lc), batchedrelids,
+												 rel->relids);
+		if (batched[i])
+			relids[i] = bms_intersect(batched[i]->right_relids,
+									  batchedrelids);
+		set[i] = i;
+	}
+
+	/* Label the clauses one batch feeds with one set number. */
+	for (int i = 0; i < nclauses; i++)
+	{
+		for (int j = i + 1; batched[i] && j < nclauses; j++)
+		{
+			bool		together = bms_overlap(relids[i], relids[j]);
+			ListCell   *lc2;
+
+			foreach(lc2, groups)
+			{
+				Relids		group = (Relids) lfirst(lc2);
+
+				if (bms_overlap(relids[i], group) &&
+					bms_overlap(relids[j], group))
+					together = true;
+			}
+
+			if (batched[j] && together && set[j] != set[i])
+			{
+				int			from = set[j];
+
+				for (int k = 0; k < nclauses; k++)
+				{
+					if (set[k] == from)
+						set[k] = set[i];
+				}
+			}
+		}
+	}
+
+	for (int s = 0; s < nclauses; s++)
+	{
+		int			last = -1;
+		int			nmembers = 0;
+		double		remaining = 0;
+		Selectivity joint_sel = 1.0;
+
+		/*
+		 * The set's batch size, the smallest of its clauses' (each capped by
+		 * its own outer rows), and the product of their per-value
+		 * selectivities, estimated as for an unbatched parameterized scan.
+		 */
+		for (int i = 0; i < nclauses; i++)
+		{
+			double		batch_size;
+
+			if (!batched[i] || set[i] != s)
+				continue;
+
+			last = i;
+			nmembers++;
+			batch_size = yb_batch_expr_size(root, rel->relid,
+											get_rightop(batched[i]->clause));
+			if (remaining == 0 || batch_size < remaining)
+				remaining = batch_size;
+			sel[i] = clause_selectivity(root, list_nth(clauses, i),
+										rel->relid, JOIN_INNER, NULL);
+			joint_sel *= sel[i];
+		}
+
+		if (nmembers < 2)
+			continue;
+
+		for (int i = 0; i < last; i++)
+		{
+			if (!batched[i] || set[i] != s)
+				continue;
+
+			share[i] = remaining;
+			if (sel[i] > 0 && 1.0 / sel[i] < share[i])
+				share[i] = 1.0 / sel[i];
+			remaining /= share[i];
+		}
+		share[last] = remaining;
+
+		double		rows_per_probe = rel->tuples * joint_sel;
+
+		if (rows_per_probe > 0 && rows_per_probe < 1.0)
+		{
+			double		scale = 1.0 / rows_per_probe;
+
+			for (int i = 0; i <= last && scale > 1.0; i++)
+			{
+				double		room;
+
+				if (!batched[i] || set[i] != s)
+					continue;
+
+				/* The factor that takes this clause's selectivity to one. */
+				room = 1.0 / (sel[i] * share[i]);
+				if (room <= 1.0)
+					continue;
+
+				rows_scale[i] = Min(scale, room);
+				scale /= rows_scale[i];
+			}
+		}
+	}
+
+	foreach(lc, clauses)
+	{
+		int			i = foreach_current_index(lc);
+		RestrictInfo *rinfo = lfirst(lc);
+
+		if (share[i] > 0)
+		{
+			YbBatchedExpr *bexpr;
+
+			rinfo = copyObject(batched[i]);
+			bexpr = castNode(YbBatchedExpr, get_rightop(rinfo->clause));
+			bexpr->share = share[i];
+			bexpr->rows_scale = rows_scale[i];
+		}
+		else if (batched[i])
+			rinfo = batched[i];
+
+		result = lappend(result, rinfo);
+		bms_free(relids[i]);
+	}
+
+	pfree(batched);
+	pfree(relids);
+	pfree(set);
+	pfree(sel);
+	pfree(share);
+	pfree(rows_scale);
+
+	return result;
 }

@@ -933,7 +933,8 @@ DefineDomain(CreateDomainStmt *stmt)
 						 */
 						defaultValue =
 							deparse_expression(defaultExpr,
-											   NIL, false, false);
+											   NIL, false, false,
+											   false, false); /* yb_pretty, yb_maskconstants */
 						defaultValueBin = nodeToString(defaultExpr);
 					}
 				}
@@ -1457,6 +1458,13 @@ DefineRange(ParseState *pstate, CreateRangeStmt *stmt)
 			/* we can look up the subtype name immediately */
 			multirangeNamespace = QualifiedNameGetCreationNamespace(defGetQualifiedName(defel),
 																	&multirangeTypeName);
+
+			/* Check we have creation rights in target namespace */
+			aclresult = pg_namespace_aclcheck(multirangeNamespace,
+											  GetUserId(), ACL_CREATE);
+			if (aclresult != ACLCHECK_OK)
+				aclcheck_error(aclresult, OBJECT_SCHEMA,
+							   get_namespace_name(multirangeNamespace));
 		}
 		else
 			ereport(ERROR,
@@ -2656,8 +2664,9 @@ AlterDomainDefault(List *names, Node *defaultRaw)
 			 * require a valid textual representation (mainly to make life
 			 * easier for pg_dump).
 			 */
-			defaultValue = deparse_expression(defaultExpr,
-											  NIL, false, false);
+		defaultValue = deparse_expression(defaultExpr,
+										  NIL, false, false,
+										  false, false); /* yb_pretty, yb_maskconstants */
 
 			/*
 			 * Form an updated tuple with the new default and write it back.

@@ -20,6 +20,7 @@
 
 #include "yb/client/client_fwd.h"
 
+#include "yb/common/common.fwd.h"
 #include "yb/common/hybrid_time.h"
 
 #include "yb/docdb/deadlock_detector.h"
@@ -70,6 +71,10 @@ class TransactionCoordinatorContext {
       std::shared_ptr<LWTransactionStatePB> request) = 0;
   virtual Status SubmitUpdateTransaction(
       std::unique_ptr<UpdateTxnOperation>& operation, int64_t term) = 0;
+
+  // Returns an error if the pending transaction stamped with origination_info must be aborted
+  // because StopPersisting or StartPersisting blocked its database.
+  virtual Status CheckTransactionMayContinue(const LWOriginationInfoPB& origination_info) const = 0;
 
   server::Clock& clock() const {
     return *clock_ptr();
@@ -124,9 +129,14 @@ class TransactionCoordinator {
   // Starts background processes of transaction coordinator.
   void Start();
 
-  // Stop background processes of transaction coordinator.
-  // And like most of other Shutdowns in our codebase it wait until shutdown completes.
-  void Shutdown();
+  // Stops the pollers that drive leader actions, so that no transaction status update operations
+  // are submitted after this returns. Must be called before the tablet pauses its read/write
+  // operations during shutdown. Waits for any in-flight poll to complete.
+  void StartShutdown();
+
+  // Completes the shutdown of the transaction coordinator (deadlock detector and outstanding RPCs).
+  // And like most of other Shutdowns in our codebase it waits until shutdown completes.
+  void CompleteShutdown();
 
   // Prepares tablet for deletion. This waits until the transaction coordinator has stopped
   // accepting new transactions, all running transactions have finished, and all intents

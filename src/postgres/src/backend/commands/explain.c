@@ -41,8 +41,10 @@
 #include "utils/xml.h"
 
 /* YB includes */
+#include "executor/nodeYbBatchedNestloop.h"
 #include "executor/ybModifyTable.h"
 #include "optimizer/planner.h"
+#include "optimizer/yb_merge_scan.h"
 #include "pg_yb_utils.h"
 #include "utils/guc.h"
 
@@ -166,7 +168,8 @@ static void escape_yaml(StringInfo buf, const char *str);
 
 /* YB declarations */
 static void show_yb_planning_stats_common(double num_seeks,
-										  double num_nexts_prevs,
+										  double num_nexts,
+										  double num_prevs,
 										  double num_table_pages,
 										  double num_index_pages,
 										  int docdb_result_width,
@@ -442,16 +445,8 @@ const char *yb_metric_gauge_label[] = {
 	BUILD_METRIC_LABEL("rocksdb_row_cache_miss"),
 	[YB_STORAGE_GAUGE_REGULARDB_NO_TABLE_CACHE_ITERATORS] =
 	BUILD_METRIC_LABEL("rocksdb_no_table_cache_iterators"),
-	[YB_STORAGE_GAUGE_REGULARDB_BLOCK_CACHE_SINGLE_TOUCH_HIT] =
-	BUILD_METRIC_LABEL("rocksdb_block_cache_single_touch_hit"),
-	[YB_STORAGE_GAUGE_REGULARDB_BLOCK_CACHE_SINGLE_TOUCH_ADD] =
-	BUILD_METRIC_LABEL("rocksdb_block_cache_single_touch_add"),
 	[YB_STORAGE_GAUGE_REGULARDB_BLOCK_CACHE_SINGLE_TOUCH_BYTES_WRITE] =
 	BUILD_METRIC_LABEL("rocksdb_block_cache_single_touch_bytes_write"),
-	[YB_STORAGE_GAUGE_REGULARDB_BLOCK_CACHE_MULTI_TOUCH_HIT] =
-	BUILD_METRIC_LABEL("rocksdb_block_cache_multi_touch_hit"),
-	[YB_STORAGE_GAUGE_REGULARDB_BLOCK_CACHE_MULTI_TOUCH_ADD] =
-	BUILD_METRIC_LABEL("rocksdb_block_cache_multi_touch_add"),
 	[YB_STORAGE_GAUGE_REGULARDB_BLOCK_CACHE_MULTI_TOUCH_BYTES_WRITE] =
 	BUILD_METRIC_LABEL("rocksdb_block_cache_multi_touch_bytes_write"),
 	[YB_STORAGE_GAUGE_INTENTSDB_BLOCK_CACHE_MISS] =
@@ -598,16 +593,8 @@ const char *yb_metric_gauge_label[] = {
 	BUILD_METRIC_LABEL("intentsdb_rocksdb_row_cache_miss"),
 	[YB_STORAGE_GAUGE_INTENTSDB_NO_TABLE_CACHE_ITERATORS] =
 	BUILD_METRIC_LABEL("intentsdb_rocksdb_no_table_cache_iterators"),
-	[YB_STORAGE_GAUGE_INTENTSDB_BLOCK_CACHE_SINGLE_TOUCH_HIT] =
-	BUILD_METRIC_LABEL("intentsdb_rocksdb_block_cache_single_touch_hit"),
-	[YB_STORAGE_GAUGE_INTENTSDB_BLOCK_CACHE_SINGLE_TOUCH_ADD] =
-	BUILD_METRIC_LABEL("intentsdb_rocksdb_block_cache_single_touch_add"),
 	[YB_STORAGE_GAUGE_INTENTSDB_BLOCK_CACHE_SINGLE_TOUCH_BYTES_WRITE] =
 	BUILD_METRIC_LABEL("intentsdb_rocksdb_block_cache_single_touch_bytes_write"),
-	[YB_STORAGE_GAUGE_INTENTSDB_BLOCK_CACHE_MULTI_TOUCH_HIT] =
-	BUILD_METRIC_LABEL("intentsdb_rocksdb_block_cache_multi_touch_hit"),
-	[YB_STORAGE_GAUGE_INTENTSDB_BLOCK_CACHE_MULTI_TOUCH_ADD] =
-	BUILD_METRIC_LABEL("intentsdb_rocksdb_block_cache_multi_touch_add"),
 	[YB_STORAGE_GAUGE_INTENTSDB_BLOCK_CACHE_MULTI_TOUCH_BYTES_WRITE] =
 	BUILD_METRIC_LABEL("intentsdb_rocksdb_block_cache_multi_touch_bytes_write"),
 	[YB_STORAGE_GAUGE_ACTIVE_WRITE_QUERY_OBJECTS] =
@@ -645,6 +632,8 @@ const char *yb_metric_counter_label[] = {
 	BUILD_METRIC_LABEL("docdb_obsolete_keys_found"),
 	[YB_STORAGE_COUNTER_DOCDB_OBSOLETE_KEYS_FOUND_PAST_CUTOFF] =
 	BUILD_METRIC_LABEL("docdb_obsolete_keys_found_past_cutoff"),
+	[YB_STORAGE_COUNTER_BACKFILL_READS_REJECTED_BELOW_HISTORY_CUTOFF] =
+	BUILD_METRIC_LABEL("backfill_reads_rejected_below_history_cutoff"),
 };
 
 const char *yb_metric_event_label[] = {
@@ -1269,14 +1258,14 @@ YbExplainCommitStats(DestReceiver *dest)
 								es->yb_stats.catalog_read.wait_time);
 
 		YbExplainStatWithoutTiming(&yb_es, YB_STAT_LABEL_CATALOG_READ_OP,
-								   es->yb_stats.catalog_read_op_count);
+								   es->yb_stats.catalog_read.ops_count);
 
 		YbExplainRpcRequestStat(&yb_es, YB_STAT_LABEL_STORAGE_READ,
 								es->yb_stats.read.count,
 								es->yb_stats.read.wait_time);
 
 		YbExplainStatWithoutTiming(&yb_es, YB_STAT_LABEL_STORAGE_READ_OP,
-								   es->yb_stats.read_op_count);
+								   es->yb_stats.read.ops_count);
 
 		YbExplainStatWithoutTiming(&yb_es, YB_STAT_LABEL_STORAGE_WRITE,
 								   es->yb_stats.write_count);
@@ -1465,8 +1454,11 @@ ExplainOneUtility(Node *utilityStmt, IntoClause *into, ExplainState *es,
 
 		rewritten = QueryRewrite(castNode(Query, copyObject(ctas->query)));
 		Assert(list_length(rewritten) == 1);
+		/* YB: parallel query is disabled for DDLs by default. */
 		ExplainOneQuery(linitial_node(Query, rewritten),
-						CURSOR_OPT_PARALLEL_OK, ctas->into, es,
+						(IsYugaByteEnabled() && yb_disable_parallel_query_in_ddl) ?
+						0 : CURSOR_OPT_PARALLEL_OK,
+						ctas->into, es,
 						queryString, params, queryEnv);
 	}
 	else if (IsA(utilityStmt, DeclareCursorStmt))
@@ -1751,7 +1743,7 @@ ExplainOnePlan(PlannedStmt *plannedstmt, IntoClause *into, ExplainState *es,
 									es->yb_stats.read.count,
 									es->yb_stats.read.wait_time);
 			YbExplainStatWithoutTiming(&yb_es, YB_STAT_LABEL_STORAGE_READ_OP,
-									   es->yb_stats.read_op_count);
+									   es->yb_stats.read.ops_count);
 			YbExplainStatWithoutTiming(&yb_es,
 									   YB_STAT_LABEL_STORAGE_ROWS_SCANNED,
 									   es->yb_stats.read.rows_scanned);
@@ -1764,7 +1756,7 @@ ExplainOnePlan(PlannedStmt *plannedstmt, IntoClause *into, ExplainState *es,
 									es->yb_stats.catalog_read.count,
 									es->yb_stats.catalog_read.wait_time);
 			YbExplainStatWithoutTiming(&yb_es, YB_STAT_LABEL_CATALOG_READ_OP,
-									   es->yb_stats.catalog_read_op_count);
+									   es->yb_stats.catalog_read.ops_count);
 			YbExplainStatWithoutTiming(&yb_es, YB_STAT_LABEL_CATALOG_WRITE,
 									   es->yb_stats.catalog_write_count);
 			YbExplainStatWithoutTiming(&yb_es, YB_STAT_LABEL_STORAGE_WRITE,
@@ -3309,6 +3301,34 @@ ExplainNode(PlanState *planstate, List *ancestors,
 										 bnl->numSortCols, 0, bnl->sortColIdx,
 										 bnl->sortOperators, bnl->collations,
 										 bnl->nullsFirst, ancestors, es);
+
+				/*
+				 * Without the hash strategy every inner row is compared with
+				 * every outer row of the batch; report that, since it is the
+				 * costly case.
+				 */
+				if (!YbBnlUseHash(bnl))
+					ExplainPropertyText("Batch Matching", "Tuplestore", es);
+
+				if (is_yb_planning_stats_required &&
+					bnl->first_batch_size > 0)
+					ExplainPropertyInteger("First Batch Size", NULL,
+										   bnl->first_batch_size, es);
+
+				/*
+				 * The trimmed size the executor ran the first batch with; it
+				 * differs from the planned one only when the LIMIT was not
+				 * known at plan time.
+				 */
+				if (is_yb_planning_stats_required && es->analyze)
+				{
+					YbBatchedNestLoopState *bnlstate =
+						(YbBatchedNestLoopState *) planstate;
+
+					if (bnlstate->first_batch_size > 0)
+						ExplainPropertyInteger("Actual First Batch Size", NULL,
+											   bnlstate->first_batch_size, es);
+				}
 			}
 
 			show_upper_qual(plan->qual, "Filter", planstate, ancestors, es);
@@ -3410,6 +3430,9 @@ ExplainNode(PlanState *planstate, List *ancestors,
 	/* YB aggregate pushdown */
 	if (yb_is_agg_pushdown)
 		ExplainPropertyBool("Partial Aggregate", true, es);
+
+	if (IsYugaByteEnabled() && es->yb_debug && planstate->instrument->yb_instr.max_read_ahead)
+		ExplainPropertyUInteger("Max Read Ahead", NULL, planstate->instrument->yb_instr.max_read_ahead, es);
 
 	/*
 	 * Prepare per-worker JIT instrumentation.  As with the overall JIT
@@ -3627,7 +3650,9 @@ show_plan_tlist(PlanState *planstate, List *ancestors, ExplainState *es)
 
 		result = lappend(result,
 						 deparse_expression((Node *) tle->expr, context,
-											useprefix, false));
+											useprefix, false,
+											false /* yb_pretty */ ,
+											es->ybMaskConstants));
 	}
 
 	/* Print results */
@@ -3651,12 +3676,9 @@ show_expression(Node *node, const char *qlabel,
 									   ancestors);
 
 	/* Deparse the expression */
-	if (YBCPgIsYugaByteEnabled())
-		exprstr =
-			yb_deparse_expression(node, context, useprefix, false,
-								  es->verbose);
-	else
-		exprstr = deparse_expression(node, context, useprefix, false);
+	exprstr = deparse_expression(node, context, useprefix, false,
+								 !(es->verbose) ,
+								 es->ybMaskConstants);
 
 	/* And add to es->str */
 	ExplainPropertyText(qlabel, exprstr, es);
@@ -3872,7 +3894,9 @@ show_grouping_set_keys(PlanState *planstate,
 				elog(ERROR, "no tlist entry for key %d", keyresno);
 			/* Deparse the expression, showing any top-level cast */
 			exprstr = deparse_expression((Node *) target->expr, context,
-										 useprefix, true);
+										 useprefix, true,
+										 false /* yb_pretty */ ,
+										 es->ybMaskConstants);
 
 			result = lappend(result, exprstr);
 		}
@@ -3951,7 +3975,9 @@ show_sort_group_keys(PlanState *planstate, const char *qlabel,
 			elog(ERROR, "no tlist entry for key %d", keyresno);
 		/* Deparse the expression, showing any top-level cast */
 		exprstr = deparse_expression((Node *) target->expr, context,
-									 useprefix, true);
+									 useprefix, true,
+									 false /* yb_pretty */ ,
+									 es->ybMaskConstants);
 		resetStringInfo(&sortkeybuf);
 		appendStringInfoString(&sortkeybuf, exprstr);
 		/* Append sort order information, if relevant */
@@ -4061,11 +4087,15 @@ show_tablesample(TableSampleClause *tsc, PlanState *planstate,
 
 		params = lappend(params,
 						 deparse_expression(arg, context,
-											useprefix, false));
+											useprefix, false,
+											false /* yb_pretty */ ,
+											es->ybMaskConstants));
 	}
 	if (tsc->repeatable)
 		repeatable = deparse_expression((Node *) tsc->repeatable, context,
-										useprefix, false);
+										useprefix, false,
+										false /* yb_pretty */ ,
+										es->ybMaskConstants);
 	else
 		repeatable = NULL;
 
@@ -4553,7 +4583,9 @@ show_memoize_info(MemoizeState *mstate, List *ancestors, ExplainState *es)
 		appendStringInfoString(&keystr, separator);
 
 		appendStringInfoString(&keystr, deparse_expression(expr, context,
-														   useprefix, false));
+														   useprefix, false,
+														   false /* yb_pretty */ ,
+														   es->ybMaskConstants));
 		separator = ", ";
 	}
 
@@ -5106,13 +5138,14 @@ show_buffer_usage(ExplainState *es, const BufferUsage *usage, bool planning)
 }
 
 static void
-show_yb_planning_stats_common(double num_seeks, double num_nexts_prevs,
-							  double num_table_pages, double num_index_pages,
-							  int docdb_result_width, ExplainState *es)
+show_yb_planning_stats_common(double num_seeks, double num_nexts,
+							  double num_prevs, double num_table_pages,
+							  double num_index_pages, int docdb_result_width,
+							  ExplainState *es)
 {
 	ExplainPropertyFloat("Estimated Seeks", NULL, num_seeks, 0, es);
-	ExplainPropertyFloat("Estimated Nexts And Prevs", NULL, num_nexts_prevs, 0,
-						 es);
+	ExplainPropertyFloat("Estimated Nexts", NULL, num_nexts, 0, es);
+	ExplainPropertyFloat("Estimated Prevs", NULL, num_prevs, 0, es);
 
 	/*
 	 * YB_TODO(#27210): Do not print values of estimated_num_table_result_pages
@@ -5134,21 +5167,32 @@ static void
 show_yb_planning_stats(YbPlanInfo *planinfo, ExplainState *es)
 {
 	show_yb_planning_stats_common(planinfo->estimated_num_seeks,
-								  planinfo->estimated_num_nexts_prevs,
+								  planinfo->estimated_num_nexts,
+								  planinfo->estimated_num_prevs,
 								  planinfo->estimated_num_table_result_pages,
 								  planinfo->estimated_num_index_result_pages,
 								  planinfo->estimated_docdb_result_width,
 								  es);
+
+	/*
+	 * Like total_cost, the estimates above assume all tuples are fetched;
+	 * the first fetch limit is the row bound the LIMIT places on the scan's
+	 * first read request, and startup_cost covers only that trimmed fetch.
+	 */
+	if (planinfo->first_fetch_limit > 0)
+		ExplainPropertyFloat("First Fetch Limit", NULL,
+							 planinfo->first_fetch_limit, 0, es);
 }
 
 static void
 show_yb_bitmap_scan_planning_stats(YbPlanInfo *planinfo, ExplainState *es)
 {
 	show_yb_planning_stats_common(planinfo->estimated_num_bmscan_seeks,
-								  planinfo->estimated_num_bmscan_nexts_prevs,
+								  planinfo->estimated_num_bmscan_nexts,
+								  planinfo->estimated_num_bmscan_prevs,
 								  -1,
 								  planinfo->estimated_num_bmscan_result_pages,
-								  planinfo->estimated_docdb_result_width,
+								  planinfo->estimated_ybctid_width,
 								  es);
 }
 
@@ -5201,11 +5245,11 @@ show_yb_rpc_stats(PlanState *planstate, ExplainState *es)
 
 	/* Read stats */
 	double		table_reads = yb_instr->tbl_reads.count / nloops;
+	double		table_read_ops = yb_instr->tbl_reads.ops_count / nloops;
 	double		table_read_wait = yb_instr->tbl_reads.wait_time / nloops;
-	double		table_read_ops = yb_instr->tbl_read_ops / nloops;
 	double		index_reads = yb_instr->index_reads.count / nloops;
+	double		index_read_ops = yb_instr->index_reads.ops_count / nloops;
 	double		index_read_wait = yb_instr->index_reads.wait_time / nloops;
-	double		index_read_ops = yb_instr->index_read_ops / nloops;
 	double		table_rows_scanned = yb_instr->tbl_reads.rows_scanned / nloops;
 	double		index_rows_scanned = yb_instr->index_reads.rows_scanned / nloops;
 
@@ -5558,6 +5602,9 @@ show_modifytable_info(ModifyTableState *mtstate, List *ancestors,
 							node->onConflictAction == ONCONFLICT_NOTHING ?
 							"NOTHING" : "UPDATE",
 							es);
+
+		if (mtstate->resultRelInfo->ri_ybUseIocPushdown)
+			ExplainPropertyBool("Conflict Resolution Pushdown", true, es);
 
 		/*
 		 * Don't display arbiter indexes at all when DO NOTHING variant
@@ -6621,17 +6668,17 @@ YbAggregateExplainableRPCRequestStat(ExplainState *es,
 	/* Storage Reads */
 	es->yb_stats.read.count +=
 		yb_instr->tbl_reads.count + yb_instr->index_reads.count;
+	es->yb_stats.read.ops_count +=
+		yb_instr->tbl_reads.ops_count + yb_instr->index_reads.ops_count;
 	es->yb_stats.read.wait_time +=
 		yb_instr->tbl_reads.wait_time + yb_instr->index_reads.wait_time;
-	es->yb_stats.read_op_count +=
-		yb_instr->tbl_read_ops + yb_instr->index_read_ops;
 
 	/* Storage Writes */
 	es->yb_stats.write_count += yb_instr->tbl_writes + yb_instr->index_writes;
 
 	/* Catalog Reads */
 	es->yb_stats.catalog_read.count += yb_instr->catalog_reads.count;
-	es->yb_stats.catalog_read_op_count += yb_instr->catalog_read_ops;
+	es->yb_stats.catalog_read.ops_count += yb_instr->catalog_reads.ops_count;
 	es->yb_stats.catalog_read.wait_time += yb_instr->catalog_reads.wait_time;
 
 	/* Catalog Writes */
@@ -6702,7 +6749,9 @@ YbExplainDistinctPrefixLen(PlanState *planstate, List *indextlist,
 
 			/* Deparse the expression, showing any top-level cast */
 			exprstr = deparse_expression((Node *) indextle->expr, context,
-										 useprefix, true);
+										 useprefix, true,
+										 false /* yb_pretty */ ,
+										 es->ybMaskConstants);
 			resetStringInfo(&distinct_prefix_key_buf);
 			appendStringInfoString(&distinct_prefix_key_buf, exprstr);
 			/* Emit one property-list item per key */
@@ -6720,9 +6769,8 @@ YbExplainMergeScan(PlanState *planstate, List *indextlist,
 				   YbMergeScanInfo *merge_scan_info,
 				   ExplainState *es, List *ancestors)
 {
-	List	   *saop_keys = NIL;
-	List	   *saops = NIL;
-	int			num_streams = 1;
+	List	   *stream_keys = NIL;
+	List	   *stream_conds = NIL;
 	List	   *sort_keys = NIL;
 	ListCell   *lc;
 	List	   *context;
@@ -6742,9 +6790,9 @@ YbExplainMergeScan(PlanState *planstate, List *indextlist,
 									   ancestors);
 	useprefix = (list_length(es->rtable) > 1 || es->verbose);
 
-	foreach(lc, merge_scan_info->saop_cols)
+	foreach(lc, merge_scan_info->stream_cols)
 	{
-		YbMergeScanSaopColInfo *item = lfirst(lc);
+		YbMergeScanStreamColInfo *item = lfirst(lc);
 		TargetEntry *target = get_tle_by_resno(indextlist,
 											   item->indexcol + 1);
 		char	   *exprstr;
@@ -6753,11 +6801,19 @@ YbExplainMergeScan(PlanState *planstate, List *indextlist,
 			elog(ERROR, "no tlist entry for key %d", item->indexcol);
 		/* Deparse the expression, showing any top-level cast */
 		exprstr = deparse_expression((Node *) target->expr, context,
-									 useprefix, true);
+									 useprefix, true,
+									 false /* yb_pretty */ ,
+									 es->ybMaskConstants);
 
-		saop_keys = lappend(saop_keys, exprstr);
-		saops = lappend(saops, item->saop);
-		num_streams *= item->num_elems;
+		stream_keys = lappend(stream_keys, exprstr);
+		/*
+		 * clause is the SAOP of a SAOP column, the equality index condition of
+		 * an equality column, or NULL for a hash column with neither a SAOP
+		 * nor an equality index condition, which ybValidateMergeScanBinds
+		 * reports.
+		 */
+		if (item->clause)
+			stream_conds = lappend(stream_conds, item->clause);
 	}
 
 	YbSortInfo *sort_cols = merge_scan_info->sort_cols;
@@ -6775,7 +6831,9 @@ YbExplainMergeScan(PlanState *planstate, List *indextlist,
 			elog(ERROR, "no tlist entry for key %d", keyresno);
 		/* Deparse the expression, showing any top-level cast */
 		exprstr = deparse_expression((Node *) target->expr, context,
-									 useprefix, true);
+									 useprefix, true,
+									 false /* yb_pretty */ ,
+									 es->ybMaskConstants);
 		resetStringInfo(&sortkeybuf);
 		appendStringInfoString(&sortkeybuf, exprstr);
 		/* Append sort order information */
@@ -6791,9 +6849,11 @@ YbExplainMergeScan(PlanState *planstate, List *indextlist,
 
 	if (sort_keys)
 		ExplainPropertyList("Merge Sort Key", sort_keys, es);
-	Assert(saop_keys);
-	ExplainPropertyList("Merge Stream Key", saop_keys, es);
-	ExplainPropertyInteger("Merge Streams", NULL, num_streams, es);
+	Assert(stream_keys);
+	ExplainPropertyList("Merge Stream Key", stream_keys, es);
+	ExplainPropertyInteger("Merge Streams", NULL,
+						   yb_merge_scan_num_streams(merge_scan_info->stream_cols),
+						   es);
 	if (es->verbose)
-		show_scan_qual(saops, "Merge Cond", planstate, ancestors, es);
+		show_scan_qual(stream_conds, "Merge Cond", planstate, ancestors, es);
 }

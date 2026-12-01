@@ -35,6 +35,8 @@
 
 #include "yb/util/flag_validators.h"
 #include "yb/util/is_operation_done_result.h"
+#include "yb/util/status_log.h"
+#include "yb/util/threadpool.h"
 
 // TODO (mbautin, 2019-12): switch the default to true after updating all external callers
 // (yb-ctl, YugaWare) and unit tests.
@@ -61,6 +63,18 @@ DECLARE_bool(enable_ysql_tablespaces_for_placement);
 DECLARE_bool(ysql_enable_auto_analyze_infra);
 
 DECLARE_int32(heartbeat_interval_ms);
+
+DEFINE_RUNTIME_int32(pg_catalog_versions_cache_retry_ms, 200,
+    "Retry delay in ms for the catalog version cache refresh background task when "
+    "a refresh or submit failure occurs. Should be less than heartbeat_interval_ms/2.");
+TAG_FLAG(pg_catalog_versions_cache_retry_ms, advanced);
+
+DEFINE_test_flag(bool, simulate_catalog_version_refresh_failure, false,
+    "When true, RefreshPgCatalogVersionCachePeriodically skips updating the cache, "
+    "simulating a persistent refresh failure.");
+
+DEFINE_test_flag(bool, log_catalog_version_cache_events, false,
+    "Log cache hit/miss and refresh events for GetYsqlDBCatalogVersion.");
 DECLARE_bool(ysql_yb_enable_listen_notify);
 
 namespace yb::master {
@@ -252,6 +266,10 @@ Status YsqlManager::RollbackYsqlMajorCatalogVersion(
   return Status::OK();
 }
 
+Status YsqlManager::CleanupStalePgUpgradeSocketDir() {
+  return ysql_initdb_and_major_upgrade_helper_->CleanupStalePgUpgradeSocketDir();
+}
+
 Status YsqlManager::GetYsqlMajorCatalogUpgradeState(
     const GetYsqlMajorCatalogUpgradeStateRequestPB* req,
     GetYsqlMajorCatalogUpgradeStateResponsePB* resp, rpc::RpcContext* rpc) {
@@ -343,8 +361,11 @@ Result<std::string> YsqlManager::GetCachedPgSchemaName(
   const PgOid* const nsp_oid_ptr =
       FindOrNull(DCHECK_NOTNULL(nsp_data_ptr)->rel_nsp_oid_map, oids.pg_table_oid);
   const PgOid relnamespace_oid = (nsp_oid_ptr ? *nsp_oid_ptr : kPgInvalidOid);
-  SCHECK_NE(relnamespace_oid, kPgInvalidOid, NotFound,
-      Format("$0: $1", kRelnamespaceNotFoundErrorStr, oids.pg_table_oid));
+  if (relnamespace_oid == kPgInvalidOid) {
+    return STATUS(
+        NotFound, Format("$0: $1", kRelnamespaceNotFoundErrorStr, oids.pg_table_oid),
+        MasterError(MasterErrorPB::DOCDB_TABLE_NOT_COMMITTED));
+  }
 
   const std::string* const pg_schema_name_ptr =
       FindOrNull(nsp_data_ptr->rel_nsp_name_map, relnamespace_oid);
@@ -502,48 +523,77 @@ void YsqlManager::StartPgCatalogVersionsBgTaskIfStopped() {
       // Task already running, nothing to do.
       return;
     }
-    ScheduleRefreshPgCatalogVersionsTask(true /* schedule_now */);
+    ScheduleRefreshPgCatalogVersionsTask(0ms /* fire immediately */);
   }
 }
 
-void YsqlManager::ScheduleRefreshPgCatalogVersionsTask(bool schedule_now) {
-  // Schedule the next refresh catalog versions task. Do it twice every
-  // tserver to master heartbeat so we have reasonably recent catalog versions
-  // used for heartbeat response.
-  auto wait_time = schedule_now ? 0 : (FLAGS_heartbeat_interval_ms / 2);
+void YsqlManager::ScheduleRefreshPgCatalogVersionsTask(std::chrono::milliseconds delay) {
+  // Schedule one iteration of the periodic catalog versions refresh after `delay`.
+  // The bg task body (RefreshPgCatalogVersionCacheOnce) decides the next delay based on
+  // its result: regular cadence on success, faster retry on refresh failure, or
+  // std::nullopt to stop the loop entirely.
+  // The refresh is short and time-sensitive: tserver heartbeats and the catalog version check on
+  // master Read RPCs are served from the cache it fills. So the body runs on the catalog manager's
+  // async task pool, which has no thread limit, rather than its shared background pool, which is
+  // sized to the CPU count and carries work that can block for a long time. The timer itself
+  // stays on the messenger's scheduler, whose thread must not run the sys catalog read the
+  // refresh does.
   refresh_ysql_pg_catalog_versions_task_.Bind(&master_.messenger()->scheduler());
   refresh_ysql_pg_catalog_versions_task_.Schedule(
       [this](const Status& status) {
-        Status s = catalog_manager_.SubmitBackgroundTask(
-            [this] { RefreshPgCatalogVersionInfoPeriodically(); });
-        if (!s.ok()) {
-          LOG(WARNING) << "Failed to schedule: RefreshPgCatalogVersionInfoPeriodically";
+        // A non-OK status means the timer was aborted, e.g. by CompleteShutdown. Don't run a
+        // refresh during shutdown.
+        if (!status.ok()) {
           pg_catalog_versions_bg_task_running_ = false;
-          catalog_manager_.ResetCachedCatalogVersions();
+          return;
+        }
+        Status s = catalog_manager_.AsyncTaskPool()->SubmitFunc([this] {
+          auto next_delay = RefreshPgCatalogVersionCacheOnce();
+          if (next_delay.has_value()) {
+            ScheduleRefreshPgCatalogVersionsTask(*next_delay);
+          }
+        });
+        if (!s.ok()) {
+          YB_LOG_EVERY_N_SECS(WARNING, 10) << "Failed to schedule catalog version refresh: " << s;
+          pg_catalog_versions_bg_task_running_ = false;
         }
       },
-      wait_time * 1ms);
+      delay);
 }
 
-void YsqlManager::RefreshPgCatalogVersionInfoPeriodically() {
+// Refresh catalog versions cache and return the delay to the next iteration, or
+// std::nullopt if the loop should stop (e.g. leadership lost).
+std::optional<std::chrono::milliseconds> YsqlManager::RefreshPgCatalogVersionCacheOnce() {
   DCHECK(FLAGS_enable_heartbeat_pg_catalog_versions_cache);
-  DCHECK(pg_catalog_versions_bg_task_running_);
+  // running_ may be false if this iteration was submitted to the async task pool concurrently
+  // with a leadership loss that set running_ = false. Skip this iteration; the loop
+  // will be restarted by StartPgCatalogVersionsBgTaskIfStopped when leadership is reacquired.
+  if (!pg_catalog_versions_bg_task_running_.load()) {
+    VLOG(2) << "Skipping catalog versions task: no longer running";
+    return std::nullopt;
+  }
 
   {
     SCOPED_LEADER_SHARED_LOCK(l, &catalog_manager_);
     if (!l.IsInitializedAndIsLeader()) {
-      VLOG(2) << "No longer the leader, skipping catalog versions task";
+      VLOG(2) << "No longer the leader, stopping catalog versions task";
       pg_catalog_versions_bg_task_running_ = false;
-      catalog_manager_.ResetCachedCatalogVersions();
-      return;
+      catalog_manager_.pg_catalog_versions_cache().Reset();
+      return std::nullopt;
     }
   }
 
-  // Refresh the catalog versions in memory.
-  VLOG(2) << "Running " << __func__ << " task";
-  catalog_manager_.RefreshPgCatalogVersionInfo();
-
-  ScheduleRefreshPgCatalogVersionsTask();
+  bool ok;
+  if (PREDICT_FALSE(FLAGS_TEST_simulate_catalog_version_refresh_failure)) {
+    LOG(INFO) << "TEST: skipping catalog version cache refresh (failure injection)";
+    ok = false;
+  } else {
+    VLOG(2) << "Running " << __func__ << " task";
+    ok = catalog_manager_.RefreshPgCatalogVersionCache();
+  }
+  // Faster rerun on failure, regular cadence on success.
+  return ok ? std::chrono::milliseconds(FLAGS_heartbeat_interval_ms / 2)
+            : std::chrono::milliseconds(FLAGS_pg_catalog_versions_cache_retry_ms);
 }
 
 Status YsqlManager::ListenNotifyBgTask() {
@@ -576,11 +626,14 @@ Status YsqlManager::CreateYbSystemDBIfNeeded() {
     return Status::OK();
   }
 
-  auto statement = Format("CREATE DATABASE $0", kYbSystemDbName);
+  std::vector<std::string> statements;
+  statements.emplace_back(Format("CREATE DATABASE $0", kYbSystemDbName));
+  statements.emplace_back(Format(
+      "COMMENT ON DATABASE $0 IS 'system database for YugabyteDB internal use'", kYbSystemDbName));
   auto failure_warn_prefix = Format("Failed to create database $0", kYbSystemDbName);
 
   return ExecuteStatementsAsync(
-      "yugabyte", {statement}, catalog_manager_, failure_warn_prefix,
+      "yugabyte", statements, catalog_manager_, failure_warn_prefix,
       &creating_listen_notify_objects_, &yb_system_db_created_);
 }
 
@@ -594,6 +647,10 @@ Status YsqlManager::CreateListenNotifyObjects() {
   }
 
   std::vector<std::string> statements;
+  // Prevent catalog version increments from system object creation so that
+  // yb_system's catalog version stays deterministic regardless of bg task timing.
+  statements.emplace_back("SET yb_enable_invalidation_messages = false");
+  statements.emplace_back("SET yb_make_next_ddl_statement_nonincrementing = true");
   statements.emplace_back(Format(
       R"(CREATE TABLE IF NOT EXISTS $0 (
            notif_uuid uuid NOT NULL,
@@ -606,6 +663,7 @@ Status YsqlManager::CreateListenNotifyObjects() {
            CONSTRAINT $0_pkey PRIMARY KEY (notif_uuid HASH)
          ) SPLIT INTO 1 TABLETS)",
       kPgYbNotificationsTableName));
+  statements.emplace_back("SET yb_make_next_ddl_statement_nonincrementing = true");
   statements.emplace_back(Format(
       R"(DO $$$$
         BEGIN

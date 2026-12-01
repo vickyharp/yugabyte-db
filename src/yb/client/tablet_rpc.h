@@ -87,6 +87,10 @@ class TabletRpc {
 
   virtual void SetRequestRaftConfigOpidIndex(int64_t opid_index) {}
 
+  // True when the server may have applied the request before replicating it (pipelined writes, and
+  // pipelined reads that take row locks or run in serializable isolation).
+  virtual bool AppliedBeforeReplication() const { return false; }
+
  protected:
   ~TabletRpc() {}
 };
@@ -148,6 +152,9 @@ class TabletInvoker {
 
   void Execute(TabletIdView tablet_id, bool leader_only = false);
 
+  // Clear per-tablet state so the next Execute can target a different tablet.
+  void Reset();
+
   // Returns true when whole operation is finished, false otherwise.
   bool Done(Status* status);
 
@@ -188,6 +195,9 @@ class TabletInvoker {
       const Status& reason,
       tserver::TabletServerErrorPB_Code error_code = tserver::TabletServerErrorPB::UNKNOWN_ERROR,
       bool consensus_info_refresh_succeeded = false);
+
+  // Fails the rpc with `status` and logs the failure.
+  void FailRpc(Status* status);
 
   // Called when we finish a lookup (to find the new consensus leader). Retries
   // the rpc after a short delay.

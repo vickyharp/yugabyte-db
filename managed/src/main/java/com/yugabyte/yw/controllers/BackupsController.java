@@ -2,19 +2,19 @@
 
 package com.yugabyte.yw.controllers;
 
+import api.v2.handlers.BackupAndRestoreHandler;
 import com.fasterxml.jackson.databind.JsonNode;
 import com.fasterxml.jackson.databind.node.ObjectNode;
 import com.yugabyte.yw.commissioner.Commissioner;
 import com.yugabyte.yw.commissioner.tasks.subtasks.DeleteBackup;
 import com.yugabyte.yw.common.PlatformServiceException;
-import com.yugabyte.yw.common.SoftwareUpgradeHelper;
-import com.yugabyte.yw.common.StorageUtilFactory;
 import com.yugabyte.yw.common.TaskInfoManager;
 import com.yugabyte.yw.common.Util;
 import com.yugabyte.yw.common.backuprestore.BackupHelper;
 import com.yugabyte.yw.common.backuprestore.BackupUtil;
 import com.yugabyte.yw.common.backuprestore.ScheduleTaskHelper;
 import com.yugabyte.yw.common.backuprestore.ybc.YbcManager;
+import com.yugabyte.yw.common.config.RuntimeConfGetter;
 import com.yugabyte.yw.common.customer.config.CustomerConfigService;
 import com.yugabyte.yw.common.rbac.PermissionInfo.Action;
 import com.yugabyte.yw.common.rbac.PermissionInfo.ResourceType;
@@ -45,7 +45,6 @@ import com.yugabyte.yw.models.Universe;
 import com.yugabyte.yw.models.common.YbaApi;
 import com.yugabyte.yw.models.common.YbaApi.YbaApiVisibility;
 import com.yugabyte.yw.models.configs.CustomerConfig;
-import com.yugabyte.yw.models.configs.CustomerConfig.ConfigState;
 import com.yugabyte.yw.models.configs.CustomerConfig.ConfigType;
 import com.yugabyte.yw.models.extended.UserWithFeatures;
 import com.yugabyte.yw.models.filters.BackupFilter;
@@ -56,6 +55,7 @@ import com.yugabyte.yw.models.paging.BackupPagedApiResponse;
 import com.yugabyte.yw.models.paging.BackupPagedQuery;
 import com.yugabyte.yw.models.paging.RestorePagedApiResponse;
 import com.yugabyte.yw.models.paging.RestorePagedQuery;
+import com.yugabyte.yw.models.paging.RestorePagedResponse;
 import com.yugabyte.yw.rbac.annotations.AuthzPath;
 import com.yugabyte.yw.rbac.annotations.PermissionAttribute;
 import com.yugabyte.yw.rbac.annotations.RequiredPermissionOnResource;
@@ -90,9 +90,10 @@ public class BackupsController extends AuthenticatedController {
   private final CustomerConfigService customerConfigService;
   private final BackupHelper backupHelper;
   private final YbcManager ybcManager;
-  private final StorageUtilFactory storageUtilFactory;
   private final ScheduleTaskHelper scheduleTaskHelper;
-  private final SoftwareUpgradeHelper softwareUpgradeHelper;
+  private final BackupAndRestoreHandler backupAndRestoreHandler;
+  private final TaskInfoManager taskManager;
+  private final RuntimeConfGetter runtimeConfGetter;
 
   @Inject
   public BackupsController(
@@ -100,19 +101,19 @@ public class BackupsController extends AuthenticatedController {
       CustomerConfigService customerConfigService,
       BackupHelper backupHelper,
       YbcManager ybcManager,
-      StorageUtilFactory storageUtilFactory,
       ScheduleTaskHelper scheduleTaskHelper,
-      SoftwareUpgradeHelper softwareUpgradeHelper) {
+      TaskInfoManager taskManager,
+      BackupAndRestoreHandler backupAndRestoreHandler,
+      RuntimeConfGetter runtimeConfGetter) {
     this.commissioner = commissioner;
     this.customerConfigService = customerConfigService;
     this.backupHelper = backupHelper;
     this.ybcManager = ybcManager;
-    this.storageUtilFactory = storageUtilFactory;
     this.scheduleTaskHelper = scheduleTaskHelper;
-    this.softwareUpgradeHelper = softwareUpgradeHelper;
+    this.taskManager = taskManager;
+    this.backupAndRestoreHandler = backupAndRestoreHandler;
+    this.runtimeConfGetter = runtimeConfGetter;
   }
-
-  @Inject TaskInfoManager taskManager;
 
   @Deprecated
   @YbaApi(visibility = YbaApiVisibility.DEPRECATED, sinceYBAVersion = "2.20.0.0")
@@ -228,7 +229,8 @@ public class BackupsController extends AuthenticatedController {
     RestoreFilter filter = apiFilter.toFilter().toBuilder().customerUUID(customerUUID).build();
     RestorePagedQuery query = apiQuery.copyWithFilter(filter, RestorePagedQuery.class);
 
-    RestorePagedApiResponse restores = Restore.pagedList(query);
+    RestorePagedResponse response = backupAndRestoreHandler.pagedListRestores(query);
+    RestorePagedApiResponse restores = Restore.createResponse(response);
 
     return PlatformResults.withData(restores);
   }
@@ -360,8 +362,10 @@ public class BackupsController extends AuthenticatedController {
     Universe universe = Universe.getOrBadRequest(requestParams.getUniverseUUID());
     BackupScheduleTaskParams taskParams =
         UniverseControllerRequestBinder.bindFormDataToUpgradeTaskParams(
-            request, BackupScheduleTaskParams.class, universe);
+            request, BackupScheduleTaskParams.class, universe.getUniverseUUID(), runtimeConfGetter);
     taskParams.setCustomerUUID(customer.getUuid());
+    // Later steps of the task read the customer from the schedule params; take it from the URL.
+    requestParams.customerUUID = customer.getUuid();
     taskParams.setScheduleParams(requestParams);
     UUID taskUUID =
         scheduleTaskHelper.createCreateScheduledBackupTask(taskParams, customer, universe);
@@ -451,7 +455,7 @@ public class BackupsController extends AuthenticatedController {
 
     CustomerConfig customerConfig =
         customerConfigService.getOrBadRequest(customerUUID, taskParams.storageConfigUUID);
-    if (!customerConfig.getState().equals(ConfigState.Active)) {
+    if (!customerConfig.isActive()) {
       throw new PlatformServiceException(
           BAD_REQUEST, "Cannot create backup as config is queued for deletion.");
     }
@@ -459,7 +463,7 @@ public class BackupsController extends AuthenticatedController {
     Customer customer = Customer.getOrBadRequest(customerUUID);
     Universe universe = Universe.getOrBadRequest(taskParams.getUniverseUUID(), customer);
     if (!backupHelper.isSkipConfigBasedPreflightValidation(universe)) {
-      backupHelper.validateStorageConfig(customerConfig);
+      backupHelper.validateStorageConfig(customerConfig, universe);
     }
 
     UniverseDefinitionTaskParams.UserIntent primaryClusterUserIntent =
@@ -481,7 +485,7 @@ public class BackupsController extends AuthenticatedController {
     if (taskParams.keyspaceTableList != null) {
       for (BackupRequestParams.KeyspaceTable keyspaceTable : taskParams.keyspaceTableList) {
         if (keyspaceTable.tableUUIDList == null) {
-          keyspaceTable.tableUUIDList = new ArrayList<UUID>();
+          keyspaceTable.tableUUIDList = new ArrayList<>();
         }
         backupHelper.validateTables(
             keyspaceTable.tableUUIDList, universe, keyspaceTable.keyspace, taskParams.backupType);
@@ -900,7 +904,7 @@ public class BackupsController extends AuthenticatedController {
       UUID customerUUID, UUID backupUUID, EditBackupParams taskParams) {
     Backup backup = Backup.getOrBadRequest(customerUUID, backupUUID);
     CustomerConfig existingConfig = CustomerConfig.get(customerUUID, backup.getStorageConfigUUID());
-    if (existingConfig != null && existingConfig.getState().equals(ConfigState.Active)) {
+    if (existingConfig != null && existingConfig.isActive()) {
       throw new PlatformServiceException(
           BAD_REQUEST, "Active storage config is already assigned to the backup");
     }
@@ -912,7 +916,7 @@ public class BackupsController extends AuthenticatedController {
           "Cannot assign " + newConfig.getType() + " type config in place of Storage Config");
     }
 
-    if (!newConfig.getState().equals(ConfigState.Active)) {
+    if (!newConfig.isActive()) {
       throw new PlatformServiceException(
           BAD_REQUEST, "Cannot assign storage config which is not in Active state");
     }

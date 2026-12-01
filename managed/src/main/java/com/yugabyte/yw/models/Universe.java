@@ -3,6 +3,7 @@
 package com.yugabyte.yw.models;
 
 import static play.mvc.Http.Status.BAD_REQUEST;
+import static play.mvc.Http.Status.NOT_FOUND;
 
 import com.fasterxml.jackson.annotation.JsonFormat;
 import com.fasterxml.jackson.annotation.JsonIgnore;
@@ -20,6 +21,7 @@ import com.yugabyte.yw.common.RedactingService;
 import com.yugabyte.yw.common.RedactingService.RedactionTarget;
 import com.yugabyte.yw.common.Util;
 import com.yugabyte.yw.common.concurrent.KeyLock;
+import com.yugabyte.yw.common.config.RuntimeConfigCacheInvalidator;
 import com.yugabyte.yw.common.gflags.GFlagsUtil;
 import com.yugabyte.yw.common.gflags.SpecificGFlags.PerProcessFlags;
 import com.yugabyte.yw.common.inject.StaticInjectorHolder;
@@ -33,15 +35,19 @@ import com.yugabyte.yw.models.helpers.CommonUtils;
 import com.yugabyte.yw.models.helpers.NodeDetails;
 import com.yugabyte.yw.models.helpers.PlacementInfo;
 import com.yugabyte.yw.models.helpers.ProxyConfig;
+import com.yugabyte.yw.models.helpers.StateTransitionDetails;
+import com.yugabyte.yw.models.helpers.TaskType;
 import com.yugabyte.yw.models.helpers.TransactionUtil;
 import io.ebean.DB;
 import io.ebean.ExpressionList;
 import io.ebean.Finder;
 import io.ebean.Model;
 import io.ebean.SqlQuery;
+import io.ebean.SqlRow;
 import io.ebean.annotation.DbJson;
 import io.ebean.annotation.Transactional;
 import io.ebean.annotation.TxIsolation;
+import io.ebean.annotation.WhenModified;
 import jakarta.persistence.CascadeType;
 import jakarta.persistence.Column;
 import jakarta.persistence.Entity;
@@ -53,6 +59,7 @@ import jakarta.persistence.Transient;
 import jakarta.persistence.UniqueConstraint;
 import java.util.ArrayList;
 import java.util.Collection;
+import java.util.Collections;
 import java.util.Comparator;
 import java.util.Date;
 import java.util.HashMap;
@@ -77,7 +84,7 @@ import org.apache.commons.lang3.StringUtils;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 import org.slf4j.MDC;
-import org.yb.client.YBClient;
+import org.yb.client.YBClientApi;
 import play.data.validation.Constraints;
 import play.libs.Json;
 
@@ -97,11 +104,17 @@ public class Universe extends Model {
   public static final String NEW_INSTALL_GFLAGS = "new_install_gflags";
   // Flag for whether we have https on for master/tserver UI
   public static final String HTTPS_ENABLED_UI = "httpsEnabledUI";
+  // Set when the universe's node_exporters are configured to serve HTTPS. Prometheus, the OTel
+  // collector and the exporter configuration all read this one value, so they cannot disagree.
+  public static final String NODE_EXPORTER_HTTPS = "nodeExporterHttps";
   // Whether all the Kubernetes resources are labeled with universe
   // name, zone name, etc.
   public static final String LABEL_K8S_RESOURCES = "labelK8sResources";
   public static final String K8S_SET_MASTER_EXISTING_UNIVERSE_GFLAG =
       "k8sSetMasterJoinExistingUniverseGflag";
+  // Set on K8s universes created since helm overrides started carrying new install gflags. Older
+  // K8s universes have them saved but have always run without them.
+  public static final String K8S_APPLY_NEW_INSTALL_GFLAGS = "k8sApplyNewInstallGflags";
   public static final String VOLUME_MIGRATED = "volumeMigrated";
 
   // This is a key lock for Universe by UUID.
@@ -123,6 +136,22 @@ public class Universe extends Model {
     return universe;
   }
 
+  public static Universe getOrNotFound(UUID universeUUID, UUID customerUUID) {
+    Customer customer = Customer.getOrNotFound(customerUUID);
+    Universe universe = getOrNotFound(universeUUID);
+
+    MDC.put("universe-id", universeUUID.toString());
+    MDC.put("cluster-id", universeUUID.toString());
+
+    if (!universe.getCustomerId().equals(customer.getId())) {
+      throw new PlatformServiceException(
+          NOT_FOUND,
+          String.format("Universe %s not found for Customer %s", universeUUID, customer.getUuid()));
+    }
+
+    return universe;
+  }
+
   public enum HelmLegacy {
     V3,
     V2TO3
@@ -141,6 +170,13 @@ public class Universe extends Model {
   @Column(nullable = false)
   @JsonFormat(shape = JsonFormat.Shape.STRING, pattern = "yyyy-MM-dd'T'HH:mm:ss'Z'")
   private Date creationDate;
+
+  // Advanced on every Ebean save/update, including save(false). Used as the revision
+  // source for HTTP conditional GET ETags, not the optimistic-lock version.
+  @WhenModified
+  @Column
+  @JsonFormat(shape = JsonFormat.Shape.STRING, pattern = "yyyy-MM-dd'T'HH:mm:ss'Z'")
+  private Date updateTime;
 
   // The universe name.
   private String name;
@@ -183,9 +219,27 @@ public class Universe extends Model {
 
   @Transient private UniverseDefinitionTaskParams universeDetails;
 
+  @DbJson
+  @Column(columnDefinition = "TEXT")
+  private StateTransitionDetails stateTransitionDetails;
+
+  @JsonIgnore
+  public StateTransitionDetails getStateTransitionDetails() {
+    return stateTransitionDetails;
+  }
+
+  @JsonIgnore
+  public void setStateTransitionDetails(StateTransitionDetails stateTransitionDetails) {
+    this.stateTransitionDetails = stateTransitionDetails;
+  }
+
   public void setUniverseDetails(UniverseDefinitionTaskParams details) {
-    universeDetailsJson = Json.stringify(Json.toJson(details));
+    universeDetailsJson = toStoredDetailsJson(details);
     universeDetails = details;
+  }
+
+  private static String toStoredDetailsJson(UniverseDefinitionTaskParams details) {
+    return Json.stringify(RedactingService.filterSecretFieldsForStorage(Json.toJson(details)));
   }
 
   public void resetVersion() {
@@ -269,10 +323,7 @@ public class Universe extends Model {
     universe.setCustomerId(customerId);
     // Create the default universe details. This should be updated after creation.
     universe.universeDetails = taskParams;
-    universe.universeDetailsJson =
-        Json.stringify(
-            RedactingService.filterSecretFields(
-                Json.toJson(universe.universeDetails), RedactionTarget.APIS));
+    universe.universeDetailsJson = toStoredDetailsJson(universe.universeDetails);
     universe.swamperConfigWritten = true;
     LOG.info(
         "Created db entry for universe {} [{}]", universe.getName(), universe.getUniverseUUID());
@@ -334,6 +385,62 @@ public class Universe extends Model {
     return rawList.stream().peek(Universe::fillUniverseDetails).collect(Collectors.toSet());
   }
 
+  /** The identity of a universe, read without its details. */
+  public record Summary(UUID universeUUID, String name, Long customerId) {}
+
+  /**
+   * Returns the uuid, name and customer of all universes that have a customer, without loading or
+   * parsing their details. For jobs that go over all universes and load each one when they process
+   * it.
+   */
+  /**
+   * Returns whether the universe is busy with a task, as {@link
+   * UniverseDefinitionTaskParams#isUniverseBusyByTask()} does, reading only the two fields that
+   * decide it rather than loading and parsing the universe details. Empty if the universe doesn't
+   * exist or has no details.
+   */
+  public static Optional<Boolean> isUniverseBusyByTask(UUID universeUUID) {
+    SqlRow row =
+        DB.sqlQuery(
+                "select json_typeof(universe_details_json::json) = 'object' as has_details,"
+                    + " (universe_details_json::json)->>'updateInProgress' as update_in_progress,"
+                    + " (universe_details_json::json)->>'updatingTask' as updating_task"
+                    + " from universe where universe_uuid = :universeUUID")
+            .setParameter("universeUUID", universeUUID)
+            .findOne();
+    if (row == null || !Boolean.TRUE.equals(row.getBoolean("has_details"))) {
+      return Optional.empty();
+    }
+    boolean updateInProgress = Boolean.parseBoolean(row.getString("update_in_progress"));
+    String updatingTaskName = row.getString("updating_task");
+    TaskType updatingTask = null;
+    if (updatingTaskName != null) {
+      try {
+        updatingTask = TaskType.valueOf(updatingTaskName);
+      } catch (IllegalArgumentException e) {
+        // An unknown task is not one of the backup tasks, so it keeps the universe busy.
+        return Optional.of(updateInProgress);
+      }
+    }
+    return Optional.of(
+        UniverseDefinitionTaskParams.isUniverseBusyByTask(updateInProgress, updatingTask));
+  }
+
+  public static List<Summary> getSummaries() {
+    return getSummaries(find.query().where().isNotNull("customerId"));
+  }
+
+  /** Returns the uuid, name and customer of the customer's universes, without their details. */
+  public static List<Summary> getSummaries(Customer customer) {
+    return getSummaries(find.query().where().eq("customerId", customer.getId()));
+  }
+
+  private static List<Summary> getSummaries(ExpressionList<Universe> query) {
+    return query.select("universeUUID, name, customerId").findList().stream()
+        .map(u -> new Summary(u.getUniverseUUID(), u.getName(), u.getCustomerId()))
+        .collect(Collectors.toList());
+  }
+
   public static Set<Universe> getAllWithoutResources(Customer customer) {
     return getAllWithoutResources(customer, null);
   }
@@ -354,9 +461,25 @@ public class Universe extends Model {
     return rawList.stream().peek(Universe::fillUniverseDetails).collect(Collectors.toSet());
   }
 
+  /** Which of the given universe UUIDs exist. Fetches only the IDs, not the universe details. */
+  public static Set<UUID> getExistingUUIDs(Collection<UUID> uuids) {
+    if (uuids.isEmpty()) {
+      return Collections.emptySet();
+    }
+    ExpressionList<Universe> query = find.query().where();
+    CommonUtils.appendInClause(query, "universeUUID", uuids);
+    return new HashSet<>(query.findIds());
+  }
+
   public static Set<Universe> getUniversesForSwamperConfigUpdate() {
     List<Universe> rawList = find.query().where().eq("swamperConfigWritten", false).findList();
     return rawList.stream().peek(Universe::fillUniverseDetails).collect(Collectors.toSet());
+  }
+
+  private static Universe getOrHttpError(UUID universeUUID, int statusCode) {
+    return maybeGet(universeUUID)
+        .orElseThrow(
+            () -> new PlatformServiceException(statusCode, "Cannot find universe " + universeUUID));
   }
 
   /**
@@ -365,10 +488,11 @@ public class Universe extends Model {
    * @return the universe object
    */
   public static Universe getOrBadRequest(UUID universeUUID) {
-    return maybeGet(universeUUID)
-        .orElseThrow(
-            () ->
-                new PlatformServiceException(BAD_REQUEST, "Cannot find universe " + universeUUID));
+    return getOrHttpError(universeUUID, BAD_REQUEST);
+  }
+
+  public static Universe getOrNotFound(UUID universeUUID) {
+    return getOrHttpError(universeUUID, NOT_FOUND);
   }
 
   public static Optional<Universe> maybeGet(UUID universeUUID) {
@@ -385,12 +509,17 @@ public class Universe extends Model {
     return Optional.of(universe);
   }
 
-  public static Set<Universe> getAllPresent(Set<UUID> universeUUIDs) {
-    return universeUUIDs.stream()
-        .map(Universe::maybeGet)
-        .filter(Optional::isPresent)
-        .map(Optional::get)
-        .collect(Collectors.toSet());
+  /**
+   * Lightweight projection for conditional GET: loads only identity + {@code updateTime}, without
+   * {@code universe_details_json} or Jackson deserialization.
+   */
+  public static Optional<Universe> findRevision(Long customerId, UUID universeUUID) {
+    return find.query()
+        .select("universeUUID, customerId, updateTime")
+        .where()
+        .eq("universeUUID", universeUUID)
+        .eq("customerId", customerId)
+        .findOneOrEmpty();
   }
 
   public static Universe getUniverseByName(String universeName) {
@@ -643,6 +772,31 @@ public class Universe extends Model {
     Collection<NodeDetails> nodes = getNodes();
     for (NodeDetails node : nodes) {
       if (node.nodeName != null && node.nodeName.equals(nodeName)) {
+        return Optional.of(node);
+      }
+    }
+    return Optional.empty();
+  }
+
+  /**
+   * Returns details about a single node in the universe, looked up by its stable node UUID.
+   *
+   * <p>Prefer this over {@link #getNode(String)} for K8s subtasks whose node reference can outlive
+   * a rename of {@code NodeDetails.nodeName} (see {@code KubernetesCommandExecutor.processNodeInfo}
+   * which can rebuild the node set when {@code PlacementInfoUtil.isMultiAZ(provider)} flips).
+   *
+   * @return details about a node, null if it does not exist.
+   */
+  public NodeDetails getNodeByUuid(UUID nodeUuid) {
+    return maybeGetNodeByUuid(nodeUuid).orElse(null);
+  }
+
+  public Optional<NodeDetails> maybeGetNodeByUuid(UUID nodeUuid) {
+    if (nodeUuid == null) {
+      return Optional.empty();
+    }
+    for (NodeDetails node : getNodes()) {
+      if (nodeUuid.equals(node.nodeUuid)) {
         return Optional.of(node);
       }
     }
@@ -919,18 +1073,22 @@ public class Universe extends Model {
     return getHostPortsString(getTServersInPrimaryCluster(), ServerType.TSERVER, PortType.RPC);
   }
 
+  public CertificateInfo getCertificateInfoNodeToNode() {
+    UniverseDefinitionTaskParams details = this.getUniverseDetails();
+    if (details.rootCA != null && details.getPrimaryCluster().userIntent.enableNodeToNodeEncrypt) {
+      return CertificateInfo.getOrBadRequest(details.rootCA);
+    }
+    return null;
+  }
+
   /**
    * Returns the certificate path in case node to node TLS is enabled.
    *
    * @return path to the certfile.
    */
   public String getCertificateNodetoNode() {
-    UniverseDefinitionTaskParams details = this.getUniverseDetails();
-    if (details.getPrimaryCluster().userIntent.enableNodeToNodeEncrypt) {
-      // This means there must be a root CA associated with it.
-      return CertificateInfo.get(details.rootCA).getCertificate();
-    }
-    return null;
+    CertificateInfo certInfo = getCertificateInfoNodeToNode();
+    return certInfo != null ? certInfo.getCertificate() : null;
   }
 
   /**
@@ -1061,10 +1219,7 @@ public class Universe extends Model {
    */
   public void save(boolean incrementVersion) {
     // Update the universe details json.
-    this.universeDetailsJson =
-        Json.stringify(
-            RedactingService.filterSecretFields(
-                Json.toJson(universeDetails), RedactionTarget.APIS));
+    this.universeDetailsJson = toStoredDetailsJson(universeDetails);
     this.setVersion(incrementVersion ? this.getVersion() + 1 : this.getVersion());
     super.save();
   }
@@ -1080,6 +1235,24 @@ public class Universe extends Model {
   }
 
   /**
+   * Returns the list of nodes in a given cluster and provider in the universe.
+   *
+   * @param clusterUUID UUID of the cluster to get the list of nodes.
+   * @param providerUUID UUID of the provider to filter nodes.
+   * @return a collection of nodes in a given cluster in this universe.
+   */
+  public Collection<NodeDetails> getProviderNodesInCluster(UUID clusterUUID, UUID providerUUID) {
+    Cluster cluster = getUniverseDetails().getClusterByUuid(clusterUUID);
+    if (cluster == null) {
+      return Collections.emptyList();
+    }
+    Set<NodeDetails> nodesInCluster = getUniverseDetails().getNodesInCluster(clusterUUID);
+    return nodesInCluster.stream()
+        .filter(n -> Objects.equals(cluster.getProviderUUIDForNode(n), providerUUID))
+        .collect(Collectors.toList());
+  }
+
+  /**
    * Get deployment mode of node (on-prem/kubernetes/cloud provider)
    *
    * @param node - node to get info on
@@ -1091,7 +1264,7 @@ public class Universe extends Model {
     }
     UniverseDefinitionTaskParams.Cluster cluster =
         getUniverseDetails().getClusterByUuid(node.placementUuid);
-    return cluster.userIntent.providerType;
+    return cluster.getProviderCloudType(node);
   }
 
   /**
@@ -1102,6 +1275,47 @@ public class Universe extends Model {
    */
   public Cluster getCluster(UUID clusterUUID) {
     return getUniverseDetails().getClusterByUuid(clusterUUID);
+  }
+
+  /**
+   * Intent of {@code node}'s cluster that knows the node's provider. An edit that adds a provider
+   * creates nodes in it before the stored intent is updated; for such a node the edit's target
+   * intent from the state transition details is returned. Falls back to the stored intent.
+   *
+   * @throws IllegalStateException if neither the stored nor the target state has the cluster
+   */
+  public UserIntent getUserIntentForNode(NodeDetails node) {
+    Cluster stored = getCluster(node.placementUuid);
+    Optional<UUID> outsideProvider =
+        stored == null
+            ? Optional.ofNullable(node.azUuid)
+                .flatMap(AvailabilityZone::maybeGet)
+                .map(az -> az.getProvider().getUuid())
+            : stored.getProviderOfNodeOutsidePlacement(node).map(Provider::getUuid);
+    if (stored != null && outsideProvider.isEmpty()) {
+      return stored.userIntent;
+    }
+    UserIntent target = null;
+    if (stateTransitionDetails != null) {
+      try {
+        Cluster cluster =
+            stateTransitionDetails.getTargetUniverseDetails().getClusterByUuid(node.placementUuid);
+        target = cluster == null ? null : cluster.userIntent;
+      } catch (RuntimeException e) {
+        LOG.warn("Cannot read the target state of universe {}", getUniverseUUID(), e);
+      }
+    }
+    if (target != null
+        && (stored == null
+            || outsideProvider.isEmpty()
+            || target.getAllProviderUUIDs().contains(outsideProvider.get()))) {
+      return target;
+    }
+    if (stored == null) {
+      throw new IllegalStateException(
+          "No cluster " + node.placementUuid + " for node " + node.nodeName);
+    }
+    return stored.userIntent;
   }
 
   /**
@@ -1151,7 +1365,7 @@ public class Universe extends Model {
   private HostAndPort getMasterLeaderInternal() {
     final YBClientService ybService =
         StaticInjectorHolder.injector().instanceOf(YBClientService.class);
-    try (YBClient client = ybService.getUniverseClient(this)) {
+    try (YBClientApi client = ybService.getUniverseClient(this)) {
       return client.getLeaderMasterHostAndPort();
     } catch (Exception e) {
       throw Throwables.propagate(e);
@@ -1168,6 +1382,24 @@ public class Universe extends Model {
   @JsonIgnore
   public NodeDetails getMasterLeaderNode() {
     return getNodeByPrivateIP(getMasterLeaderHostText());
+  }
+
+  /**
+   * Find the current master leader node, failing loudly when it is missing. Prefer this over {@link
+   * #getMasterLeaderNode()} on paths that cannot make progress without a master leader, so that a
+   * missing leader surfaces as an actionable error instead of a NullPointerException.
+   *
+   * @return NodeDetails of the master leader, never null
+   * @throws RuntimeException if the universe has no reachable master leader
+   */
+  @JsonIgnore
+  public NodeDetails getMasterLeaderNodeOrThrow() {
+    NodeDetails masterLeaderNode = getMasterLeaderNode();
+    if (masterLeaderNode == null) {
+      throw new IllegalStateException(
+          "Could not find the master leader node in universe " + getUniverseUUID());
+    }
+    return masterLeaderNode;
   }
 
   /**
@@ -1248,21 +1480,21 @@ public class Universe extends Model {
         .collect(Collectors.toSet());
   }
 
-  public static Set<Universe> universeDetailsIfReleaseExists(String version) {
-    Set<Universe> universes = new HashSet<Universe>();
-    Customer.getAll()
-        .forEach(customer -> universes.addAll(Customer.get(customer.getUuid()).getUniverses()));
+  public static Set<Universe> universeDetailsIfReleaseExists(String ybSoftwareVersion) {
     Set<Universe> universesWithGivenRelease = new HashSet<Universe>();
-    for (Universe u : universes) {
-      List<Cluster> clusters = u.getUniverseDetails().clusters;
-      for (Cluster c : clusters) {
-        if (c.userIntent.ybSoftwareVersion != null
-            && c.userIntent.ybSoftwareVersion.equals(version)) {
-          universesWithGivenRelease.add(u);
-          break;
-        }
-      }
-    }
+    Customer.getAll().stream()
+        .flatMap(customer -> customer.getUniverses().stream())
+        .forEach(
+            u -> {
+              List<Cluster> clusters = u.getUniverseDetails().clusters;
+              for (Cluster c : clusters) {
+                if (c.userIntent.ybSoftwareVersion != null
+                    && c.userIntent.ybSoftwareVersion.equals(ybSoftwareVersion)) {
+                  universesWithGivenRelease.add(u);
+                  break;
+                }
+              }
+            });
     return universesWithGivenRelease;
   }
 
@@ -1290,6 +1522,36 @@ public class Universe extends Model {
     return find.query().where().eq("customer_id", customerId).findSet().stream()
         .peek(Universe::fillUniverseDetails)
         .collect(Collectors.toSet());
+  }
+
+  /**
+   * Returns node prefixes for all universes belonging to a customer without loading full universe
+   * details.
+   */
+  public static Set<String> getNodePrefixesForCustomer(Long customerId) {
+    String query =
+        "select universe_details_json::jsonb->>'nodePrefix' as node_prefix from universe"
+            + " where customer_id = :customerId"
+            + " and universe_details_json::jsonb->>'nodePrefix' is not null";
+    return customerSqlQuery(query, customerId).findList().stream()
+        .map(row -> row.getString("node_prefix"))
+        .filter(StringUtils::isNotBlank)
+        .collect(Collectors.toSet());
+  }
+
+  public static List<UUID> findUniverseUuidsByNodePrefix(Long customerId, String nodePrefix) {
+    String query =
+        "select universe_uuid from universe"
+            + " where customer_id = :customerId"
+            + " and universe_details_json::jsonb->>'nodePrefix' = :nodePrefix";
+    SqlQuery sqlQuery = customerSqlQuery(query, customerId).setParameter("nodePrefix", nodePrefix);
+    return sqlQuery.findList().stream()
+        .map(row -> (UUID) row.get("universe_uuid"))
+        .collect(Collectors.toList());
+  }
+
+  private static SqlQuery customerSqlQuery(String query, Long customerId) {
+    return DB.sqlQuery(query).setParameter("customerId", customerId);
   }
 
   static boolean isUniversePaused(UUID uuid) {
@@ -1340,6 +1602,43 @@ public class Universe extends Model {
         && (Util.compareYbVersions(ybSoftwareVersion, "2.17.1.0-b13", true) > 0);
   }
 
+  // Exporter TLS is on for every node or none, and needs the user-level unit, the only layout whose
+  // exporter can read the node-to-node certificate, on every node still running. Unrecorded nodes
+  // count as not USER. Universes without a node_exporter that node-agent manages never get here.
+  public static boolean shouldEnableNodeExporterHttps(
+      Universe universe, boolean isNodeExporterTlsEnabled) {
+    UniverseDefinitionTaskParams details = universe.getUniverseDetails();
+    if (!isNodeExporterTlsEnabled
+        || !details.getPrimaryCluster().userIntent.enableNodeToNodeEncrypt) {
+      return false;
+    }
+    List<NodeDetails> nodes =
+        details.nodeDetailsSet.stream()
+            .filter(Universe::isNodeExporterManaged)
+            .collect(Collectors.toList());
+    return !nodes.isEmpty()
+        && nodes.stream()
+            .allMatch(n -> n.nodeExporterSystemdLevel == NodeDetails.NodeExporterSystemdLevel.USER);
+  }
+
+  // A node counts until its servers are gone: one being removed still runs its exporter, so a
+  // full move turns TLS on only after the old nodes have left.
+  public static boolean isNodeExporterManaged(NodeDetails node) {
+    switch (node.state) {
+      case Removed:
+      case Decommissioned:
+      case Terminated:
+        return false;
+      default:
+        return true;
+    }
+  }
+
+  @JsonIgnore
+  public boolean isNodeExporterHttps() {
+    return "true".equals(getConfig().get(NODE_EXPORTER_HTTPS));
+  }
+
   public Optional<TaskInfo> maybeGetLastTaskInfo() {
     if (getUniverseDetails().updatingTaskUUID != null
         && getUniverseDetails().updatingTask != null) {
@@ -1366,6 +1665,7 @@ public class Universe extends Model {
   @PostRemove
   public void cleanupUniverse() {
     RoleBindingUtil.cleanupRoleBindings(ResourceType.UNIVERSE, this.getUniverseUUID());
+    RuntimeConfigCacheInvalidator.invalidateScopeForDeletedEntity(getUniverseUUID());
   }
 
   @JsonIgnore

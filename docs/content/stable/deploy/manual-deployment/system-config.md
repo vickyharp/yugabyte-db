@@ -16,6 +16,7 @@ Perform the following configuration on each node in the cluster:
 1. Set up time synchronization.
 1. Set ulimits.
 1. Enable transparent hugepages.
+1. Configure cgroups for multitenancy (optional).
 
 Keep in mind that, although YugabyteDB is PostgreSQL compatible and runs a PostgreSQL process, it is not a PostgreSQL distribution. The PostgreSQL it runs doesn't need the same OS and system resources that open source PostgreSQL requires. For this reason, the kernel configuration requirements are different.
 
@@ -32,6 +33,84 @@ To install chrony, run:
 ```sh
 $ sudo yum install -y chrony
 ```
+
+### Configure chrony
+
+YugabyteDB shuts down a YB-TServer or YB-Master when it detects clock skew larger than `--max_clock_skew_usec` (500 ms by default). Configure chrony so that synchronization stays accurate, and so that it draws on time sources that are themselves highly available and accurate.
+
+On cloud service providers, use the provider's link-local time service. On-premises, configure several independent sources in chrony, and spread them across availability zones or regions.
+
+An example `chrony.conf` for an on-premises deployment with several time sources:
+
+```
+server ntp1.example.internal prefer iburst minpoll 4 maxpoll 4 maxdelay 0.1
+server ntp2.example.internal prefer iburst minpoll 4 maxpoll 4 maxdelay 0.1
+server ntp3.example.internal prefer iburst minpoll 4 maxpoll 4 maxdelay 0.1
+server ntp4.example.internal prefer iburst minpoll 4 maxpoll 4 maxdelay 0.1
+
+minsources 2
+maxdistance 0.1
+maxclockerror 50
+
+logchange 0.1
+logdir /var/log/chrony
+log measurements statistics tracking
+
+rtcsync
+
+# Sources from DHCP arrive without the minpoll and maxpoll options above.
+# sourcedir /run/chrony-dhcp
+```
+
+- `minpoll 4 maxpoll 4` fixes the polling interval at 16 seconds. This is required if you use [ClockBound](#configure-clockbound), and is recommended regardless.
+- `minsources` defaults to 1, letting one source steer the clock while every other source disagrees. Use at least 2, and more if you have more sources.
+- `maxdistance` defaults to 3 seconds, six times the default skew threshold, so it never rejects a source. Keep it well below `--max_clock_skew_usec`.
+- Use time servers that smear leap seconds.
+
+### Verify clock synchronization
+
+Use `chronyc tracking` to check how closely the node follows its source:
+
+```output
+Reference ID    : C0A80A0B (ntp1.example.internal)
+Stratum         : 3
+System time     : 0.000000241 seconds fast of NTP time
+Last offset     : -0.000001108 seconds
+Residual freq   : +0.000 ppm
+Root delay      : 0.000198441 seconds
+Root dispersion : 0.000387219 seconds
+Update interval : 16.0 seconds
+Leap status     : Normal
+```
+
+In this example, Leap status is "Normal", the offsets are well under a millisecond, and Update interval matches the configured 16 seconds. The clock error , calculated as Root dispersion plus half of Root delay plus System time, is 0.49 ms. With ClockBound, clock error must also stay below `clockbound_clock_error_estimate_usec`.
+
+The same fields on a node that is not synchronized closely enough:
+
+```output
+System time     : 0.087412663 seconds slow of NTP time
+Residual freq   : -58.229 ppm
+Root delay      : 0.000241883 seconds
+Root dispersion : 0.104778310 seconds
+Update interval : 1024.0 seconds
+```
+
+Clock error is now 192 ms, over a third of the default 500 ms skew threshold, and the residual frequency is implausible for a stable clock. The 1024-second update interval also shows that `maxpoll` is not taking effect, usually because sources are being loaded from `sourcedir`, `confdir`, or `include`.
+
+Use `chronyc sources` to check the individual sources:
+
+```output
+MS Name/IP address         Stratum Poll Reach LastRx Last sample
+===============================================================================
+^* ntp1.example.internal         2   4   377     9   -142ns[ -160ns] +/-  412us
+^+ ntp2.example.internal         2   4   377    12  +2891ns[+2874ns] +/-  438us
+^x ntp3.example.internal         2   4   377     5   +487ms[ +487ms] +/- 6021us
+^+ ntp4.example.internal         2   4   377     7  -1067ns[-1049ns] +/-  447us
+```
+
+`ntp1` is selected (`*`), and `ntp2` and `ntp4` are combined with it (`+`); all three are reachable (`Reach 377`, meaning the last eight polls succeeded) and agree to within microseconds.
+
+`ntp3` is marked `x`: chrony has classified it as a falseticker because it disagrees with the other sources by 487 ms. Correct or replace it.
 
 ### Configure Precision Time Protocol
 
@@ -52,6 +131,10 @@ sudo bash ./bin/configure_ptp.sh
 Although optional, configuring ClockBound improves clock accuracy by several orders of magnitude. ClockBound requires chrony and can be used in conjunction with PTP.
 
 ClockBound is supported on AWS and GCP. Azure is not supported.
+
+{{< note title="YugabyteDB Anywhere" >}}
+In YugabyteDB Anywhere, ClockBound is automatically configured during node provisioning. When deploying to AWS or GCP, the universe creation task sets the [time_source](../../../reference/configuration/yb-master/#time-source) flag to `clockbound`. ClockBound is not supported for Azure or Kubernetes in YugabyteDB Anywhere.
+{{< /note >}}
 
 Configure ClockBound using the `configure_clockbound.sh` script in the bin directory of your YugabyteDB home directory as follows:
 
@@ -118,7 +201,7 @@ POSIX message queues     (bytes, -q) 819200
 real-time priority              (-r) 0
 stack size              (kbytes, -s) 8192
 cpu time               (seconds, -t) unlimited
-max user processes              (-u) 12000
+max user processes              (-u) 64000
 virtual memory          (kbytes, -v) unlimited
 file locks                      (-x) unlimited
 ```
@@ -131,12 +214,12 @@ You can change values by substituting the `-n` option for any possible value in 
 $ ulimit -n <value>
 ```
 
-```sh
+```output
 -f (file size): unlimited
 -t (cpu time): unlimited
 -v (virtual memory): unlimited [1]
 -l (locked-in-memory size): unlimited
--n (open files): 64000
+-n (open files): 1048576
 -m (memory size): unlimited [1] [2]
 -u (processes/threads): 64000
 ```
@@ -160,14 +243,14 @@ Changes made using ulimit may revert following a system restart depending on the
 *                -       msgqueue        819200
 *                -       stack           8192
 *                -       cpu             unlimited
-*                -       nproc           12000
+*                -       nproc           64000
 *                -       locks           unlimited
 ```
 
 On CentOS, `/etc/security/limits.d/20-nproc.conf` must also be configured to match.
 
 ```conf
-*          soft    nproc     12000
+*          soft    nproc     64000
 ```
 
 After changing a ulimit setting in `/etc/security/limits.conf`, you will need to log out and back in. To update system processes, you may need to restart.
@@ -175,7 +258,7 @@ After changing a ulimit setting in `/etc/security/limits.conf`, you will need to
 {{< note title="Using other distributions" >}}
 If you're using a desktop-distribution, such as ubuntu-desktop, the preceding settings may not suffice. The operating system needs additional steps to change ulimit for GUI login.
 
-In the case of ubuntu-desktop, in `/etc/systemd/user.conf` and `/etc/systemd/system.conf`, add `DefaultLimitNOFILE=64000` at the end of file.
+In the case of ubuntu-desktop, in `/etc/systemd/user.conf` and `/etc/systemd/system.conf`, add `DefaultLimitNOFILE=1048576` at the end of file.
 
 Something similar may be needed for other distributions.
 {{< /note >}}
@@ -209,6 +292,28 @@ If running on a virtual machine, execute the following to tune kernel settings:
     sysctl vm.max_map_count
     ```
 
+On all nodes, including bare metal, configure the parameter `vm.overcommit_memory` as follows:
+
+```sh
+sudo sysctl -w vm.overcommit_memory=1
+sudo bash -c 'sysctl vm.overcommit_memory=1 >> /etc/sysctl.conf'
+```
+
+With `1`, the kernel doesn't refuse memory requests based on its estimate of free memory. If a node runs out of memory, the Linux OOM killer handles it.
+
+{{< warning title="ARM nodes that use 64 KiB memory pages" >}}
+Setting `vm.overcommit_memory=1` is especially important on ARM (aarch64) nodes whose Linux kernel uses 64 KiB memory pages and is older than version 5.2. With the default setting (`0`), these kernels can refuse a memory request while about 8% of the node's memory is still free or in the page cache, and the YugabyteDB process that made the request stops. This happens because, with transparent hugepages enabled, a kernel that uses 64 KiB pages keeps a much larger memory reserve.
+
+This applies to:
+
+- Red Hat Enterprise Linux 8 for ARM and distributions based on it, including AlmaLinux 8, Rocky Linux 8, CentOS Stream 8, and Oracle Linux 8 with the Red Hat Compatible Kernel. Their ARM kernel always uses 64 KiB pages.
+- Any other kernel older than 5.2 that was built with 64 KiB pages.
+
+Kernels 5.2 and later don't refuse requests this way, even with 64 KiB pages. This includes the optional `kernel-64k` kernel for Red Hat Enterprise Linux 9 and distributions based on it, the Unbreakable Enterprise Kernel Release 6 for ARM, and Ubuntu's `-64k` kernels.
+
+To check a node, run `getconf PAGESIZE`, which prints `65536` on a kernel that uses 64 KiB pages, and `uname -r`, which prints the kernel version.
+{{< /warning >}}
+
 ### Using systemd
 
 If you're using [systemd](https://systemd.io/) to start the processes, and the ulimits are not propagated, add the ulimits in the `Service` section of the systemd configuration file:
@@ -240,7 +345,7 @@ LimitCORE=      | ulimit -c            | infinity |
 LimitRSS=       | ulimit -m            | infinity |
 LimitNOFILE=    | ulimit -n            | 1048576  |
 LimitAS=        | ulimit -v            | infinity |
-LimitNPROC=     | ulimit -u            | 12000  |
+LimitNPROC=     | ulimit -u            | 64000  |
 LimitMEMLOCK=   | ulimit -l            | 64 |
 LimitLOCKS=     | ulimit -x            | infinity |
 LimitSIGPENDING=| ulimit -i            | 119934 |
@@ -303,3 +408,15 @@ For example, on RHEL or CentOS 7 or 8, using grub2, you can use the following st
     ```
 
 1. Reboot the system.
+
+## Configure cgroups for multitenancy
+
+If you intend to use [multitenancy](../../../additional-features/multitenancy/), you need to configure a cgroup that:
+
+- has the CPU controller available (cgroups v2 only);
+- is writable by the YB-TServer process; and
+- is a leaf cgroup not managed by any other process (no other process moves processes in or out of it, or creates cgroups underneath it).
+
+Creating this cgroup and granting write access generally requires root privileges (running the YB-TServer afterwards does not). The exact steps depend on your operating system and how you run the YB-TServer.
+
+For information on multitenancy and setup, refer to [Set up multitenancy](../../../additional-features/multitenancy/set-up/).

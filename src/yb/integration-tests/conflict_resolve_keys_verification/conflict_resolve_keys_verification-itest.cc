@@ -68,6 +68,7 @@ class ConflictResolveKeysVerificationITest : public ExternalMiniClusterITestBase
       "--ysql_enable_auto_analyze=false",
       "--ysql_yb_ddl_transaction_block_enabled=true",
       "--enable_object_locking_for_table_locks=true",
+      "--ysql_enable_concurrent_ddl=true",
       "--allowed_preview_flags_csv=skip_prefix_locks",
       "--yb_enable_read_committed_isolation"
     };
@@ -233,8 +234,8 @@ class ConflictResolveKeysVerificationITest : public ExternalMiniClusterITestBase
         R"(\{\s*physical:\s*\d+(?:\s+logical:\s*\d+)?(?:\s+w:\s*\d+)?\s*\})");
     result = std::regex_replace(result, physical_pattern, "{ days: 0 time: 0 }");
 
-    // replace { days: 20323 time: 00:36:36.771470 } to { days: 0 time: 0 }
-    std::regex ht_pattern(R"(\{ days: [^\}]*\})");
+    // replace { years: 55 days: 167 time: 00:36:36.771470 } to { days: 0 time: 0 }
+    std::regex ht_pattern(R"(\{ (?:years: \d+ )?days: [^\}]*\})");
     result = std::regex_replace(result, ht_pattern, "{ days: 0 time: 0 }");
 
     // Replace 'status_tablet: <hex_string>' with 'status_tablet: 0'

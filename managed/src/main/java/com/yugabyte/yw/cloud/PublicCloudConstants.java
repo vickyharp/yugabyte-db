@@ -47,6 +47,14 @@ public class PublicCloudConstants {
   public static final String GP3_PIOPS = "gp3.piops";
   public static final String GP3_THROUGHPUT = "gp3.throughput";
 
+  /** OCI meter PriceComponent codes (rates, not per-shape SKUs). */
+  public static final String OCI_COMPUTE_OCPU_FORMAT = "oci.compute.%s.ocpu";
+
+  public static final String OCI_COMPUTE_MEMORY_FORMAT = "oci.compute.%s.memory";
+  public static final String OCI_COMPUTE_NVME_FORMAT = "oci.compute.%s.nvme";
+  public static final String OCI_BLOCK_STORAGE = "oci.block.storage";
+  public static final String OCI_BLOCK_VPU = "oci.block.vpu";
+
   public enum Tenancy {
     Shared,
     Dedicated,
@@ -126,6 +134,10 @@ public class PublicCloudConstants {
     Premium_LRS(Common.CloudType.azu),
     PremiumV2_LRS(Common.CloudType.azu, new Pair<>(3000, 80_000), new Pair<>(1, 1200)),
     UltraSSD_LRS(Common.CloudType.azu, new Pair<>(100, 160_000), new Pair<>(1, 3814)),
+    // OCI Block Volume storage types
+    OCI_Balanced(Common.CloudType.oci),
+    OCI_HigherPerformance(Common.CloudType.oci),
+    OCI_LowerCost(Common.CloudType.oci),
     Local(Common.CloudType.local);
 
     @Getter private final Common.CloudType cloudType;

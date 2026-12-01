@@ -14,6 +14,7 @@
 
 #include "yb/client/client-test-util.h"
 #include "yb/client/table_info.h"
+#include "yb/common/ddl_mode-test-util.h"
 #include "yb/util/async_util.h"
 #include "yb/util/backoff_waiter.h"
 #include "yb/util/test_thread_holder.h"
@@ -42,8 +43,6 @@ class PgAlterTableTest : public LibPqTestBase, public testing::WithParamInterfac
         // Add flags to enable packed row feature.
         options->extra_master_flags.push_back("--enable_automatic_tablet_splitting=false");
         options->extra_tserver_flags.push_back("--ysql_enable_packed_row=true");
-        options->extra_tserver_flags.push_back(
-            "--allowed_preview_flags_csv=ysql_use_packed_row_v2");
         options->extra_tserver_flags.push_back(Format(
             "--ysql_use_packed_row_v2=$0",
             GetParam() == StorageFormat::PackedRowsV2 ? "true" : "false"));
@@ -178,8 +177,8 @@ class PgAlterTableConcurrencyTest : public PgAlterTableTest {
     PgAlterTableTest::UpdateMiniClusterOptions(opts);
     // This test verifies behavior without table-level locking and transactional DDL.
     // Both features are disabled to concurrent inserts during ALTER TABLE.
-    opts->extra_tserver_flags.emplace_back("--enable_object_locking_for_table_locks=false");
-    opts->extra_tserver_flags.emplace_back("--ysql_yb_ddl_transaction_block_enabled=false");
+    ToggleDDLMode(opts->extra_tserver_flags, /* use_legacy = */ true);
+    ToggleDDLMode(opts->extra_master_flags, /* use_legacy = */ true);
   }
 };
 

@@ -31,6 +31,7 @@
 /* YB includes */
 #include "pg_yb_utils.h"
 #include "yb/yql/pggate/ybc_gflags.h"
+#include "yb/yql/pggate/ybc_pggate.h"
 
 
 /*
@@ -147,7 +148,7 @@ LockRelationOid(Oid relid, LOCKMODE lockmode)
 	 * Clamp uncertainty window.
 	 */
 	if (res == LOCKACQUIRE_OK && lockmode >= ShareUpdateExclusiveLock
-		&& !YBCIsLegacyModeForCatalogOps())
+		&& YBCUsingObjectLocksGloballyForCurrentTxn())
 		YBCPgSetClampUncertaintyWindow(true);
 }
 
@@ -189,7 +190,7 @@ ConditionalLockRelationOid(Oid relid, LOCKMODE lockmode)
 	 * Clamp uncertainty window.
 	 */
 	if (res == LOCKACQUIRE_OK && lockmode >= ShareUpdateExclusiveLock
-		&& !YBCIsLegacyModeForCatalogOps())
+		&& YBCUsingObjectLocksGloballyForCurrentTxn())
 		YBCPgSetClampUncertaintyWindow(true);
 
 	return true;
@@ -227,7 +228,7 @@ LockRelationId(LockRelId *relid, LOCKMODE lockmode)
 	 * Clamp uncertainty window.
 	 */
 	if (res == LOCKACQUIRE_OK && lockmode >= ShareUpdateExclusiveLock
-		&& !YBCIsLegacyModeForCatalogOps())
+		&& YBCUsingObjectLocksGloballyForCurrentTxn())
 		YBCPgSetClampUncertaintyWindow(true);
 }
 
@@ -920,6 +921,16 @@ SpeculativeInsertionLockAcquire(TransactionId xid)
 	if (speculativeInsertionToken == 0)
 		speculativeInsertionToken = 1;
 
+	/*
+	 * YB: With object locking, SpeculativeInsertionWait and
+	 * SpeculativeInsertionLockRelease are no-ops, so nobody can wait on this
+	 * lock.  Skip it.  Since it is never released, taking it would leave one
+	 * local lock table entry per inserted key until the end of the
+	 * transaction.  The token is still needed in the tuple header.
+	 */
+	if (YBGetObjectLockMode() != PG_OBJECT_LOCK_MODE)
+		return speculativeInsertionToken;
+
 	SET_LOCKTAG_SPECULATIVE_INSERTION(tag, xid, speculativeInsertionToken);
 
 	(void) LockAcquire(&tag, ExclusiveLock, false, false);
@@ -1056,10 +1067,7 @@ WaitForLockersMultiple(List *locktags, LOCKMODE lockmode, bool progress)
 	int			total = 0;
 	int			done = 0;
 
-	/*
-	 * TODO(#27719): Propagate wait to tserver's object lock manager.
-	 */
-	if (YBGetObjectLockMode() != PG_OBJECT_LOCK_MODE)
+	if (YBGetObjectLockMode() == YB_OBJECT_LOCK_DISABLED)
 	{
 		return;
 	}
@@ -1067,6 +1075,30 @@ WaitForLockersMultiple(List *locktags, LOCKMODE lockmode, bool progress)
 	/* Done if no locks to wait for */
 	if (list_length(locktags) == 0)
 		return;
+
+	if (YBGetObjectLockMode() == YB_OBJECT_LOCK_ENABLED)
+	{
+		int			num_locks = list_length(locktags);
+		YbcObjectLockId *lock_ids = palloc(num_locks * sizeof(YbcObjectLockId));
+		int			i = 0;
+
+		foreach(lc, locktags)
+		{
+			LOCKTAG    *locktag = lfirst(lc);
+			lock_ids[i++] = (YbcObjectLockId)
+			{
+				.db_oid = locktag->locktag_field1,
+				.relation_oid = locktag->locktag_field2,
+				.object_oid = locktag->locktag_field3,
+				.object_sub_oid = locktag->locktag_field4,
+			};
+		}
+
+		HandleYBStatus(YBCWaitForLockersMultiple(lock_ids,
+												 (YbcObjectLockMode) lockmode, num_locks));
+		pfree(lock_ids);
+		return;
+	}
 
 	/* Collect the transactions we need to wait on */
 	foreach(lc, locktags)
@@ -1138,15 +1170,6 @@ void
 WaitForLockers(LOCKTAG heaplocktag, LOCKMODE lockmode, bool progress)
 {
 	List	   *l;
-
-	/*
-	 * TODO(#27719): Propagate wait to tserver's object lock manager.
-	 */
-	if (YBGetObjectLockMode() != PG_OBJECT_LOCK_MODE)
-	{
-		return;
-	}
-
 	l = list_make1(&heaplocktag);
 	WaitForLockersMultiple(l, lockmode, progress);
 	list_free(l);

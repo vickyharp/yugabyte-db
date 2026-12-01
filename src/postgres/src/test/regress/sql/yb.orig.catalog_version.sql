@@ -7,6 +7,11 @@
 -- update which may overload yb-master if there are a large number of active
 -- Postgres connections.
 --
+-- YB: The test has two expected outputs since the catalog version increments
+-- for CREATE INDEX varies with object locking enabled (4) vs disabled (3).
+-- yb.orig.catalog_version_1.out and yb.orig.catalog_version.out are the
+-- expected outputs with object locking enabled and disabled, respectively.
+--
 --
 \set template1_db_oid 1
 \set db_oid 'CASE WHEN (select count(*) from pg_yb_catalog_version) = 1 THEN :template1_db_oid ELSE (SELECT oid FROM pg_database WHERE datname = \'yugabyte\') END'
@@ -17,6 +22,11 @@ SET yb_non_ddl_txn_for_sys_tables_allowed TO on;
 UPDATE pg_yb_catalog_version SET current_version = 10000,
     last_breaking_version = 10000 WHERE db_oid = :db_oid;
 RESET yb_non_ddl_txn_for_sys_tables_allowed;
+-- Wait for the master->tserver heartbeat (and the tserver's shared-memory update) so this
+-- backend picks up the new version on its next query. The in-backend cache-refresh fallback
+-- still handles this race, but the sleep avoids the noisy "catalog snapshot used for this
+-- transaction has been invalidated" retry round-trip that would otherwise occur.
+SELECT pg_sleep(2);
 -- Build a SQL query that works with per-database catalog version mode enabled
 -- or disabled.
 \set display_catalog_version 'SELECT current_version, last_breaking_version FROM pg_yb_catalog_version WHERE db_oid = :db_oid'

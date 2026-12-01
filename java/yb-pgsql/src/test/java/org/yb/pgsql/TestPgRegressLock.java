@@ -36,13 +36,19 @@ public class TestPgRegressLock extends BasePgRegressTestPorted {
   @Override
   protected Map<String, String> getTServerFlags() {
     Map<String, String> flagMap = super.getTServerFlags();
-    flagMap.put("enable_object_locking_for_table_locks", "true");
+    toggleDDLMode(flagMap, /* useLegacy */ false);
     // TODO(#27819): Revert to default waiter timeout once the GH is addressed.
     flagMap.put("refresh_waiter_timeout_ms", "5000");
-    flagMap.put("ysql_yb_ddl_transaction_block_enabled", "true");
     flagMap.put("TEST_delay_forwarding_waiting_probes_ms",
                 String.valueOf(DELAY_FORWARDING_WAITING_PROBES_MS));
     appendToYsqlPgConf(flagMap, "statement_timeout=300000");
+    return flagMap;
+  }
+
+  @Override
+  protected Map<String, String> getMasterFlags() {
+    Map<String, String> flagMap = super.getMasterFlags();
+    toggleDDLMode(flagMap, /* useLegacy */ false);
     return flagMap;
   }
 
@@ -52,6 +58,13 @@ public class TestPgRegressLock extends BasePgRegressTestPorted {
   }
 
   @Test
+  // Disable conn mgr for the deadlock test: with object locking enabled, DocDB transactions
+  // can be re-used whenever possible, and this affects the start time logic that deadlock
+  // depends on while picking the victim. With connection manager enabled, there could be
+  // reuse of backends and this in combination with re-use of transactions might affect
+  // deadlock detection. Since the deadlock test itself has nothing to do with connection
+  // manager, it is better to run the test on Postgres port instead.
+  @BypassConnMgr(reason = BasePgSQLTest.UNIQUE_PHYSICAL_CONNS_NEEDED)
   public void testIsolation() throws Exception {
     runPgRegressTest(
         PgRegressBuilder.PG_ISOLATION_REGRESS_DIR /* inputDir */,

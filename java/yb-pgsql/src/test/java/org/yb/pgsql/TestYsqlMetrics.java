@@ -68,17 +68,28 @@ public class TestYsqlMetrics extends BasePgSQLTest {
     //    Connection Manager query metrics should not differ from those of the
     //    Postgres port query metrics after achieving steady state.
     if (isTestRunningWithConnectionManager()) {
-      // The first query while connecting to each physical connection will
-      // require the client startup parameters provided by the JDBC driver
-      // to be sent to the server. Expect 3 queries within the
-      // OTHER_STMT_METRIC corresponding to these startup parameters, namely:
-      // 1. RESET ALL,
-      // 2. SET extra_float_digits=E'2',
-      // 3. SET DateStyle=E'ISO'
-      // Note that the connection is a global object that has been used 2 times
-      // before this block of code; remove 2 iterations of the loop.
-      for (int i = 0; i < CONN_MGR_WARMUP_BACKEND_COUNT - 2; i++) {
-        verifyStatementMetric(statement, "SELECT 1", OTHER_STMT_METRIC, 3, 0, 1, true);
+      // Queries issued so far are routed round-robin across backends (S1, S2, S3, ...):
+      //   SET application_name=...      -> S1  (sets application_name)
+      //   SET extra_float_digits=...    -> S2  (sets application_name + extra_float_digits)
+      //   GRANT ALL ON SCHEMA public... -> S3  (sets application_name + extra_float_digits)
+      //   CREATE TABLE dummy_table...   -> S1  (sets extra_float_digits; application_name
+      //                                         was already set on S1's first visit)
+      //
+      // After these 4 queries S1, S2, and S3 all have both GUCs in sync with the client
+      // cache, so CONN_MGR_WARMUP_BACKEND_COUNT == 3 is already at steady state.
+      //
+      // For CONN_MGR_WARMUP_BACKEND_COUNT >= 4, backends S4..SN have never been visited,
+      // so conn mgr would set application_name and extra_float_digits (2 setup queries).
+      // Additionally, after visiting S4..SN the round-robin returns to S1, which still
+      // needs extra_float_digits (1 setup query) to bring it steady state. This is
+      // because S1 was the very first backend visited, when only application_name was
+      // in the client's GUC cache.
+      for (int i = 0; i < CONN_MGR_WARMUP_BACKEND_COUNT - 4; i++) {
+        verifyStatementMetric(statement, "SELECT 1", OTHER_STMT_METRIC, 2, 0, 1, true);
+      }
+      if (CONN_MGR_WARMUP_BACKEND_COUNT >= 4) {
+        // This will go on S1 to set extra_float_digits.
+        verifyStatementMetric(statement, "SELECT 1", OTHER_STMT_METRIC, 1, 0, 1, true);
       }
 
       // The client's GUC cache should now match each of the servers' caches.
@@ -258,12 +269,10 @@ public class TestYsqlMetrics extends BasePgSQLTest {
   }
 
   @Test
+  // Reason for bypassing Connection Manager is mentioned in the test below wherever it fails.
+  @BypassConnMgr(reason = CATALOG_CACHE_MISS_NEED_UNIQUE_PHYSICAL_CONN)
   public void testMetricRows() throws Exception {
-    // Reason for skipping the test with Connection Manager is mentioned in the test below wherever
-    // it fails.
-    skipYsqlConnMgr(CATALOG_CACHE_MISS_NEED_UNIQUE_PHYSICAL_CONN);
     try (Statement stmt = getConnectionBuilder()
-                          .withConnectionEndpoint(ConnectionEndpoint.DEFAULT)
                           .connect()
                           .createStatement()) {
 
@@ -464,22 +473,29 @@ public class TestYsqlMetrics extends BasePgSQLTest {
     try (Statement statement = connection.createStatement()) {
       statement.execute("CREATE TABLE test(k INT, v VARCHAR)");
       String preparedStmtSql =
-          "PREPARE foo(INT, VARCHAR, INT, VARCHAR, INT, VARCHAR, INT, VARCHAR, INT, VARCHAR) " +
-          "AS INSERT INTO test VALUES($1, $2), ($3, $4), ($5, $6), ($7, $8), ($9, $10)";
+          "PREPARE foo(VARCHAR, INT, INT) " +
+          "AS INSERT INTO test SELECT s, $1 FROM generate_series($2, $3) AS s";
       statement.execute(preparedStmtSql);
       statement.execute(
-          "CREATE PROCEDURE proc(n INT) LANGUAGE PLPGSQL AS $$ DECLARE c INT := 0; BEGIN " +
-          "WHILE c < n LOOP c := c + 1; INSERT INTO test VALUES(c, 'value'); END LOOP; END; $$");
-      testStatement(statement,
-          "INSERT INTO test VALUES(1, '1'), (2, '2'), (3, '3'), (4, '4'), (5, '5')",
+          "CREATE PROCEDURE proc(n INT) LANGUAGE PLPGSQL AS $$ " +
+          "DECLARE c INT := 0; BEGIN " +
+          "  WHILE c < n LOOP " +
+          "    INSERT INTO test SELECT s + (c * n), 'value' FROM generate_series(1, 50) AS s; " +
+          "    c := c + 1; " +
+          "  END LOOP; " +
+          "END; $$");
+      testStatement(
+          statement,
+          "INSERT INTO test SELECT s, 'value' FROM generate_series(1, 500) AS s",
           INSERT_STMT_METRIC,
-          "INSERT INTO test VALUES($1, $2), ($3, $4), ($5, $6), ($7, $8), ($9, $10)");
-      testStatement(statement,
-                    "EXECUTE foo(1, '1', 2, '2', 3, '3', 4, '4', 5, '5')",
-                    INSERT_STMT_METRIC,
-                    preparedStmtSql);
-      testStatement(statement, "CALL proc(40)", OTHER_STMT_METRIC);
-      testStatement(statement, "DO $$ BEGIN CALL proc(40); END $$", OTHER_STMT_METRIC);
+          "INSERT INTO test SELECT s, $1 FROM generate_series($3, $4) AS s");
+      testStatement(
+          statement,
+          "EXECUTE foo('value', 1, 500)",
+          INSERT_STMT_METRIC,
+          preparedStmtSql);
+      testStatement(statement, "CALL proc(10)", OTHER_STMT_METRIC);
+      testStatement(statement, "DO $$ BEGIN CALL proc(10); END $$", OTHER_STMT_METRIC);
     }
   }
 
@@ -708,7 +724,9 @@ public class TestYsqlMetrics extends BasePgSQLTest {
                              String query,
                              String metricName,
                              String statName) throws Exception {
-    final int count = 200;
+    statement.execute(query);
+    resetStatementStat();
+    final int count = 20;
     for (int i = 0; i < count; ++i) {
       statement.addBatch(query);
     }

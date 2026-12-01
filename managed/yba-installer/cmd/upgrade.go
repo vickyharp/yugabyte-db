@@ -5,6 +5,7 @@ import (
 	"path/filepath"
 
 	"github.com/spf13/cobra"
+	"github.com/spf13/viper"
 	"github.com/yugabyte/yugabyte-db/managed/yba-installer/pkg/common"
 	"github.com/yugabyte/yugabyte-db/managed/yba-installer/pkg/common/shell"
 	"github.com/yugabyte/yugabyte-db/managed/yba-installer/pkg/components"
@@ -12,8 +13,31 @@ import (
 	"github.com/yugabyte/yugabyte-db/managed/yba-installer/pkg/components/yugaware"
 	log "github.com/yugabyte/yugabyte-db/managed/yba-installer/pkg/logging"
 	"github.com/yugabyte/yugabyte-db/managed/yba-installer/pkg/preflight"
+	"github.com/yugabyte/yugabyte-db/managed/yba-installer/pkg/preflight/checks"
 	"github.com/yugabyte/yugabyte-db/managed/yba-installer/pkg/ybactlstate"
 )
+
+// paBackupFlagsSupported reports whether the yb_platform_backup.sh script that
+// ships with the given YBA version understands the --exclude_pa_database and
+// --exclude_pa_files flags. The flags were introduced in 2.31.0.0-b77 on the
+// preview branch and 2026.1.0.0-b70 on the stable branch.
+//
+// Older installs predate any Performance Advisor data on disk, so suppressing
+// these flags is functionally a no-op there beyond keeping the older script
+// from rejecting unknown arguments.
+func paBackupFlagsSupported(version string) bool {
+	v, err := common.NewYBVersion(version)
+	if err != nil {
+		log.Warn(fmt.Sprintf(
+			"Failed to parse YBA version %q while checking PA backup flag support, "+
+				"assuming unsupported: %s", version, err.Error()))
+		return false
+	}
+	if v.IsStable {
+		return !common.LessVersions(version, "2026.1.0.0-b70")
+	}
+	return !common.LessVersions(version, "2.31.0.0-b77")
+}
 
 // rollback function is best effort and will not throw any errors
 func rollbackUpgrade(backupDir string, state *ybactlstate.State) {
@@ -36,13 +60,23 @@ func rollbackUpgrade(backupDir string, state *ybactlstate.State) {
 
 		backup := common.FindRecentBackup(backupDir)
 		log.Info(fmt.Sprintf("Rolling YBA data back from %s", backup))
+		// The rollback uses the old (installed) yb_platform_backup.sh; only
+		// pass --exclude_pa_* flags if that script supports them.
+		excludePADatabase := !common.IsPerfAdvisorEnabled()
+		excludePAFiles := true
+		if !paBackupFlagsSupported(state.Version) {
+			excludePADatabase = false
+			excludePAFiles = false
+		}
+		script := fmt.Sprintf("%s/yba_installer/packages/yugabyte-%s/devops/bin/yb_platform_backup.sh",
+			common.GetActiveSymlink(), state.Version)
+		fips := viper.GetBool("fips.enabled") && common.BackupScriptSupportsFips(script)
 		err := RestoreBackupScriptHelper(backup, common.GetBaseInstall(), true, true, false, false, true,
-			fmt.Sprintf("%s/yba_installer/packages/yugabyte-%s/devops/bin/yb_platform_backup.sh",
-				common.GetActiveSymlink(), state.Version),
+			script,
 			common.GetBaseInstall()+"/data/yb-platform",
 			common.GetActiveSymlink()+"/ybdb/bin/ysqlsh",
 			common.GetActiveSymlink()+"/pgsql/bin/pg_restore",
-			!common.IsPerfAdvisorEnabled(), true)
+			excludePADatabase, excludePAFiles, fips)
 		if err != nil {
 			log.Warn(fmt.Sprintf("failed to restore backup: %s", err.Error()))
 		}
@@ -99,7 +133,7 @@ func upgradeCmd() *cobra.Command {
 				}
 				targetVersion := ybactl.Version
 				if !common.LessVersions(installedVersion, targetVersion) {
-					log.Fatal(fmt.Sprintf("upgrade target version '%s' must be greater then the installed "+
+					log.Fatal(fmt.Sprintf("upgrade target version '%s' must be greater than the installed "+
 						"YugabyteDB Anywhere version '%s'", targetVersion, installedVersion))
 				}
 			}
@@ -130,6 +164,20 @@ func upgradeCmd() *cobra.Command {
 			}
 			log.Info("Current state: " + state.Version)
 
+			// The services_running precheck was wired during initServices() from the
+			// desired-state view (e.g. nodeExporter.enabled) which, post-migration to
+			// new defaults, includes services the old install never had. Re-wire the
+			// precheck from the prior install's state so we only require services
+			// that were actually running before the upgrade.
+			var preUpgradeServices []components.Service
+			for s := range serviceManager.Services() {
+				if opt := optionalServiceByName(s.Name()); opt != nil && !opt.installed(state) {
+					continue
+				}
+				preUpgradeServices = append(preUpgradeServices, s)
+			}
+			checks.SetServicesRunningCheck(preUpgradeServices)
+
 			//Todo: this is a temporary hidden feature to migrate data
 			//from Pg to Ybdb and vice-a-versa.
 			results := preflight.Run(preflight.UpgradeChecks, skippedPreflightChecks...)
@@ -158,41 +206,31 @@ func upgradeCmd() *cobra.Command {
 				} else if common.LessVersions("2.23.1.0-b220", state.Version) {
 					usePromProtocol = false
 				}
-				if errB := CreateBackupScriptHelper(backupDir, common.GetBaseInstall(),
-					fmt.Sprintf("%s/yba_installer/packages/yugabyte-%s/devops/bin/yb_platform_backup.sh", common.GetActiveSymlink(), state.Version),
+				// The pre-upgrade backup runs the old (installed)
+				// yb_platform_backup.sh; only pass --exclude_pa_* flags if
+				// that script supports them.
+				excludePADatabase := !common.IsPerfAdvisorEnabled()
+				excludePAFiles := true
+				if !paBackupFlagsSupported(state.Version) {
+					excludePADatabase = false
+					excludePAFiles = false
+				}
+				script := fmt.Sprintf("%s/yba_installer/packages/yugabyte-%s/devops/bin/yb_platform_backup.sh",
+					common.GetActiveSymlink(), state.Version)
+				fips := viper.GetBool("fips.enabled") && common.BackupScriptSupportsFips(script)
+				if errB := CreateBackupScriptHelper(backupDir, common.GetBaseInstall(), script,
 					common.GetActiveSymlink()+"/ybdb/postgres/bin/ysql_dump",
 					common.GetActiveSymlink()+"/pgsql/bin/pg_dump",
 					true, true, false, true, false, usePromProtocol,
-					!common.IsPerfAdvisorEnabled(), true); errB != nil {
+					excludePADatabase, excludePAFiles, fips); errB != nil {
 					log.Fatal("Failed taking backup of YBA, aborting upgrade: " + errB.Error())
 				}
 			}
-
-			/* This is the postgres major version upgrade workflow!
-			// First, stop platform and prometheus. Postgres will need to be running
-			// to take the backup for postgres upgrade.
-			services[YbPlatformServiceName].Stop()
-			services[PrometheusServiceName].Stop()
-
-			common.Upgrade(ybactl.Version)
-
-			for _, name := range serviceOrder {
-				services[name].Upgrade()
-			}
-
-			for _, name := range serviceOrder {
-				status := services[name].Status()
-				if !common.IsHappyStatus(status) {
-					log.Fatal(status.Service + " is not running! upgrade failed")
-				}
-			}
-			*/
 
 			if err := state.TransitionStatus(ybactlstate.UpgradingStatus); err != nil {
 				log.Fatal("cannot upgrade, invalid status transition: " + err.Error())
 			}
 
-			// Here is the postgres minor version/no upgrade workflow
 			if err := common.PreUpgrade(ybactl.Version); err != nil {
 				if rollback {
 					rollbackUpgrade(backupDir, state)
@@ -240,7 +278,12 @@ func upgradeCmd() *cobra.Command {
 			if err := ybactlstate.StoreState(state); err != nil {
 				log.Fatal("failed to write state: " + err.Error())
 			}
+			// Upgrade doubles as the first install of an optional service that was enabled since the
+			// previous upgrade (see components.Service).
 			serviceActionFnc("upgrade", func(service components.Service) error {
+				if opt := optionalServiceByName(service.Name()); opt != nil && !opt.installed(state) {
+					log.Info(service.Name() + " was not installed previously; installing it now.")
+				}
 				return service.Upgrade()
 			})
 
@@ -260,6 +303,12 @@ func upgradeCmd() *cobra.Command {
 				log.Info("Completed restart of component " + service.Name())
 			}
 
+			if viper.GetBool("postgres.install.enabled") {
+				if err := serviceManager.ServiceByName(PostgresServiceName).(Postgres).MaybeVacuumStats(); err != nil {
+					log.Warn("unable to vacuum postgres stats after upgrade: " + err.Error())
+				}
+			}
+
 			if err := common.WaitForYBAReady(ybactl.Version); err != nil {
 				if rollback {
 					rollbackUpgrade(backupDir, state)
@@ -275,6 +324,11 @@ func upgradeCmd() *cobra.Command {
 					log.Fatal("Failed to get status: " + err.Error())
 				}
 				statuses = append(statuses, status)
+				// byoc-api-proxy manages itself best effort and may validly not be
+				// running, so it never fails or rolls back an upgrade.
+				if service.Name() == ByocApiProxyServiceName {
+					continue
+				}
 				if !common.IsHappyStatus(status) {
 					if rollback {
 						rollbackUpgrade(backupDir, state)
@@ -283,7 +337,6 @@ func upgradeCmd() *cobra.Command {
 				}
 			}
 			common.PrintStatus(state.CurrentStatus.String(), statuses...)
-			// Here ends the postgres minor version/no upgrade workflow
 
 			// Upgrade yba-ctl. Maybe make separate function for this?
 			if err := ybaCtl.Install(); err != nil {
@@ -293,9 +346,14 @@ func upgradeCmd() *cobra.Command {
 			state.CurrentStatus = ybactlstate.InstalledStatus
 			state.Version = ybactl.Version
 			state.RestoreDBOnRollback = false
+			for _, opt := range optionalServices {
+				opt.setInstalled(state, opt.enabled())
+			}
 			if err := ybactlstate.StoreState(state); err != nil {
 				log.Fatal("failed to write state: " + err.Error())
 			}
+			// The upgrade can no longer roll back, so the previous version's packages are not needed.
+			common.PruneNodeAgentPackages(nodeAgentReleasesDir(), state.Version)
 			common.PostUpgrade()
 		},
 	}

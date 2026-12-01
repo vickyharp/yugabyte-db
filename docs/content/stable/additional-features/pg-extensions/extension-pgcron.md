@@ -57,16 +57,27 @@ SELECT cron.schedule('process-updates', '5 seconds', 'CALL process_updates()');
 
 If you need to run jobs in multiple databases, use `cron.schedule_in_database()`.
 
-When running jobs, keep in mind the following:
-
-- It may take up to 60 seconds for job changes to get picked up by the pg_cron leader.
-- When a new pg_cron leader node is elected, no jobs are run for the first minute. Any job that were in flight on the failed node will not be retried, as their outcome is not known.
+When running jobs, keep in mind that it may take up to 60 seconds for job changes to get picked up by the pg_cron leader.
 
 For more information on how to schedule jobs, refer to the [pg_cron documentation](https://github.com/yugabyte/yugabyte-db/blob/master/src/postgres/third-party-extensions/pg_cron/README.md).
 
+## Failures and leader changes
+
+pg_cron runs jobs on one node of the cluster, the pg_cron leader.
+
+- **Failed runs are not retried.** Check `cron.job_run_details` for runs with status `failed` and decide whether to run them again manually. A run recorded as `failed` after a leader change may still have completed its work, so check before running a job again that is not safe to repeat.
+- **Node failure or restart.** If the leader node fails or is restarted, for example during a rolling restart or upgrade, its running jobs fail, and another node becomes the leader and runs new jobs.
+- **Planned leader change.** The leader can also move to another node, for example during internal tablet balancing.
+
+    In v2026.1.4.0 and later, the old leader stops starting jobs at once, and its running jobs get at least [pg_cron_leader_lease_sec](../../../reference/configuration/yb-tserver/#pg-cron-leader-lease-sec) minus 15 seconds to complete. Jobs still running after that are canceled and recorded as `failed`. To give long-running jobs more time to complete during a planned leader change, increase `pg_cron_leader_lease_sec` on all YB-TServers. After a leader change, the new leader starts running jobs only after about `pg_cron_leader_lease_sec` seconds, so a larger value also delays jobs after any leader change.
+
+    In earlier v2026.1 releases, a leader change cancels running jobs immediately, and the new leader runs no jobs for the first minute.
+
 ## Best practices
 
-The `cron.job_run_details` table is part of the `pg_cron` extension in PostgreSQL. This table logs information about each cron job run, including its start and end time, status, and any exit messages or errors that occurred during the execution. The records in `cron.job_run_details` are not cleaned automatically, so in scenarios where you have jobs that run frequently, set up a periodic cleanup task for the table using `pg_cron` to ensure old data doesn't accumulate and affect database performance.
+The `cron.job_run_details` table is part of the pg_cron extension in PostgreSQL. This table logs information about each cron job run, including its start and end time, status, and any exit messages or errors that occurred during the execution. The records in `cron.job_run_details` are not cleaned automatically, so in scenarios where you have jobs that run frequently, set up a periodic cleanup task for the table using pg_cron to ensure old data doesn't accumulate and affect database performance.
+
+If you are using pg_cron to automatically manage partitions, see [Maintain partitions using pg_cron](../extension-pgpartman/#maintain-partitions-using-pg-cron) for more information.
 
 ### View job details
 
@@ -78,20 +89,29 @@ select * from cron.job_run_details order by start_time desc limit 5;
 
 ### Set up a periodic cleanup task
 
-Create a periodoc cleaning task for the `cron.job_run_details` table using `pg_cron` similar to the following example:
+Create a periodic cleaning task for the `cron.job_run_details` table using pg_cron similar to the following example:
 
 ```sql
 -- Delete old cron.job_run_details records of the current user every day at noon
 SELECT  cron.schedule('delete-job-run-details', '0 12 * * *', $$DELETE FROM cron.job_run_details WHERE end_time < now() - interval '7 days'$$);
 ```
 
+## Limitations
+
+If you are using pg_cron with xCluster:
+
+- In v2025.1.0 or earlier, or if you are using [semi-automatic or manual mode](../../../deploy/multi-dc/async-replication/async-transactional-setup-semi-automatic/), you must install pg_cron on a separate database that is not part of the xCluster configuration.
+- In v2025.1.1 or later in [automatic mode](../../../deploy/multi-dc/async-replication/async-transactional-setup-automatic/), you can install pg_cron on the same database.
+
+For more information on xCluster limitations, refer to [Limitations](../../../architecture/docdb-replication/async-replication/#limitations).
+
 ## Examples
 
-The following examples decribe various ways `pg_cron` can be used to automate and improve database management tasks. The tool can help maintain database performance, consistency, and reliability through scheduled jobs.
+The following examples describe various ways pg_cron can be used to automate and improve database management tasks. The tool can help maintain database performance, consistency, and reliability through scheduled jobs.
 
 ### Monitor and identify slow queries
 
-Use [pg_stat_statements](../extension-pgstatstatements/) to capture statistics about queries, and schedule regular reports with `pg_cron` to summarize slow queries.
+Use [pg_stat_statements](../extension-pgstatstatements/) to capture statistics about queries, and schedule regular reports with pg_cron to summarize slow queries.
 
 ```sql
 INSERT INTO slow_queries SELECT * FROM pg_stat_statements ORDER BY total_time DESC LIMIT 10;
@@ -99,7 +119,7 @@ INSERT INTO slow_queries SELECT * FROM pg_stat_statements ORDER BY total_time DE
 
 ### Validate performance
 
-`pg_cron` can indirectly assist with query tuning in a few ways. For example, after identifying and implementing query optimizations or indexing improvements, you can monitor the impact over time using `pg_cron` to execute scripts that validate the effectiveness of your changes.
+pg_cron can indirectly assist with query tuning in a few ways. For example, after identifying and implementing query optimizations or indexing improvements, you can monitor the impact over time using pg_cron to execute scripts that validate the effectiveness of your changes.
 
 ```sql
 SELECT cron.schedule('weekly_check_performance', '0 4 * * 0',

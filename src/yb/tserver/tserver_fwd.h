@@ -27,6 +27,8 @@
 
 namespace yb {
 
+YB_STRONGLY_TYPED_BOOL(UserTabletsOnly);
+
 namespace client {
 
 class TransactionManager;
@@ -55,6 +57,7 @@ class TServerCgroupManager;
 class TSLocalLockManager;
 class TSTabletManager;
 class TableMutationCountSender;
+class TierMigrationReconciler;
 class TabletPeerLookupIf;
 class TabletServer;
 class TabletServerAdminServiceProxy;

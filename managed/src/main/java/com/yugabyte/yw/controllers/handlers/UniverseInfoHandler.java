@@ -26,6 +26,7 @@ import com.yugabyte.yw.commissioner.Common.CloudType;
 import com.yugabyte.yw.commissioner.HealthChecker;
 import com.yugabyte.yw.common.AWSUtil;
 import com.yugabyte.yw.common.AZUtil;
+import com.yugabyte.yw.common.DeltaEvaluator;
 import com.yugabyte.yw.common.GCPUtil;
 import com.yugabyte.yw.common.NodeUniverseManager;
 import com.yugabyte.yw.common.PlatformServiceException;
@@ -34,16 +35,17 @@ import com.yugabyte.yw.common.Util;
 import com.yugabyte.yw.common.config.RuntimeConfigFactory;
 import com.yugabyte.yw.common.services.YBClientService;
 import com.yugabyte.yw.forms.UniverseDefinitionTaskParams;
-import com.yugabyte.yw.forms.UniverseDefinitionTaskParams.UserIntent;
 import com.yugabyte.yw.metrics.MetricQueryHelper;
 import com.yugabyte.yw.metrics.MetricQueryResponse;
 import com.yugabyte.yw.models.Customer;
 import com.yugabyte.yw.models.HealthCheck;
 import com.yugabyte.yw.models.HealthCheck.Details;
 import com.yugabyte.yw.models.MasterInfo;
+import com.yugabyte.yw.models.Provider;
 import com.yugabyte.yw.models.Universe;
 import com.yugabyte.yw.models.helpers.NodeDetails;
 import com.yugabyte.yw.models.helpers.NodeDetails.NodeState;
+import com.yugabyte.yw.models.helpers.StateTransitionDetails;
 import com.yugabyte.yw.queries.QueryHelper;
 import java.nio.file.Path;
 import java.util.ArrayList;
@@ -51,15 +53,19 @@ import java.util.Collections;
 import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
+import java.util.Objects;
+import java.util.Optional;
 import java.util.Set;
 import java.util.UUID;
 import java.util.concurrent.RejectedExecutionException;
+import java.util.function.Function;
 import java.util.stream.Collectors;
+import javax.annotation.Nullable;
 import javax.inject.Singleton;
 import lombok.extern.slf4j.Slf4j;
 import org.apache.commons.collections4.CollectionUtils;
 import org.yb.client.GetMasterRegistrationResponse;
-import org.yb.client.YBClient;
+import org.yb.client.YBClientApi;
 import play.libs.Json;
 
 @Slf4j
@@ -78,23 +84,54 @@ public class UniverseInfoHandler {
 
   public UniverseResourceDetails getUniverseResources(
       Customer customer, UniverseDefinitionTaskParams taskParams) {
-    Set<NodeDetails> nodesInCluster;
-    if (taskParams
-        .getCurrentClusterType()
-        .equals(UniverseDefinitionTaskParams.ClusterType.PRIMARY)) {
-      nodesInCluster =
-          taskParams.nodeDetailsSet.stream()
-              .filter(n -> n.isInPlacement(taskParams.getPrimaryCluster().uuid))
-              .collect(Collectors.toSet());
-    } else {
-      nodesInCluster =
-          taskParams.nodeDetailsSet.stream()
-              .filter(n -> n.isInPlacement(taskParams.getReadOnlyClusters().get(0).uuid))
-              .collect(Collectors.toSet());
+    return getUniverseResources(customer, taskParams, null, true);
+  }
+
+  public UniverseResourceDetails getUniverseResources(
+      Customer customer,
+      UniverseDefinitionTaskParams taskParams,
+      @Nullable UniverseDefinitionTaskParams.ClusterType clusterType,
+      boolean priceForAllNodes) {
+    return UniverseResourceDetails.create(
+        Optional.empty(),
+        getNodes(clusterType, taskParams),
+        taskParams,
+        resourceContext(customer, taskParams),
+        priceForAllNodes);
+  }
+
+  public Map<UUID, UniverseResourceDetails> getUniverseResourcesPerProvider(
+      Customer customer, UniverseDefinitionTaskParams taskParams) {
+    return getUniverseResourcesPerProvider(customer, taskParams, null);
+  }
+
+  public Map<UUID, UniverseResourceDetails> getUniverseResourcesPerProvider(
+      Customer customer,
+      UniverseDefinitionTaskParams taskParams,
+      @Nullable UniverseDefinitionTaskParams.ClusterType clusterType) {
+    return UniverseResourceDetails.createPerProvider(
+        getNodes(clusterType, taskParams), taskParams, resourceContext(customer, taskParams));
+  }
+
+  private Set<NodeDetails> getNodes(
+      @Nullable UniverseDefinitionTaskParams.ClusterType clusterType,
+      UniverseDefinitionTaskParams taskParams) {
+    if (clusterType == null) {
+      return taskParams.nodeDetailsSet;
     }
-    UniverseResourceDetails.Context context =
-        new Context(runtimeConfigFactory.globalRuntimeConf(), customer, taskParams, true);
-    return UniverseResourceDetails.create(nodesInCluster, taskParams, context);
+    if (clusterType == UniverseDefinitionTaskParams.ClusterType.ASYNC) {
+      if (!CollectionUtils.isEmpty(taskParams.getReadOnlyClusters())) {
+        return taskParams.getNodesInCluster(taskParams.getReadOnlyClusters().get(0).uuid);
+      } else {
+        throw new PlatformServiceException(
+            BAD_REQUEST, "The universe " + taskParams.getUniverseUUID() + " has no async replica");
+      }
+    }
+    return taskParams.getNodesInCluster(taskParams.getPrimaryCluster().uuid);
+  }
+
+  private Context resourceContext(Customer customer, UniverseDefinitionTaskParams taskParams) {
+    return new Context(runtimeConfigFactory.globalRuntimeConf(), customer, taskParams, true);
   }
 
   public List<UniverseResourceDetails> universeListCost(Customer customer) {
@@ -109,7 +146,13 @@ public class UniverseInfoHandler {
         new Context(runtimeConfigFactory.globalRuntimeConf(), customer, taskParamsList);
     for (Universe universe : universeSet) {
       try {
-        response.add(UniverseResourceDetails.create(universe.getUniverseDetails(), context));
+        response.add(
+            UniverseResourceDetails.create(
+                Optional.empty(),
+                universe.getNodes(),
+                universe.getUniverseDetails(),
+                context,
+                true));
       } catch (Exception e) {
         log.error(
             "Could not add cost details for Universe with UUID: " + universe.getUniverseUUID());
@@ -135,24 +178,32 @@ public class UniverseInfoHandler {
 
   public UniverseInterruptionResult spotUniverseStatus(Universe universe) {
     UniverseInterruptionResult result = new UniverseInterruptionResult(universe.getName());
-    UserIntent userIntent = universe.getUniverseDetails().getPrimaryCluster().userIntent;
-    switch (userIntent.providerType) {
-      case aws:
-        result = awsUtil.spotInstanceUniverseStatus(universe);
-        break;
-      case gcp:
-        result = gcpUtil.spotInstanceUniverseStatus(universe);
-        break;
-      case azu:
-        result = azUtil.spotInstanceUniverseStatus(universe);
+    Function<NodeDetails, Provider> providerGetter = Util.getProviderGetter(universe);
+    for (NodeDetails node : universe.getNodes()) {
+      Provider provider = providerGetter.apply(node);
+      switch (provider.getCloudCode()) {
+        case aws:
+          awsUtil.addSpotInstanceUniverseStatus(result, node, universe, provider);
+          break;
+        case gcp:
+          gcpUtil.addSpotInstanceUniverseStatus(result, node, universe, provider);
+          break;
+        case azu:
+          azUtil.addSpotInstanceUniverseStatus(result, node, universe, provider);
+      }
     }
+
     return result;
   }
 
   public List<Details> healthCheck(UUID universeUUID) {
+    return healthCheck(universeUUID, null);
+  }
+
+  public List<Details> healthCheck(UUID universeUUID, Integer limit) {
     List<Details> detailsList = new ArrayList<>();
     try {
-      List<HealthCheck> checks = HealthCheck.getAll(universeUUID);
+      List<HealthCheck> checks = HealthCheck.getAll(universeUUID, limit);
       for (HealthCheck check : checks) {
         detailsList.add(check.getDetailsJson());
       }
@@ -171,7 +222,7 @@ public class UniverseInfoHandler {
 
   public HostAndPort getMasterLeaderIP(Universe universe) {
     // Get and return Leader IP
-    try (YBClient client = ybService.getUniverseClient(universe)) {
+    try (YBClientApi client = ybService.getUniverseClient(universe)) {
       HostAndPort leaderMasterHostAndPort = client.getLeaderMasterHostAndPort();
       if (leaderMasterHostAndPort == null) {
         throw new PlatformServiceException(
@@ -185,7 +236,7 @@ public class UniverseInfoHandler {
 
   public List<MasterInfo> getMasterInfos(Universe universe) {
     // Get and return Leader IP
-    try (YBClient client = ybService.getUniverseClient(universe)) {
+    try (YBClientApi client = ybService.getUniverseClient(universe)) {
       List<GetMasterRegistrationResponse> masterRegistrationResponseList =
           client.getMasterRegistrationResponseList();
       if (masterRegistrationResponseList == null) {
@@ -266,6 +317,39 @@ public class UniverseInfoHandler {
     nodeUniverseManager.downloadNodeFile(
         node, universe, ybHomeDir, sourceNodeFile, targetFile.toString());
     return targetFile;
+  }
+
+  /**
+   * This method returns the state transition details for a given universe and state when the
+   * universe is in the middle of a task. The state can be "source", "target", or "delta". Depending
+   * on the state, it will return the old value, new value, or only the delta of the state
+   * transition details.
+   *
+   * @param customerUUID the UUID of the customer
+   * @param universeUUID the UUID of the universe
+   * @param state the optional state of the transition ("source", "target", or "delta")
+   * @return
+   */
+  public JsonNode getStateTransition(UUID customerUUID, UUID universeUUID, @Nullable String state) {
+    Customer customer = Customer.getOrBadRequest(customerUUID);
+    Universe universe = Universe.getOrBadRequest(universeUUID, customer);
+    StateTransitionDetails details = universe.getStateTransitionDetails();
+    if (Objects.equals("source", state)) {
+      return details == null
+          ? Json.toJson(universe.getUniverseDetails())
+          : DeltaEvaluator.generateOldValue(details.getDelta());
+    }
+    if (Objects.equals("target", state)) {
+      return details == null
+          ? Json.toJson(universe.getUniverseDetails())
+          : DeltaEvaluator.generateNewValue(details.getDelta());
+    }
+    if (Objects.equals("delta", state)) {
+      return details == null
+          ? Json.newObject()
+          : DeltaEvaluator.generateOnlyDelta(details.getDelta());
+    }
+    return details == null ? Json.toJson(universe.getUniverseDetails()) : Json.toJson(details);
   }
 
   private JsonNode getUniverseAliveStatus(Universe universe, MetricQueryHelper metricQueryHelper) {

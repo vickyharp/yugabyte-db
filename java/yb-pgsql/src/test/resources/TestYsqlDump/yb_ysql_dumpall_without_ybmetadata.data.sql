@@ -2,6 +2,8 @@
 -- YSQL database cluster dump
 --
 
+\restrict test
+
 SET default_transaction_read_only = off;
 
 SET client_encoding = 'UTF8';
@@ -25,6 +27,8 @@ CREATE ROLE yb_extension;
 ALTER ROLE yb_extension WITH NOSUPERUSER INHERIT NOCREATEROLE NOCREATEDB NOLOGIN NOREPLICATION NOBYPASSRLS;
 CREATE ROLE yb_fdw;
 ALTER ROLE yb_fdw WITH NOSUPERUSER INHERIT NOCREATEROLE NOCREATEDB NOLOGIN NOREPLICATION NOBYPASSRLS;
+CREATE ROLE yb_global_views_user;
+ALTER ROLE yb_global_views_user WITH NOSUPERUSER INHERIT NOCREATEROLE NOCREATEDB LOGIN NOREPLICATION NOBYPASSRLS;
 CREATE ROLE yugabyte;
 ALTER ROLE yugabyte WITH SUPERUSER INHERIT CREATEROLE CREATEDB LOGIN REPLICATION BYPASSRLS PASSWORD 'md52c2dc7d65d3e364f08b8addff5a54bf5';
 CREATE ROLE yugabyte_test;
@@ -46,6 +50,7 @@ ALTER ROLE regress_priv_user7 SET log_min_messages TO 'LOG';
 --
 
 GRANT pg_read_all_settings TO regress_priv_user8 WITH ADMIN OPTION GRANTED BY yugabyte_test;
+GRANT pg_read_all_stats TO yb_global_views_user GRANTED BY postgres;
 GRANT pg_write_all_data TO regress_priv_user7 GRANTED BY yugabyte_test;
 
 
@@ -64,8 +69,8 @@ CREATE PROFILE profile_3_failed LIMIT FAILED_LOGIN_ATTEMPTS 3;
 
 ALTER ROLE regress_priv_user7 PROFILE profile_3_failed;
 UPDATE pg_catalog.pg_yb_role_profile
-SET rolprfstatus = 'o',
-    rolprffailedloginattempts = 0
+SET rolprfstatus = 'l',
+    rolprffailedloginattempts = 4
 WHERE rolprfrole = (SELECT oid FROM pg_authid WHERE rolname = 'regress_priv_user7')
   AND rolprfprofile = (SELECT oid FROM pg_yb_profile WHERE prfname = 'profile_3_failed');
 
@@ -78,6 +83,8 @@ CREATE TABLESPACE tsp1 OWNER yugabyte_test LOCATION '';
 CREATE TABLESPACE tsp2 OWNER yugabyte_test LOCATION '' WITH (replica_placement='{"num_replicas":1, "placement_blocks":[{"cloud":"cloud1","region":"datacenter1","zone":"rack1","min_num_replicas":1}]}');
 CREATE TABLESPACE tsp_unused OWNER yugabyte_test LOCATION '' WITH (replica_placement='{"num_replicas":1, "placement_blocks":[{"cloud":"cloud1","region":"dc_unused","zone":"z_unused","min_num_replicas":1}]}');
 
+
+\unrestrict test
 
 --
 -- Databases
@@ -93,6 +100,8 @@ CREATE TABLESPACE tsp_unused OWNER yugabyte_test LOCATION '' WITH (replica_place
 -- YSQL database dump
 --
 
+\restrict test
+
 -- Dumped from database version 15.2-YB-2.23.0.1500-b0
 -- Dumped by ysql_dump version 15.2-YB-2.23.0.1500-b0
 
@@ -110,6 +119,8 @@ SET row_security = off;
 --
 -- YSQL database dump complete
 --
+
+\unrestrict test
 
 --
 -- Database "postgres" dump
@@ -121,6 +132,8 @@ SET row_security = off;
 -- YSQL database dump
 --
 
+\restrict test
+
 -- Dumped from database version 15.2-YB-2.23.0.1500-b0
 -- Dumped by ysql_dump version 15.2-YB-2.23.0.1500-b0
 
@@ -139,6 +152,8 @@ SET row_security = off;
 -- YSQL database dump complete
 --
 
+\unrestrict test
+
 --
 -- Database "system_platform" dump
 --
@@ -146,6 +161,8 @@ SET row_security = off;
 --
 -- YSQL database dump
 --
+
+\restrict test
 
 -- Dumped from database version 15.2-YB-2.23.0.1500-b0
 -- Dumped by ysql_dump version 15.2-YB-2.23.0.1500-b0
@@ -170,7 +187,9 @@ CREATE DATABASE system_platform WITH TEMPLATE = template0 ENCODING = 'UTF8' LOCA
 
 ALTER DATABASE system_platform OWNER TO postgres;
 
+\unrestrict test
 \connect system_platform
+\restrict test
 
 SET statement_timeout = 0;
 SET lock_timeout = 0;
@@ -194,6 +213,8 @@ COMMENT ON DATABASE system_platform IS 'system database for YugaByte platform';
 -- YSQL database dump complete
 --
 
+\unrestrict test
+
 --
 -- Database "yugabyte" dump
 --
@@ -201,6 +222,8 @@ COMMENT ON DATABASE system_platform IS 'system database for YugaByte platform';
 --
 -- YSQL database dump
 --
+
+\restrict test
 
 -- Dumped from database version 15.2-YB-2.23.0.1500-b0
 -- Dumped by ysql_dump version 15.2-YB-2.23.0.1500-b0
@@ -225,7 +248,9 @@ CREATE DATABASE yugabyte WITH TEMPLATE = template0 ENCODING = 'UTF8' LOCALE_PROV
 
 ALTER DATABASE yugabyte OWNER TO postgres;
 
+\unrestrict test
 \connect yugabyte
+\restrict test
 
 SET statement_timeout = 0;
 SET lock_timeout = 0;
@@ -252,7 +277,9 @@ COMMENT ON DATABASE yugabyte IS 'default administrative connection database';
 ALTER ROLE regress_priv_user8 IN DATABASE yugabyte SET log_min_messages TO 'LOG';
 
 
+\unrestrict test
 \connect yugabyte
+\restrict test
 
 SET statement_timeout = 0;
 SET lock_timeout = 0;
@@ -430,6 +457,8 @@ SELECT * FROM pg_catalog.pg_restore_relation_stats(
 --
 -- YSQL database dump complete
 --
+
+\unrestrict test
 
 --
 -- YSQL database cluster dump complete

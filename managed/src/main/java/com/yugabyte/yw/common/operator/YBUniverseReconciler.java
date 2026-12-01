@@ -5,6 +5,7 @@ package com.yugabyte.yw.common.operator;
 import com.fasterxml.jackson.databind.DeserializationFeature;
 import com.fasterxml.jackson.databind.ObjectMapper;
 import com.fasterxml.jackson.databind.SerializationFeature;
+import com.fasterxml.jackson.databind.node.ObjectNode;
 import com.google.common.annotations.VisibleForTesting;
 import com.nimbusds.oauth2.sdk.util.MapUtils;
 import com.yugabyte.yw.commissioner.Common.CloudType;
@@ -14,12 +15,15 @@ import com.yugabyte.yw.commissioner.tasks.UniverseTaskBase.AllowedTasks;
 import com.yugabyte.yw.common.CustomerTaskManager;
 import com.yugabyte.yw.common.KubernetesUtil;
 import com.yugabyte.yw.common.PlacementInfoUtil;
+import com.yugabyte.yw.common.ProviderInitializer;
+import com.yugabyte.yw.common.Util;
 import com.yugabyte.yw.common.backuprestore.ybc.YbcManager;
 import com.yugabyte.yw.common.config.RuntimeConfGetter;
 import com.yugabyte.yw.common.config.UniverseConfKeys;
 import com.yugabyte.yw.common.gflags.GFlagsUtil;
 import com.yugabyte.yw.common.gflags.SpecificGFlags;
 import com.yugabyte.yw.common.helm.HelmUtils;
+import com.yugabyte.yw.common.metrics.MetricService;
 import com.yugabyte.yw.common.operator.OperatorStatusUpdater.UniverseState;
 import com.yugabyte.yw.common.operator.helpers.OperatorPlacementInfoHelper;
 import com.yugabyte.yw.common.operator.utils.KubernetesEnvironmentVariables;
@@ -30,12 +34,20 @@ import com.yugabyte.yw.controllers.handlers.CloudProviderHandler;
 import com.yugabyte.yw.controllers.handlers.UniverseActionsHandler;
 import com.yugabyte.yw.controllers.handlers.UniverseCRUDHandler;
 import com.yugabyte.yw.controllers.handlers.UpgradeUniverseHandler;
+import com.yugabyte.yw.forms.CertsRotateParams;
+import com.yugabyte.yw.forms.EncryptionAtRestConfig;
+import com.yugabyte.yw.forms.EncryptionAtRestConfig.OpType;
+import com.yugabyte.yw.forms.EncryptionAtRestKeyParams;
+import com.yugabyte.yw.forms.ExportTelemetryConfigParams;
 import com.yugabyte.yw.forms.KubernetesGFlagsUpgradeParams;
 import com.yugabyte.yw.forms.KubernetesOverridesUpgradeParams;
 import com.yugabyte.yw.forms.KubernetesProviderFormData;
 import com.yugabyte.yw.forms.KubernetesToggleImmutableYbcParams;
 import com.yugabyte.yw.forms.PlatformResults.YBPTask;
+import com.yugabyte.yw.forms.ProxyConfigUpdateParams;
+import com.yugabyte.yw.forms.RollMaxBatchSize;
 import com.yugabyte.yw.forms.SoftwareUpgradeParams;
+import com.yugabyte.yw.forms.TlsToggleParams;
 import com.yugabyte.yw.forms.UniverseConfigureTaskParams;
 import com.yugabyte.yw.forms.UniverseDefinitionTaskParams;
 import com.yugabyte.yw.forms.UniverseDefinitionTaskParams.AZOverrides;
@@ -46,6 +58,8 @@ import com.yugabyte.yw.forms.UniverseDefinitionTaskParams.PerProcessDetails;
 import com.yugabyte.yw.forms.UniverseDefinitionTaskParams.UserIntent;
 import com.yugabyte.yw.forms.UniverseDefinitionTaskParams.UserIntentOverrides;
 import com.yugabyte.yw.forms.UniverseResp;
+import com.yugabyte.yw.forms.UpgradeTaskParams;
+import com.yugabyte.yw.forms.UpgradeTaskParams.UpgradeOption;
 import com.yugabyte.yw.forms.YbcThrottleParametersResponse.ThrottleParamValue;
 import com.yugabyte.yw.models.AvailabilityZone;
 import com.yugabyte.yw.models.CertificateInfo;
@@ -60,22 +74,25 @@ import com.yugabyte.yw.models.Universe;
 import com.yugabyte.yw.models.Users;
 import com.yugabyte.yw.models.helpers.DeviceInfo;
 import com.yugabyte.yw.models.helpers.PlacementInfo;
+import com.yugabyte.yw.models.helpers.ProxyConfig;
 import com.yugabyte.yw.models.helpers.TaskType;
 import io.fabric8.kubernetes.api.model.ObjectMeta;
 import io.fabric8.kubernetes.api.model.Secret;
 import io.fabric8.kubernetes.client.KubernetesClient;
 import io.fabric8.kubernetes.client.informers.SharedIndexInformer;
 import io.fabric8.kubernetes.client.informers.cache.Lister;
+import io.yugabyte.operator.v1alpha1.KMSConfig;
+import io.yugabyte.operator.v1alpha1.KMSConfigStatus;
 import io.yugabyte.operator.v1alpha1.Release;
 import io.yugabyte.operator.v1alpha1.YBProvider;
 import io.yugabyte.operator.v1alpha1.YBUniverse;
+import io.yugabyte.operator.v1alpha1.ybuniversespec.EncryptionAtRest;
 import io.yugabyte.operator.v1alpha1.ybuniversespec.KubernetesOverrides;
 import io.yugabyte.operator.v1alpha1.ybuniversespec.YbcThrottleParameters;
 import io.yugabyte.operator.v1alpha1.ybuniversespec.YcqlPassword;
 import io.yugabyte.operator.v1alpha1.ybuniversespec.YsqlPassword;
 import java.io.IOException;
 import java.util.ArrayList;
-import java.util.Base64;
 import java.util.Collections;
 import java.util.EnumSet;
 import java.util.HashMap;
@@ -83,6 +100,7 @@ import java.util.HashSet;
 import java.util.Iterator;
 import java.util.List;
 import java.util.Map;
+import java.util.Objects;
 import java.util.Optional;
 import java.util.Set;
 import java.util.UUID;
@@ -114,12 +132,12 @@ public class YBUniverseReconciler extends AbstractReconciler<YBUniverse> {
   private final CustomerTaskManager customerTaskManager;
   private final UniverseActionsHandler universeActionsHandler;
   private final YbcManager ybcManager;
+  private final MetricService metricService;
   private final Set<UUID> universeReadySet;
   private final Map<String, String> universeDeletionReferenceMap;
   private final Map<String, UUID> universeTaskMap;
   // Track auto-provider CRs that are currently being created to avoid duplicate creation calls
   private final Set<String> inProgressAutoProviderCRs;
-  private Customer customer;
 
   KubernetesOperatorStatusUpdater kubernetesStatusUpdater;
 
@@ -136,7 +154,8 @@ public class YBUniverseReconciler extends AbstractReconciler<YBUniverse> {
       CustomerTaskManager customerTaskManager,
       OperatorUtils operatorUtils,
       UniverseActionsHandler universeActionsHandler,
-      YbcManager ybcManager) {
+      YbcManager ybcManager,
+      MetricService metricService) {
     this(
         client,
         informerFactory,
@@ -151,7 +170,8 @@ public class YBUniverseReconciler extends AbstractReconciler<YBUniverse> {
         customerTaskManager,
         operatorUtils,
         universeActionsHandler,
-        ybcManager);
+        ybcManager,
+        metricService);
   }
 
   @VisibleForTesting
@@ -169,7 +189,8 @@ public class YBUniverseReconciler extends AbstractReconciler<YBUniverse> {
       CustomerTaskManager customerTaskManager,
       OperatorUtils operatorUtils,
       UniverseActionsHandler universeActionsHandler,
-      YbcManager ybcManager) {
+      YbcManager ybcManager,
+      MetricService metricService) {
 
     super(client, informerFactory, YBUniverse.class, operatorUtils, namespace);
     this.releaseInformer = informerFactory.getSharedIndexInformer(Release.class, client);
@@ -186,6 +207,7 @@ public class YBUniverseReconciler extends AbstractReconciler<YBUniverse> {
     this.inProgressAutoProviderCRs = ConcurrentHashMap.newKeySet();
     this.universeActionsHandler = universeActionsHandler;
     this.ybcManager = ybcManager;
+    this.metricService = metricService;
   }
 
   @VisibleForTesting
@@ -202,26 +224,18 @@ public class YBUniverseReconciler extends AbstractReconciler<YBUniverse> {
     String resourceName = ybUniverse.getMetadata().getName();
     String resourceNamespace = ybUniverse.getMetadata().getNamespace();
     log.info("deleting universe {}", ybaUniverseName);
-    UniverseResp universeResp;
-    if (ybUniverse.getMetadata().getAnnotations() != null
-        && ybUniverse
-            .getMetadata()
-            .getAnnotations()
-            .containsKey(ResourceAnnotationKeys.YBA_RESOURCE_ID)) {
-      universeResp =
-          universeCRUDHandler.findByUUID(
-              cust,
-              UUID.fromString(
-                  ybUniverse
-                      .getMetadata()
-                      .getAnnotations()
-                      .get(ResourceAnnotationKeys.YBA_RESOURCE_ID)));
-    } else {
-      universeResp =
-          universeCRUDHandler.findByName(cust, ybaUniverseName).stream().findFirst().orElse(null);
+    Optional<Universe> uOpt;
+    try {
+      uOpt = resolveExistingUniverse(cust, ybUniverse);
+    } catch (AmbiguousUniverseException e) {
+      // On delete we cannot safely choose which universe to destroy. Surface the error and leave
+      // the CR (and its finalizer) in place for manual resolution rather than risk deleting the
+      // wrong universe.
+      handleAmbiguousUniverse(ybUniverse, e);
+      return;
     }
 
-    if (universeResp == null) {
+    if (!uOpt.isPresent()) {
       log.debug("universe {} already deleted in YBA, cleaning up", ybaUniverseName);
       // Check delete finalizer thread does not exist already
       String deleteFinalizerThread = DELETE_FINALIZER_THREAD_NAME_PREFIX + ybaUniverseName;
@@ -287,7 +301,7 @@ public class YBUniverseReconciler extends AbstractReconciler<YBUniverse> {
       }
     } else {
       log.debug("deleting universe {} in yba", ybaUniverseName);
-      Universe universe = Universe.getOrBadRequest(universeResp.universeUUID);
+      Universe universe = uOpt.get();
       UUID universeUUID = universe.getUniverseUUID();
       universeReadySet.remove(universeUUID);
       universeTaskMap.remove(mapKey);
@@ -318,20 +332,11 @@ public class YBUniverseReconciler extends AbstractReconciler<YBUniverse> {
     String resourceNamespace = ybUniverse.getMetadata().getNamespace();
 
     Optional<Universe> uOpt;
-    if (ybUniverse.getMetadata().getAnnotations() != null
-        && ybUniverse
-            .getMetadata()
-            .getAnnotations()
-            .containsKey(ResourceAnnotationKeys.YBA_RESOURCE_ID)) {
-      uOpt =
-          Universe.maybeGet(
-              UUID.fromString(
-                  ybUniverse
-                      .getMetadata()
-                      .getAnnotations()
-                      .get(ResourceAnnotationKeys.YBA_RESOURCE_ID)));
-    } else {
-      uOpt = Universe.maybeGetUniverseByName(cust.getId(), ybaUniverseName);
+    try {
+      uOpt = resolveExistingUniverse(cust, ybUniverse);
+    } catch (AmbiguousUniverseException e) {
+      handleAmbiguousUniverse(ybUniverse, e);
+      return;
     }
 
     if (!uOpt.isPresent()) {
@@ -365,6 +370,7 @@ public class YBUniverseReconciler extends AbstractReconciler<YBUniverse> {
       if (TaskInfo.ERROR_STATES.contains(createTaskState)) {
         log.debug("Previous attempt to create Universe {} failed, retrying", ybaUniverseName);
         Universe.delete(u.getUniverseUUID());
+        metricService.markSourceRemoved(cust.getUuid(), u.getUniverseUUID());
         UniverseConfigureTaskParams taskParams =
             createTaskParams(ybUniverse, cust.getUuid(), getProvider(ybUniverse, cust.getUuid()));
         createUniverse(cust.getUuid(), taskParams, ybUniverse);
@@ -395,20 +401,11 @@ public class YBUniverseReconciler extends AbstractReconciler<YBUniverse> {
     String resourceName = ybUniverse.getMetadata().getName();
     String resourceNamespace = ybUniverse.getMetadata().getNamespace();
     Optional<Universe> uOpt;
-    if (ybUniverse.getMetadata().getAnnotations() != null
-        && ybUniverse
-            .getMetadata()
-            .getAnnotations()
-            .containsKey(ResourceAnnotationKeys.YBA_RESOURCE_ID)) {
-      uOpt =
-          Universe.maybeGet(
-              UUID.fromString(
-                  ybUniverse
-                      .getMetadata()
-                      .getAnnotations()
-                      .get(ResourceAnnotationKeys.YBA_RESOURCE_ID)));
-    } else {
-      uOpt = Universe.maybeGetUniverseByName(cust.getId(), ybaUniverseName);
+    try {
+      uOpt = resolveExistingUniverse(cust, ybUniverse);
+    } catch (AmbiguousUniverseException e) {
+      handleAmbiguousUniverse(ybUniverse, e);
+      return;
     }
 
     if (!uOpt.isPresent()) {
@@ -448,20 +445,11 @@ public class YBUniverseReconciler extends AbstractReconciler<YBUniverse> {
     String resourceName = ybUniverse.getMetadata().getName();
     String resourceNamespace = ybUniverse.getMetadata().getNamespace();
     Optional<Universe> uOpt;
-    if (ybUniverse.getMetadata().getAnnotations() != null
-        && ybUniverse
-            .getMetadata()
-            .getAnnotations()
-            .containsKey(ResourceAnnotationKeys.YBA_RESOURCE_ID)) {
-      uOpt =
-          Universe.maybeGet(
-              UUID.fromString(
-                  ybUniverse
-                      .getMetadata()
-                      .getAnnotations()
-                      .get(ResourceAnnotationKeys.YBA_RESOURCE_ID)));
-    } else {
-      uOpt = Universe.maybeGetUniverseByName(cust.getId(), ybaUniverseName);
+    try {
+      uOpt = resolveExistingUniverse(cust, ybUniverse);
+    } catch (AmbiguousUniverseException e) {
+      handleAmbiguousUniverse(ybUniverse, e);
+      return;
     }
 
     if (!uOpt.isPresent()) {
@@ -748,6 +736,13 @@ public class YBUniverseReconciler extends AbstractReconciler<YBUniverse> {
 
     UUID taskUUID = null;
     try {
+      // Encryption at rest changes (enable/disable/master key rotation) are handled as a separate
+      // SetUniverseKey task rather than folded into the structural edit. If an EAR transition is
+      // submitted (or blocked waiting on the KMS config), skip the structural edit for this pass.
+      if (specificTaskTypeToRerun == null
+          && handleEncryptionAtRestChange(cust, universe, ybUniverse, k8ResourceDetails)) {
+        return;
+      }
       if (specificTaskTypeToRerun != null) {
         // For cases when we want to do a re-run of same task type
         universeDetails.skipMatchWithUserIntent = true;
@@ -832,6 +827,38 @@ public class YBUniverseReconciler extends AbstractReconciler<YBUniverse> {
                     incomingIntent.specificGFlags,
                     true /* isRerun */);
             break;
+          case UpdateProxyConfig:
+            if (checkAndHandleUniverseLock(
+                ybUniverse, universe, OperatorWorkQueue.ResourceAction.NO_OP)) {
+              return;
+            }
+            log.info("Re-running proxy configuration update");
+            kubernetesStatusUpdater.createYBUniverseEventStatus(
+                universe, k8ResourceDetails, TaskType.UpdateProxyConfig.name());
+            taskUUID =
+                updateProxyConfigYbUniverse(
+                    universeDetails, cust, ybUniverse, incomingIntent.getProxyConfig());
+            break;
+          case CertsRotateKubernetesUpgrade:
+            if (checkAndHandleUniverseLock(
+                ybUniverse, universe, OperatorWorkQueue.ResourceAction.NO_OP)) {
+              return;
+            }
+            log.info("Re-running Certificate rotation with new params");
+            kubernetesStatusUpdater.createYBUniverseEventStatus(
+                universe, k8ResourceDetails, TaskType.CertsRotateKubernetesUpgrade.name());
+            taskUUID = rotateCertsYbUniverse(universeDetails, cust, ybUniverse);
+            break;
+          case TlsToggleKubernetes:
+            if (checkAndHandleUniverseLock(
+                ybUniverse, universe, OperatorWorkQueue.ResourceAction.NO_OP)) {
+              return;
+            }
+            log.info("Re-running TLS toggle with new params");
+            kubernetesStatusUpdater.createYBUniverseEventStatus(
+                universe, k8ResourceDetails, TaskType.TlsToggleKubernetes.name());
+            taskUUID = toggleTlsYbUniverse(universeDetails, cust, ybUniverse);
+            break;
           default:
             log.error("Unexpected task, this should not happen!");
             throw new RuntimeException("Unexpected task tried for re-run");
@@ -881,6 +908,29 @@ public class YBUniverseReconciler extends AbstractReconciler<YBUniverse> {
           updateThrottleParams(universe, ybUniverse);
           kubernetesStatusUpdater.updateUniverseState(
               KubernetesResourceDetails.fromResource(ybUniverse), UniverseState.READY);
+          // Handle encryption-in-transit (TLS) toggle. Checked before certificate rotation because
+          // enabling TLS with a rootCA specified would otherwise look like a rotation.
+        } else if (operatorUtils.shouldToggleTls(currentUserIntent, ybUniverse)) {
+          log.info("Toggling TLS");
+          kubernetesStatusUpdater.createYBUniverseEventStatus(
+              universe, k8ResourceDetails, TaskType.TlsToggleKubernetes.name());
+          if (checkAndHandleUniverseLock(
+              ybUniverse, universe, OperatorWorkQueue.ResourceAction.NO_OP)) {
+            return;
+          }
+          kubernetesStatusUpdater.updateUniverseState(k8ResourceDetails, UniverseState.EDITING);
+          taskUUID = toggleTlsYbUniverse(universeDetails, cust, ybUniverse);
+          // Handle certificate rotation before any other edit/upgrade operation.
+        } else if (operatorUtils.shouldRotateCerts(universe, ybUniverse, cust.getUuid())) {
+          log.info("Rotating certificates");
+          kubernetesStatusUpdater.createYBUniverseEventStatus(
+              universe, k8ResourceDetails, TaskType.CertsRotateKubernetesUpgrade.name());
+          if (checkAndHandleUniverseLock(
+              ybUniverse, universe, OperatorWorkQueue.ResourceAction.NO_OP)) {
+            return;
+          }
+          kubernetesStatusUpdater.updateUniverseState(k8ResourceDetails, UniverseState.EDITING);
+          taskUUID = rotateCertsYbUniverse(universeDetails, cust, ybUniverse);
           // Handle immutable YBC (useYbdbInbuiltYbc) toggle
         } else if (currentUserIntent.isUseYbdbInbuiltYbc()
             != ybUniverse.getSpec().getUseYbdbInbuiltYbc()) {
@@ -894,6 +944,19 @@ public class YBUniverseReconciler extends AbstractReconciler<YBUniverse> {
           taskUUID =
               toggleYbcYbUniverse(
                   universeDetails, cust, ybUniverse, ybUniverse.getSpec().getUseYbdbInbuiltYbc());
+        } else if (!Objects.equals(
+            currentUserIntent.getProxyConfig(), incomingIntent.getProxyConfig())) {
+          log.info("Updating proxy configuration");
+          kubernetesStatusUpdater.createYBUniverseEventStatus(
+              universe, k8ResourceDetails, TaskType.UpdateProxyConfig.name());
+          if (checkAndHandleUniverseLock(
+              ybUniverse, universe, OperatorWorkQueue.ResourceAction.NO_OP)) {
+            return;
+          }
+          kubernetesStatusUpdater.updateUniverseState(k8ResourceDetails, UniverseState.EDITING);
+          taskUUID =
+              updateProxyConfigYbUniverse(
+                  universeDetails, cust, ybUniverse, incomingIntent.getProxyConfig());
           // Case with new edits
         } else if (!HelmUtils.equal(
             incomingIntent.universeOverrides, currentUserIntent.universeOverrides)) {
@@ -929,6 +992,22 @@ public class YBUniverseReconciler extends AbstractReconciler<YBUniverse> {
                   ybUniverse,
                   incomingIntent.specificGFlags,
                   false /* isRerun */);
+          // Handle telemetry export config. Placed next to gflags because telemetry is
+          // gflag-adjacent: audit and query log settings are delivered as ysql_pg_conf_csv entries.
+          // The chain applies one operation per pass, so a manifest that changes both gflags and
+          // telemetry performs two sequential rolling operations.
+        } else if (operatorUtils.shouldUpdateTelemetry(universe, ybUniverse)) {
+          log.info("Updating telemetry export config");
+          kubernetesStatusUpdater.createYBUniverseEventStatus(
+              universe,
+              k8ResourceDetails,
+              TaskType.KubernetesConfigureExportTelemetryConfig.name());
+          if (checkAndHandleUniverseLock(
+              ybUniverse, universe, OperatorWorkQueue.ResourceAction.NO_OP)) {
+            return;
+          }
+          kubernetesStatusUpdater.updateUniverseState(k8ResourceDetails, UniverseState.EDITING);
+          taskUUID = updateTelemetryYbUniverse(universeDetails, cust, ybUniverse);
         } else if (!currentUserIntent.ybSoftwareVersion.equals(incomingIntent.ybSoftwareVersion)) {
           log.info("Upgrading software");
           kubernetesStatusUpdater.createYBUniverseEventStatus(
@@ -1041,6 +1120,139 @@ public class YBUniverseReconciler extends AbstractReconciler<YBUniverse> {
     }
   }
 
+  // Detects and applies an encryption-at-rest transition requested via the universe CR's
+  // encryptionAtRest block, submitting a SetUniverseKey task. Returns true when it handled EAR
+  // (task submitted, or blocked/requeued waiting on the KMS config) so the caller skips the
+  // structural edit; false when there is no EAR change to make. Universe key rotation is
+  // intentionally NOT done here - it uses the UniverseKeyRotation CRD.
+  @VisibleForTesting
+  protected boolean handleEncryptionAtRestChange(
+      Customer cust,
+      Universe universe,
+      YBUniverse ybUniverse,
+      KubernetesResourceDetails k8ResourceDetails) {
+    OperatorUtils.EarChange change = operatorUtils.getEncryptionAtRestChange(universe, ybUniverse);
+    EncryptionAtRestConfig config;
+    String eventTaskName;
+    switch (change.getType()) {
+      case NONE:
+        return false;
+      case KMS_CONFIG_NOT_READY:
+        {
+          // Never disrupt a running universe with an unusable KMS config. Surface the reason on
+          // the CR and requeue so it self-heals once the KMS config becomes Ready.
+          String errorMessage =
+              String.format(
+                  "Cannot apply encryption at rest change to universe %s: KMS config '%s' is not"
+                      + " usable: %s",
+                  universe.getName(),
+                  ybUniverse.getSpec().getEncryptionAtRest().getKmsConfig(),
+                  change.getKmsConfigError());
+          log.error(errorMessage);
+          kubernetesStatusUpdater.updateUniverseState(
+              k8ResourceDetails, UniverseState.ERROR_UPDATING);
+          kubernetesStatusUpdater.doKubernetesEventUpdate(k8ResourceDetails, errorMessage);
+          workqueue.requeue(
+              OperatorWorkQueue.getWorkQueueKey(ybUniverse.getMetadata()),
+              OperatorWorkQueue.ResourceAction.NO_OP,
+              false);
+          return true;
+        }
+      case ENABLE:
+        config = new EncryptionAtRestConfig();
+        config.opType = OpType.ENABLE;
+        config.kmsConfigUUID = change.getDesiredConfigUUID();
+        config.encryptionAtRestEnabled = true;
+        // An active universe key held under a KMS config other than the desired one gets
+        // re-encrypted under the desired one: name the event accordingly.
+        eventTaskName = change.rotatesMasterKey() ? "MasterKeyRotation" : "EnableEncryptionAtRest";
+        break;
+      case DISABLE:
+        config = new EncryptionAtRestConfig();
+        config.opType = OpType.DISABLE;
+        config.encryptionAtRestEnabled = false;
+        config.kmsConfigUUID = change.getCurrentConfigUUID();
+        eventTaskName = "DisableEncryptionAtRest";
+        break;
+      default:
+        throw new IllegalStateException(
+            "Unhandled encryption at rest change type " + change.getType());
+    }
+
+    kubernetesStatusUpdater.createYBUniverseEventStatus(
+        universe, k8ResourceDetails, TaskType.SetUniverseKey.name());
+    if (checkAndHandleUniverseLock(ybUniverse, universe, OperatorWorkQueue.ResourceAction.NO_OP)) {
+      return true;
+    }
+    kubernetesStatusUpdater.updateUniverseState(k8ResourceDetails, UniverseState.EDITING);
+    EncryptionAtRestKeyParams keyParams = new EncryptionAtRestKeyParams();
+    keyParams.setUniverseUUID(universe.getUniverseUUID());
+    keyParams.encryptionAtRestConfig = config;
+    // SetUniverseKey closes the action above and moves the universe out of EDITING when it
+    // finishes; it keys off these resource details being set.
+    keyParams.setKubernetesResourceDetails(k8ResourceDetails);
+    UUID taskUUID = universeActionsHandler.setUniverseKey(cust, universe, keyParams);
+    log.info("Submitted {} for universe {}, task {}", eventTaskName, universe.getName(), taskUUID);
+    universeTaskMap.put(OperatorWorkQueue.getWorkQueueKey(ybUniverse.getMetadata()), taskUUID);
+    return true;
+  }
+
+  private static UpgradeOption getUpgradeOption(YBUniverse ybUniverse) {
+    if (ybUniverse.getSpec() == null || ybUniverse.getSpec().getUpgradeOption() == null) {
+      return UpgradeOption.ROLLING_UPGRADE;
+    }
+    return toUpgradeOption(ybUniverse.getSpec().getUpgradeOption().getValue());
+  }
+
+  /** Maps a CR upgradeOption enum value ("Rolling", "Non-Rolling", "Non-Restart"). */
+  static UpgradeOption toUpgradeOption(String crValue) {
+    switch (crValue) {
+      case "Non-Rolling":
+        return UpgradeOption.NON_ROLLING_UPGRADE;
+      case "Non-Restart":
+        return UpgradeOption.NON_RESTART_UPGRADE;
+      case "Rolling":
+      default:
+        return UpgradeOption.ROLLING_UPGRADE;
+    }
+  }
+
+  static void applyUpgradeOptions(UpgradeTaskParams requestParams, YBUniverse ybUniverse) {
+    applyUpgradeOptions(requestParams, ybUniverse, getUpgradeOption(ybUniverse));
+  }
+
+  // Rolling batch size and wait times still come from the ybUniverse spec when upgradeOption
+  // overrides the spec's own option.
+  static void applyUpgradeOptions(
+      UpgradeTaskParams requestParams, YBUniverse ybUniverse, UpgradeOption upgradeOption) {
+    requestParams.upgradeOption = upgradeOption;
+    if (ybUniverse.getSpec() == null) {
+      return;
+    }
+    io.yugabyte.operator.v1alpha1.YBUniverseSpec spec = ybUniverse.getSpec();
+    io.yugabyte.operator.v1alpha1.ybuniversespec.RollMaxBatchSize specBatchSize =
+        spec.getRollMaxBatchSize();
+    if (requestParams.upgradeOption == UpgradeOption.ROLLING_UPGRADE) {
+      if (specBatchSize != null) {
+        RollMaxBatchSize rollMaxBatchSize = new RollMaxBatchSize();
+        if (specBatchSize.getPrimaryBatchSize() != null) {
+          rollMaxBatchSize.setPrimaryBatchSize(specBatchSize.getPrimaryBatchSize().intValue());
+        }
+        if (specBatchSize.getReadReplicaBatchSize() != null) {
+          rollMaxBatchSize.setReadReplicaBatchSize(
+              specBatchSize.getReadReplicaBatchSize().intValue());
+        }
+        requestParams.rollMaxBatchSize = rollMaxBatchSize;
+      }
+      if (spec.getTserverWaitSeconds() != null) {
+        requestParams.sleepAfterTServerRestartMillis = (int) (spec.getTserverWaitSeconds() * 1000L);
+      }
+      if (spec.getMasterWaitSeconds() != null) {
+        requestParams.sleepAfterMasterRestartMillis = (int) (spec.getMasterWaitSeconds() * 1000L);
+      }
+    }
+  }
+
   private UUID toggleYbcYbUniverse(
       UniverseDefinitionTaskParams taskParams,
       Customer cust,
@@ -1060,9 +1272,9 @@ public class YBUniverseReconciler extends AbstractReconciler<YBUniverse> {
       log.error("Failed at creating toggle immutable YBC params", e);
     }
     requestParams.setUseYbdbInbuiltYbc(useYbdbInbuiltYbc);
+    applyUpgradeOptions(requestParams, ybUniverse);
 
-    Universe oldUniverse =
-        Universe.maybeGetUniverseByName(cust.getId(), getUniverseName(ybUniverse)).orElse(null);
+    Universe oldUniverse = resolveExistingUniverseQuietly(cust, ybUniverse).orElse(null);
     log.info("Toggling YBC useYbdbInbuiltYbc to {}", useYbdbInbuiltYbc);
     requestParams.setUniverseUUID(oldUniverse.getUniverseUUID());
     return upgradeUniverseHandler.kubernetesToggleImmutableYbc(requestParams, cust, oldUniverse);
@@ -1090,12 +1302,36 @@ public class YBUniverseReconciler extends AbstractReconciler<YBUniverse> {
     }
     requestParams.universeOverrides = universeOverrides;
     requestParams.skipNodeChecks = isRerun;
+    applyUpgradeOptions(requestParams, ybUniverse);
 
-    Universe oldUniverse =
-        Universe.maybeGetUniverseByName(cust.getId(), getUniverseName(ybUniverse)).orElse(null);
+    Universe oldUniverse = resolveExistingUniverseQuietly(cust, ybUniverse).orElse(null);
 
     log.info("Upgrade universe overrides with new overrides");
     return upgradeUniverseHandler.upgradeKubernetesOverrides(requestParams, cust, oldUniverse);
+  }
+
+  private UUID updateProxyConfigYbUniverse(
+      UniverseDefinitionTaskParams taskParams,
+      Customer cust,
+      YBUniverse ybUniverse,
+      ProxyConfig proxyConfig) {
+    ObjectMapper mapper =
+        Json.mapper()
+            .copy()
+            .configure(DeserializationFeature.FAIL_ON_UNKNOWN_PROPERTIES, false)
+            .configure(SerializationFeature.FAIL_ON_EMPTY_BEANS, false);
+    ProxyConfigUpdateParams requestParams =
+        mapper.convertValue(taskParams, ProxyConfigUpdateParams.class);
+    requestParams.getPrimaryCluster().userIntent.setProxyConfig(proxyConfig);
+    applyUpgradeOptions(requestParams, ybUniverse);
+
+    Universe oldUniverse = resolveExistingUniverseQuietly(cust, ybUniverse).orElse(null);
+    if (oldUniverse == null) {
+      throw new RuntimeException("Universe not found: " + getUniverseName(ybUniverse));
+    }
+
+    requestParams.setUniverseUUID(oldUniverse.getUniverseUUID());
+    return upgradeUniverseHandler.updateProxyConfig(requestParams, cust, oldUniverse);
   }
 
   private UUID updateGflagsYbUniverse(
@@ -1120,12 +1356,49 @@ public class YBUniverseReconciler extends AbstractReconciler<YBUniverse> {
       log.error("Failed at creating upgrade software params", e);
     }
     requestParams.skipNodeChecks = isRerun;
+    applyUpgradeOptions(requestParams, ybUniverse);
 
-    Universe oldUniverse =
-        Universe.maybeGetUniverseByName(cust.getId(), getUniverseName(ybUniverse)).orElse(null);
+    Universe oldUniverse = resolveExistingUniverseQuietly(cust, ybUniverse).orElse(null);
 
     log.info("Upgrade universe with new GFlags");
     return upgradeUniverseHandler.upgradeGFlags(requestParams, cust, oldUniverse);
+  }
+
+  private UUID updateTelemetryYbUniverse(
+      UniverseDefinitionTaskParams taskParams, Customer cust, YBUniverse ybUniverse) {
+    ObjectMapper mapper =
+        Json.mapper()
+            .copy()
+            .configure(DeserializationFeature.FAIL_ON_UNKNOWN_PROPERTIES, false)
+            .configure(SerializationFeature.FAIL_ON_EMPTY_BEANS, false);
+    ExportTelemetryConfigParams requestParams = new ExportTelemetryConfigParams();
+    try {
+      requestParams =
+          mapper.readValue(
+              mapper.writeValueAsString(taskParams), ExportTelemetryConfigParams.class);
+    } catch (Exception e) {
+      log.error("Failed at creating export telemetry config params", e);
+      throw new RuntimeException("Failed to create export telemetry config params", e);
+    }
+    // The full desired state for every export type, with each exporter's TelemetryProvider CR name
+    // resolved to a YBA UUID. modifiedExportTypes is deliberately left alone: the handler computes
+    // it by diffing this against the universe's currently stored config.
+    try {
+      requestParams.setTelemetryConfig(operatorUtils.getDesiredTelemetryConfig(ybUniverse));
+    } catch (Exception e) {
+      log.error("Failed to resolve the desired telemetry config from the universe CR", e);
+      throw new RuntimeException(
+          "Failed to resolve the desired telemetry config: " + e.getMessage(), e);
+    }
+
+    Universe oldUniverse = resolveExistingUniverseQuietly(cust, ybUniverse).orElse(null);
+    if (oldUniverse == null) {
+      throw new RuntimeException("Universe not found: " + getUniverseName(ybUniverse));
+    }
+
+    requestParams.setUniverseUUID(oldUniverse.getUniverseUUID());
+    log.info("Configuring telemetry export for universe {}", oldUniverse.getName());
+    return upgradeUniverseHandler.submitExportTelemetryConfigs(requestParams, cust, oldUniverse);
   }
 
   private UUID upgradeYBUniverse(
@@ -1146,13 +1419,114 @@ public class YBUniverseReconciler extends AbstractReconciler<YBUniverse> {
     } catch (Exception e) {
       log.error("Failed at creating upgrade software params", e);
     }
+    applyUpgradeOptions(requestParams, ybUniverse);
+
+    Universe oldUniverse = resolveExistingUniverseQuietly(cust, ybUniverse).orElse(null);
+
+    requestParams.setUniverseUUID(oldUniverse.getUniverseUUID());
+    log.info("Upgrading universe with new info now");
+    return upgradeUniverseHandler.upgradeSoftware(requestParams, cust, oldUniverse);
+  }
+
+  private UUID rotateCertsYbUniverse(
+      UniverseDefinitionTaskParams taskParams, Customer cust, YBUniverse ybUniverse) {
+    ObjectMapper mapper =
+        Json.mapper()
+            .copy()
+            .configure(DeserializationFeature.FAIL_ON_UNKNOWN_PROPERTIES, false)
+            .configure(SerializationFeature.FAIL_ON_EMPTY_BEANS, false);
+    CertsRotateParams requestParams = new CertsRotateParams();
+    try {
+      requestParams =
+          mapper.readValue(mapper.writeValueAsString(taskParams), CertsRotateParams.class);
+    } catch (Exception e) {
+      log.error("Failed at creating certs rotate params", e);
+      throw new RuntimeException("Failed to create certs rotate params", e);
+    }
+    applyUpgradeOptions(requestParams, ybUniverse);
+
+    // Get the rootCA from the spec
+    String rootCAName = ybUniverse.getSpec().getRootCA();
+    if (rootCAName != null && !rootCAName.trim().isEmpty()) {
+      CertificateInfo rootCACert = CertificateInfo.get(cust.getUuid(), rootCAName);
+      if (rootCACert != null) {
+        requestParams.rootCA = rootCACert.getUuid();
+        // For Kubernetes, rootCA and clientRootCA must be the same
+        requestParams.setClientRootCA(rootCACert.getUuid());
+        requestParams.rootAndClientRootCASame = true;
+        log.info(
+            "Setting rootCA and clientRootCA to {} for certificate rotation", rootCACert.getUuid());
+      } else {
+        log.error("RootCA certificate '{}' not found for customer {}", rootCAName, cust.getUuid());
+        throw new RuntimeException("RootCA certificate '" + rootCAName + "' not found");
+      }
+    }
+
+    Universe oldUniverse = resolveExistingUniverseQuietly(cust, ybUniverse).orElse(null);
+    if (oldUniverse == null) {
+      throw new RuntimeException("Universe not found: " + getUniverseName(ybUniverse));
+    }
+
+    requestParams.setUniverseUUID(oldUniverse.getUniverseUUID());
+    log.info("Rotating certificates for universe {}", oldUniverse.getName());
+    return upgradeUniverseHandler.rotateCerts(requestParams, cust, oldUniverse);
+  }
+
+  private UUID toggleTlsYbUniverse(
+      UniverseDefinitionTaskParams taskParams, Customer cust, YBUniverse ybUniverse) {
+    ObjectMapper mapper =
+        Json.mapper()
+            .copy()
+            .configure(DeserializationFeature.FAIL_ON_UNKNOWN_PROPERTIES, false)
+            .configure(SerializationFeature.FAIL_ON_EMPTY_BEANS, false);
+    TlsToggleParams requestParams = new TlsToggleParams();
+    try {
+      // TlsToggleParams requires enableNodeToNodeEncrypt/enableClientToNodeEncrypt as creator
+      // properties, but UniverseDefinitionTaskParams does not carry them at the top level (they
+      // live
+      // in clusters[].userIntent). Inject the target encryption state from the spec into the JSON
+      // tree before deserializing so the required creator properties are satisfied.
+      ObjectNode taskParamsNode = mapper.valueToTree(taskParams);
+      taskParamsNode.put(
+          "enableNodeToNodeEncrypt", ybUniverse.getSpec().getEnableNodeToNodeEncrypt());
+      taskParamsNode.put(
+          "enableClientToNodeEncrypt", ybUniverse.getSpec().getEnableClientToNodeEncrypt());
+      requestParams = mapper.treeToValue(taskParamsNode, TlsToggleParams.class);
+    } catch (Exception e) {
+      log.error("Failed at creating tls toggle params", e);
+      throw new RuntimeException("Failed to create tls toggle params", e);
+    }
+
+    // TLS toggle is only supported in a non-rolling manner (PLAT-9434), so the spec's upgradeOption
+    // does not apply here.
+    requestParams.upgradeOption = UpgradeOption.NON_ROLLING_UPGRADE;
+
+    // Resolve the rootCA from the spec if provided. For Kubernetes, rootCA and clientRootCA must be
+    // the same. If no cert is specified, YBA creates a self-signed one in the toggle handler.
+    String rootCAName = ybUniverse.getSpec().getRootCA();
+    if (rootCAName != null && !rootCAName.trim().isEmpty()) {
+      CertificateInfo rootCACert = CertificateInfo.get(cust.getUuid(), rootCAName);
+      if (rootCACert != null) {
+        requestParams.rootCA = rootCACert.getUuid();
+        requestParams.setClientRootCA(rootCACert.getUuid());
+        requestParams.rootAndClientRootCASame = true;
+        log.info("Using rootCA {} for TLS toggle", rootCACert.getUuid());
+      } else {
+        log.error("RootCA certificate '{}' not found for customer {}", rootCAName, cust.getUuid());
+        throw new RuntimeException("RootCA certificate '" + rootCAName + "' not found");
+      }
+    }
 
     Universe oldUniverse =
         Universe.maybeGetUniverseByName(cust.getId(), getUniverseName(ybUniverse)).orElse(null);
 
     requestParams.setUniverseUUID(oldUniverse.getUniverseUUID());
-    log.info("Upgrading universe with new info now");
-    return upgradeUniverseHandler.upgradeSoftware(requestParams, cust, oldUniverse);
+    log.debug(
+        "Toggling TLS for universe {} (nodeToNode={}, clientToNode={})",
+        oldUniverse.getName(),
+        requestParams.enableNodeToNodeEncrypt,
+        requestParams.enableClientToNodeEncrypt);
+    return upgradeUniverseHandler.toggleTls(requestParams, cust, oldUniverse);
   }
 
   private UUID updateYBUniverse(
@@ -1178,24 +1552,7 @@ public class YBUniverseReconciler extends AbstractReconciler<YBUniverse> {
     taskConfigParams.clusterOperation = UniverseConfigureTaskParams.ClusterOperationType.EDIT;
     taskConfigParams.currentClusterType = clusterType;
     taskConfigParams.isKubernetesOperatorControlled = true;
-    Universe oldUniverse;
-    if (ybUniverse.getMetadata().getAnnotations() != null
-        && ybUniverse
-            .getMetadata()
-            .getAnnotations()
-            .containsKey(ResourceAnnotationKeys.YBA_RESOURCE_ID)) {
-      oldUniverse =
-          Universe.maybeGet(
-                  UUID.fromString(
-                      ybUniverse
-                          .getMetadata()
-                          .getAnnotations()
-                          .get(ResourceAnnotationKeys.YBA_RESOURCE_ID)))
-              .orElse(null);
-    } else {
-      oldUniverse =
-          Universe.maybeGetUniverseByName(cust.getId(), getUniverseName(ybUniverse)).orElse(null);
-    }
+    Universe oldUniverse = resolveExistingUniverseQuietly(cust, ybUniverse).orElse(null);
     log.info("Updating universe with new info now");
     universeCRUDHandler.configure(cust, taskConfigParams);
     // CRUDHandler skips userIntentOverrides handling for operator-controlled universes; recompute
@@ -1273,7 +1630,59 @@ public class YBUniverseReconciler extends AbstractReconciler<YBUniverse> {
       }
     }
 
+    // Handle encryption at rest. When requested (block present, enabled) resolve the referenced
+    // KMSConfig CR to its YBA config UUID and enable EAR at create time. If the KMS config is not
+    // yet resolvable (Creating/Error/missing), we throw so the create is retried until it is Ready
+    // rather than silently creating an unencrypted universe.
+    EncryptionAtRest ear = ybUniverse.getSpec().getEncryptionAtRest();
+    if (ear != null
+        && StringUtils.isNotBlank(ear.getKmsConfig())
+        && OperatorUtils.earEnabled(ear)) {
+      try {
+        UUID kmsConfigUUID = resolveReadyKmsConfigUuid(ybUniverse, ear.getKmsConfig());
+        taskParams.encryptionAtRestConfig = new EncryptionAtRestConfig();
+        taskParams.encryptionAtRestConfig.opType = OpType.ENABLE;
+        taskParams.encryptionAtRestConfig.kmsConfigUUID = kmsConfigUUID;
+        taskParams.encryptionAtRestConfig.encryptionAtRestEnabled = true;
+      } catch (Exception e) {
+        log.error(
+            "Cannot resolve KMS config '{}' for universe {}: {}",
+            ear.getKmsConfig(),
+            getUniverseName(ybUniverse),
+            e.getMessage());
+        kubernetesStatusUpdater.updateUniverseState(
+            KubernetesResourceDetails.fromResource(ybUniverse), UniverseState.ERROR_CREATING);
+        throw new RuntimeException(
+            "Encryption at rest requested but KMS config could not be resolved: " + e.getMessage());
+      }
+    }
+
     return taskParams;
+  }
+
+  // Resolves a KMSConfig CR (by name, in the ybUniverse's namespace) to its YBA config UUID. Throws
+  // when the config is not present/Ready so the caller can retry (Creating) or surface an error
+  // (Error) rather than proceeding without a valid KMS config.
+  private UUID resolveReadyKmsConfigUuid(YBUniverse ybUniverse, String kmsConfigCrName) {
+    String namespace = ybUniverse.getMetadata().getNamespace();
+    KMSConfig kmsConfigCr =
+        client.resources(KMSConfig.class).inNamespace(namespace).withName(kmsConfigCrName).get();
+    if (kmsConfigCr == null) {
+      throw new RuntimeException("KMS config CR '" + kmsConfigCrName + "' not found");
+    }
+    KMSConfigStatus status = kmsConfigCr.getStatus();
+    String state = status == null ? null : status.getState();
+    String resourceUUID = status == null ? null : status.getResourceUUID();
+    // Ready or InUse both mean the config exists in YBA with a valid UUID.
+    if (!"Ready".equals(state) && !"InUse".equals(state)) {
+      throw new RuntimeException(
+          "KMS config CR '" + kmsConfigCrName + "' is not ready (state: " + state + ")");
+    }
+    if (StringUtils.isBlank(resourceUUID)) {
+      throw new RuntimeException(
+          "KMS config CR '" + kmsConfigCrName + "' has no resolved config UUID yet");
+    }
+    return UUID.fromString(resourceUUID);
   }
 
   @VisibleForTesting
@@ -1283,18 +1692,22 @@ public class YBUniverseReconciler extends AbstractReconciler<YBUniverse> {
     return createTaskParams(ybUniverse, customerUUID, provider);
   }
 
-  private UserIntent createUserIntent(
+  @VisibleForTesting
+  protected UserIntent createUserIntent(
       YBUniverse ybUniverse, UUID customerUUID, boolean isCreate, Provider provider) {
     Optional<Universe> optUniverse = Optional.empty();
     if (!isCreate) {
       Customer cust = Customer.getOrBadRequest(customerUUID);
-      optUniverse = Universe.maybeGetUniverseByName(cust.getId(), getUniverseName(ybUniverse));
+      optUniverse = resolveExistingUniverseQuietly(cust, ybUniverse);
     }
     try {
       UserIntent userIntent = new UserIntent();
       // Needed for the UI fix because all k8s universes have this now..
       userIntent.dedicatedNodes = true;
-      userIntent.universeName = getUniverseName(ybUniverse);
+      // For an existing universe, keep its current name so an edit never "renames" it (which would
+      // orphan it). Only a brand-new universe takes the metadata-derived name.
+      userIntent.universeName =
+          optUniverse.map(Universe::getName).orElseGet(() -> getUniverseName(ybUniverse));
       if (ybUniverse.getSpec().getKubernetesOverrides() != null) {
         userIntent.universeOverrides =
             operatorUtils.getKubernetesOverridesString(
@@ -1304,8 +1717,10 @@ public class YBUniverseReconciler extends AbstractReconciler<YBUniverse> {
         log.error("Provider {} is not ready", provider.getName());
         throw new RuntimeException("Provider " + provider.getName() + " is not ready");
       }
-      userIntent.provider = provider.getUuid().toString();
-      userIntent.providerType = CloudType.kubernetes;
+      ProviderInitializer providerInitializer =
+          Util.newProviderInitializer(
+              userIntent, provider.getUuid(), CloudType.kubernetes, confGetter);
+
       userIntent.replicationFactor =
           ybUniverse.getSpec().getReplicationFactor() != null
               ? ((int) ybUniverse.getSpec().getReplicationFactor().longValue())
@@ -1351,28 +1766,31 @@ public class YBUniverseReconciler extends AbstractReconciler<YBUniverse> {
               ? ((int) ybUniverse.getSpec().getNumNodes().longValue())
               : 0;
       userIntent.ybSoftwareVersion = ybUniverse.getSpec().getYbSoftwareVersion();
-      userIntent.accessKeyCode = "";
+      userIntent.setProxyConfig(toProxyConfig(ybUniverse.getSpec().getProxyConfig()));
+      providerInitializer.setAccessCode("");
 
       // Use new volume fields if any are present, otherwise fall back to old deviceInfo fields
       // If tserverVolume or masterVolume is present, use new fields for both (mutual exclusivity)
       if (ybUniverse.getSpec().getTserverVolume() != null
           || ybUniverse.getSpec().getMasterVolume() != null) {
         // Use new volume fields
-        userIntent.deviceInfo =
-            operatorUtils.mapTserverVolume(ybUniverse.getSpec().getTserverVolume());
-        userIntent.masterDeviceInfo =
-            operatorUtils.mapMasterVolume(ybUniverse.getSpec().getMasterVolume());
+        providerInitializer.setDeviceInfo(
+            operatorUtils.mapTserverVolume(ybUniverse.getSpec().getTserverVolume()));
+        providerInitializer.setMasterDeviceInfo(
+            operatorUtils.mapMasterVolume(ybUniverse.getSpec().getMasterVolume()));
       } else {
         // Use old deviceInfo fields
-        userIntent.deviceInfo = operatorUtils.mapDeviceInfo(ybUniverse.getSpec().getDeviceInfo());
-        userIntent.masterDeviceInfo =
-            operatorUtils.mapMasterDeviceInfo(ybUniverse.getSpec().getMasterDeviceInfo());
+        providerInitializer.setDeviceInfo(
+            operatorUtils.mapDeviceInfo(ybUniverse.getSpec().getDeviceInfo()));
+        providerInitializer.setMasterDeviceInfo(
+            operatorUtils.mapMasterDeviceInfo(ybUniverse.getSpec().getMasterDeviceInfo()));
       }
-      if (userIntent.deviceInfo == null) {
-        userIntent.deviceInfo = operatorUtils.defaultDeviceInfo();
+      if (userIntent.getBaseDeviceInfo(provider.getUuid()) == null) {
+        providerInitializer.setDeviceInfo(operatorUtils.defaultDeviceInfo());
       }
-      if (userIntent.masterDeviceInfo == null) {
-        userIntent.masterDeviceInfo = operatorUtils.defaultMasterDeviceInfo();
+      if (userIntent.getBaseDeviceInfo(provider.getUuid(), UniverseTaskBase.ServerType.MASTER)
+          == null) {
+        providerInitializer.setMasterDeviceInfo(operatorUtils.defaultMasterDeviceInfo());
       }
 
       userIntent.enableYSQL = ybUniverse.getSpec().getEnableYSQL();
@@ -1380,6 +1798,8 @@ public class YBUniverseReconciler extends AbstractReconciler<YBUniverse> {
       userIntent.enableYEDIS = false; // Always disable YEDIS
       userIntent.enableNodeToNodeEncrypt = ybUniverse.getSpec().getEnableNodeToNodeEncrypt();
       userIntent.enableClientToNodeEncrypt = ybUniverse.getSpec().getEnableClientToNodeEncrypt();
+      userIntent.useNodeToNodeClientCerts =
+          Boolean.TRUE.equals(ybUniverse.getSpec().getUseNodeToNodeClientCerts());
       userIntent.setUseYbdbInbuiltYbc(
           Boolean.TRUE.equals(ybUniverse.getSpec().getUseYbdbInbuiltYbc()));
       userIntent.kubernetesOperatorVersion = ybUniverse.getMetadata().getGeneration();
@@ -1390,41 +1810,40 @@ public class YBUniverseReconciler extends AbstractReconciler<YBUniverse> {
       }
 
       // Handle Passwords
+      // enableYSQLAuth/enableYCQLAuth in the spec decide whether auth is enabled - the password
+      // secret only carries the password itself. On create the two must agree, and the secret must
+      // hold a password. On edit the secret is not read at all, so dropping the password from the
+      // spec, or pointing it at a secret that is empty or deleted, is a no-op rather than a silent
+      // change to the stored intent or a failed reconcile of everything else in the spec.
       YsqlPassword ysqlPassword = ybUniverse.getSpec().getYsqlPassword();
-      if (ysqlPassword != null) {
-        Secret ysqlSecret = getSecret(ysqlPassword.getSecretName());
-        resourceTracker.trackDependency(
-            currentReconcileResource, ysqlSecret, currentLocalInstanceUuid);
-        log.trace(
-            "Tracking secret {} as dependency of {}",
-            ysqlSecret.getMetadata().getName(),
-            currentReconcileResource);
-        String password = parseSecretForKey(ysqlSecret, YSQL_PASSWORD_SECRET_KEY);
-        if (password == null) {
-          log.error("could not find ysqlPassword in secret {}", ysqlPassword.getSecretName());
-          throw new RuntimeException(
-              "could not find ysqlPassword in secret " + ysqlPassword.getSecretName());
-        }
-        userIntent.enableYSQLAuth = true;
-        userIntent.ysqlPassword = password;
-      }
       YcqlPassword ycqlPassword = ybUniverse.getSpec().getYcqlPassword();
-      if (ycqlPassword != null) {
-        Secret ycqlSecret = getSecret(ycqlPassword.getSecretName());
-        resourceTracker.trackDependency(
-            currentReconcileResource, ycqlSecret, currentLocalInstanceUuid);
-        log.trace(
-            "Tracking secret {} as dependency of {}",
-            ycqlSecret.getMetadata().getName(),
-            currentReconcileResource);
-        String password = parseSecretForKey(ycqlSecret, YCQL_PASSWORD_SECRET_KEY);
-        if (password == null) {
-          log.error("could not find ycqlPassword in secret {}", ycqlPassword.getSecretName());
-          throw new RuntimeException(
-              "could not find ycqlPassword in secret " + ycqlPassword.getSecretName());
+      String ysqlSecretName = ysqlPassword != null ? ysqlPassword.getSecretName() : null;
+      String ycqlSecretName = ycqlPassword != null ? ycqlPassword.getSecretName() : null;
+      if (isCreate) {
+        userIntent.enableYSQLAuth = ybUniverse.getSpec().getEnableYSQLAuth();
+        validateAuthSpec(userIntent.enableYSQLAuth, ysqlSecretName != null, "YSQL", "ysqlPassword");
+        if (ysqlSecretName != null) {
+          userIntent.ysqlPassword =
+              getPasswordFromSecret(ybUniverse, ysqlSecretName, YSQL_PASSWORD_SECRET_KEY);
         }
-        userIntent.enableYCQLAuth = true;
-        userIntent.ycqlPassword = password;
+        userIntent.enableYCQLAuth = ybUniverse.getSpec().getEnableYCQLAuth();
+        validateAuthSpec(userIntent.enableYCQLAuth, ycqlSecretName != null, "YCQL", "ycqlPassword");
+        if (ycqlSecretName != null) {
+          userIntent.ycqlPassword =
+              getPasswordFromSecret(ybUniverse, ycqlSecretName, YCQL_PASSWORD_SECRET_KEY);
+        }
+      } else {
+        // TODO: PLAT-22298 to actually add support for password rotation.
+        // This will need to call into UniverseYbDbAdminController.setDatabaseCredentials ONLY when
+        // the password is actually being changed, and should happen directly in the edit call
+        // when a new secret is provided.
+        userIntent.enableYSQLAuth = ybUniverse.getSpec().getEnableYSQLAuth();
+        userIntent.enableYCQLAuth = ybUniverse.getSpec().getEnableYCQLAuth();
+        // The password itself is not read here, but the secrets stay registered as dependencies:
+        // this is the only pass that registers them for universes whose CRs predate
+        // operator_resource, and the rows drive HA restore and orphan cleanup.
+        trackPasswordSecret(ybUniverse, ysqlSecretName);
+        trackPasswordSecret(ybUniverse, ycqlSecretName);
       }
       userIntent.specificGFlags = operatorUtils.getGFlagsFromSpec(ybUniverse, provider);
 
@@ -1448,6 +1867,18 @@ public class YBUniverseReconciler extends AbstractReconciler<YBUniverse> {
           isCreate ? UniverseState.ERROR_CREATING : UniverseState.ERROR_UPDATING);
       throw e;
     }
+  }
+
+  private static ProxyConfig toProxyConfig(
+      io.yugabyte.operator.v1alpha1.ybuniversespec.ProxyConfig specProxyConfig) {
+    if (specProxyConfig == null) {
+      return null;
+    }
+    ProxyConfig proxyConfig = new ProxyConfig();
+    proxyConfig.setHttpProxy(specProxyConfig.getHttpProxy());
+    proxyConfig.setHttpsProxy(specProxyConfig.getHttpsProxy());
+    proxyConfig.setNoProxyList(specProxyConfig.getNoProxyList());
+    return proxyConfig;
   }
 
   private PlacementInfo createPlacementInfo(
@@ -2117,17 +2548,58 @@ public class YBUniverseReconciler extends AbstractReconciler<YBUniverse> {
     return client.secrets().inNamespace("default").withName(name).get();
   }
 
-  // parseSecretForKey checks secret data for the key. If not found, it will then check stringData.
-  // Returns null if the key is not found at all.
-  // Also handles null secret.
-  private String parseSecretForKey(Secret secret, String key) {
-    if (secret == null) {
+  // trackPasswordSecret registers the named secret as a dependency of the universe in
+  // operator_resource and returns it, without reading anything out of it. The dependency row is
+  // what HA failover restores the secret from and what marks it orphaned when the CR is deleted,
+  // so it has to be refreshed on every reconcile, including the ones that never read the password.
+  // A reference to a secret that does not exist is logged and ignored - it must not fail the
+  // reconcile of the rest of the spec.
+  private Secret trackPasswordSecret(YBUniverse ybUniverse, @Nullable String secretName) {
+    if (secretName == null) {
       return null;
     }
-    if (secret.getData().get(key) != null) {
-      return new String(Base64.getDecoder().decode(secret.getData().get(key)));
+    Secret secret = getSecret(secretName);
+    if (secret == null) {
+      log.warn(
+          "secret {} referenced by universe {} not found",
+          secretName,
+          ybUniverse.getMetadata().getName());
+      return null;
     }
-    return secret.getStringData().get(key);
+    trackDependency(ybUniverse, secret);
+    return secret;
+  }
+
+  // getPasswordFromSecret returns the password held by the named secret, failing if the secret is
+  // missing or holds no password. Only used when creating a universe - on edit a secret that cannot
+  // be read is ignored, see the note on passwords in createUserIntent.
+  private String getPasswordFromSecret(
+      YBUniverse ybUniverse, String secretName, String passwordKey) {
+    String password =
+        operatorUtils.parseSecretForKey(trackPasswordSecret(ybUniverse, secretName), passwordKey);
+    if (StringUtils.isBlank(password)) {
+      log.error("could not find {} in secret {}", passwordKey, secretName);
+      throw new RuntimeException(
+          String.format("could not find %s in secret %s", passwordKey, secretName));
+    }
+    return password;
+  }
+
+  // validateAuthSpec fails if the spec's auth flag and its password secret reference disagree.
+  // Auth cannot be turned on without a password to set it to, and a password is meaningless
+  // without auth. Only enforced when creating a universe: a universe imported into the operator
+  // by OperatorUtils.createUniverseCr has auth enabled with no secret to reference, because the
+  // import writes no Secret, so enforcing this on the edit path would break that flow.
+  private void validateAuthSpec(
+      boolean authEnabled, boolean passwordSet, String apiName, String specFieldName) {
+    if (authEnabled && !passwordSet) {
+      throw new RuntimeException(
+          String.format("%s must be set when enable%sAuth is true", specFieldName, apiName));
+    }
+    if (!authEnabled && passwordSet) {
+      throw new RuntimeException(
+          String.format("enable%sAuth must be true when %s is set", apiName, specFieldName));
+    }
   }
 
   private void createAutoProviderCR(YBUniverse ybUniverse, String providerName, UUID customerUUID) {
@@ -2199,7 +2671,7 @@ public class YBUniverseReconciler extends AbstractReconciler<YBUniverse> {
       }
     } else {
       // Case when provider name is not available in spec
-      providerName = getProviderName(getUniverseName(ybUniverse));
+      providerName = getProviderName(autoProviderUniverseName(ybUniverse, customerUUID));
       Provider provider = Provider.get(customerUUID, providerName, CloudType.kubernetes);
       if (provider != null) {
         // If auto-provider with the same name found return it.
@@ -2224,7 +2696,7 @@ public class YBUniverseReconciler extends AbstractReconciler<YBUniverse> {
         || !KubernetesEnvironmentVariables.isYbaRunningInKubernetes()) {
       return;
     }
-    String providerName = getProviderName(getUniverseName(ybUniverse));
+    String providerName = getProviderName(autoProviderUniverseName(ybUniverse, customerUUID));
     // Check if we've already initiated creation of this provider CR
     if (inProgressAutoProviderCRs.contains(providerName)) {
       log.info("Auto-provider {} creation already initiated, skipping", providerName);
@@ -2239,6 +2711,19 @@ public class YBUniverseReconciler extends AbstractReconciler<YBUniverse> {
       log.error("Unable to create auto-provider: {}", e.getMessage());
       throw new RuntimeException("Unable to create auto-provider", e);
     }
+  }
+
+  /**
+   * The universe name to derive the auto-provider name from. For an existing universe this is its
+   * actual (stored) name, so the auto-provider created alongside it - {@code prov-<universeName>} -
+   * is found regardless of which naming scheme created the universe. For a brand-new universe it
+   * falls back to the metadata-derived name.
+   */
+  private String autoProviderUniverseName(YBUniverse ybUniverse, UUID customerUUID) {
+    Customer cust = Customer.getOrBadRequest(customerUUID);
+    return resolveExistingUniverseQuietly(cust, ybUniverse)
+        .map(Universe::getName)
+        .orElseGet(() -> getUniverseName(ybUniverse));
   }
 
   private String getProviderName(String universeName) {
@@ -2295,11 +2780,137 @@ public class YBUniverseReconciler extends AbstractReconciler<YBUniverse> {
     return null;
   }
 
+  /**
+   * Returns the canonical YBA universe name for a brand-new universe created from this CR.
+   *
+   * <p>This is always the deterministic, collision-resistant name derived from the resource
+   * metadata ({@code metadata.name + "-" + hash(name+namespace+uid)}). {@code spec.universeName} is
+   * intentionally NOT used here: historically the operator named universes this way, then a change
+   * (PLAT-12874) started preferring {@code spec.universeName}, which caused universes created under
+   * the old scheme to be "renamed" (and orphaned) on upgrade (PLAT-21329). {@code
+   * spec.universeName} is now treated as resolution-only - see {@link #resolveExistingUniverse} -
+   * and is effectively deprecated for naming new universes.
+   */
   public static String getUniverseName(YBUniverse ybUniverse) {
-    if (ybUniverse.getSpec().getUniverseName() != null) {
-      return ybUniverse.getSpec().getUniverseName();
-    }
     return OperatorUtils.getYbaResourceName(ybUniverse.getMetadata());
+  }
+
+  /**
+   * Thrown when a YBUniverse CR's metadata-derived name and its {@code spec.universeName} each map
+   * to a <i>different</i> existing universe, leaving the operator unable to determine which one the
+   * CR represents. Callers surface this on the CR status rather than guessing (which risks
+   * orphaning or mutating the wrong universe).
+   */
+  public static class AmbiguousUniverseException extends RuntimeException {
+    public AmbiguousUniverseException(String message) {
+      super(message);
+    }
+  }
+
+  /**
+   * Resolves the existing YBA {@link Universe} that a YBUniverse CR represents, if one exists.
+   *
+   * <p>Resolution order:
+   *
+   * <ol>
+   *   <li>the {@code io.yugabyte.operator/yba-resource-id} annotation (the universe UUID) - the
+   *       authoritative identity once set;
+   *   <li>otherwise, a name lookup that tries BOTH historical naming schemes: the metadata-derived
+   *       name ({@link #getUniverseName}) and the legacy {@code spec.universeName}.
+   * </ol>
+   *
+   * <p>If both names resolve to <i>different</i> universes, an {@link AmbiguousUniverseException}
+   * is thrown. When exactly one (or both, identically) match, the universe UUID is written back
+   * onto the CR's annotation so subsequent reconciles resolve by UUID and never re-evaluate the
+   * names.
+   *
+   * @return the matched universe, or empty if none exists (i.e. the CR is for a new universe)
+   */
+  private Optional<Universe> resolveExistingUniverse(Customer cust, YBUniverse ybUniverse) {
+    UUID resourceId = OperatorUtils.getYbaResourceId(ybUniverse.getMetadata());
+    if (resourceId != null) {
+      return Universe.maybeGet(resourceId);
+    }
+
+    String metadataName = getUniverseName(ybUniverse);
+    Optional<Universe> byMetadataName = Universe.maybeGetUniverseByName(cust.getId(), metadataName);
+
+    String specName = ybUniverse.getSpec().getUniverseName();
+    Optional<Universe> bySpecName =
+        (StringUtils.isNotBlank(specName) && !specName.equals(metadataName))
+            ? Universe.maybeGetUniverseByName(cust.getId(), specName)
+            : Optional.empty();
+
+    if (byMetadataName.isPresent()
+        && bySpecName.isPresent()
+        && !byMetadataName.get().getUniverseUUID().equals(bySpecName.get().getUniverseUUID())) {
+      throw new AmbiguousUniverseException(
+          String.format(
+              "YBUniverse %s/%s maps to two different universes: metadata name '%s' -> %s and"
+                  + " spec.universeName '%s' -> %s. Unable to determine the intended universe."
+                  + " Remove the duplicate universe or set the '%s' annotation to the correct"
+                  + " universe UUID.",
+              ybUniverse.getMetadata().getNamespace(),
+              ybUniverse.getMetadata().getName(),
+              metadataName,
+              byMetadataName.get().getUniverseUUID(),
+              specName,
+              bySpecName.get().getUniverseUUID(),
+              ResourceAnnotationKeys.YBA_RESOURCE_ID));
+    }
+
+    Optional<Universe> match = byMetadataName.isPresent() ? byMetadataName : bySpecName;
+    match.ifPresent(u -> rememberResolvedUniverse(ybUniverse, u.getUniverseUUID()));
+    return match;
+  }
+
+  /**
+   * Non-throwing variant of {@link #resolveExistingUniverse} for callers that run <i>after</i> the
+   * reconcile entry point has already resolved (and self-healed) the universe - e.g. building the
+   * user intent or deriving the auto-provider name. On ambiguity it returns empty so that callers
+   * fall back to the metadata-derived name; the entry point has already surfaced the error.
+   */
+  private Optional<Universe> resolveExistingUniverseQuietly(Customer cust, YBUniverse ybUniverse) {
+    try {
+      return resolveExistingUniverse(cust, ybUniverse);
+    } catch (AmbiguousUniverseException e) {
+      log.warn("Ambiguous universe during internal resolution: {}", e.getMessage());
+      return Optional.empty();
+    }
+  }
+
+  /**
+   * Persists the resolved universe UUID onto the CR's {@code yba-resource-id} annotation (both on
+   * the API server and on the in-memory copy) so later lookups in this and future reconciles use
+   * the UUID directly.
+   */
+  private void rememberResolvedUniverse(YBUniverse ybUniverse, UUID universeUUID) {
+    OperatorUtils.maybeAddYbaResourceId(ybUniverse, universeUUID, resourceClient);
+    ObjectMeta metadata = ybUniverse.getMetadata();
+    if (metadata != null) {
+      Map<String, String> annotations = metadata.getAnnotations();
+      if (annotations == null) {
+        annotations = new HashMap<>();
+        metadata.setAnnotations(annotations);
+      }
+      annotations.putIfAbsent(ResourceAnnotationKeys.YBA_RESOURCE_ID, universeUUID.toString());
+    }
+  }
+
+  /**
+   * Surfaces an {@link AmbiguousUniverseException} onto the CR: logs it, marks the universe state
+   * as errored, and posts a Kubernetes event with the reason. The reconcile then returns without
+   * creating, editing, or deleting any universe.
+   */
+  private void handleAmbiguousUniverse(YBUniverse ybUniverse, AmbiguousUniverseException e) {
+    log.error(
+        "Cannot reconcile YBUniverse {}/{}: {}",
+        ybUniverse.getMetadata().getNamespace(),
+        ybUniverse.getMetadata().getName(),
+        e.getMessage());
+    KubernetesResourceDetails details = KubernetesResourceDetails.fromResource(ybUniverse);
+    kubernetesStatusUpdater.updateUniverseState(details, UniverseState.ERROR_UPDATING);
+    kubernetesStatusUpdater.doKubernetesEventUpdate(details, e.getMessage());
   }
 
   /**
@@ -2326,6 +2937,7 @@ public class YBUniverseReconciler extends AbstractReconciler<YBUniverse> {
   private UserIntent getReadReplicaUserIntent(
       UserIntent userIntent, YBUniverse ybUniverse, UUID customerUUID) {
     UserIntent readReplicaUserIntent = userIntent.clone();
+    readReplicaUserIntent.specificGFlags = SpecificGFlags.constructInherited();
     readReplicaUserIntent.numNodes = ybUniverse.getSpec().getReadReplica().getNumNodes().intValue();
     readReplicaUserIntent.replicationFactor =
         ybUniverse.getSpec().getReadReplica().getReplicationFactor().intValue();

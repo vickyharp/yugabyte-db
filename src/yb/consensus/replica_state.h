@@ -46,6 +46,7 @@
 #include "yb/consensus/consensus_meta.h"
 #include "yb/consensus/consensus_queue.h"
 #include "yb/consensus/consensus_types.h"
+#include "yb/consensus/opid_util.h"
 #include "yb/consensus/retryable_requests.h"
 #include "yb/consensus/leader_lease.h"
 
@@ -218,6 +219,7 @@ class ReplicaState {
   Status ClearPendingConfigUnlocked();
 
   OpId GetPendingConfigOpIdUnlocked() { return cmeta_->pending_config_op_id(); }
+  OpId GetPendingConfigOpIdFromRbsUnlocked() { return cmeta_->pending_config_op_id_from_rbs(); }
 
   // Return the pending configuration, or crash if one is not set.
   const RaftConfigPB& GetPendingConfigUnlocked() const;
@@ -236,7 +238,8 @@ class ReplicaState {
 
   // Checks if the term change is legal. If so, sets 'current_term'
   // to 'new_term' and sets 'has voted' to no for the current term.
-  Status SetCurrentTermUnlocked(int64_t new_term);
+  // Without flush the caller must flush the consensus metadata before acting on the new term.
+  Status SetCurrentTermUnlocked(int64_t new_term, FlushConsensusMeta flush);
 
   // Returns the term set in the last config change round.
   const int64_t GetCurrentTermUnlocked() const;
@@ -306,6 +309,11 @@ class ReplicaState {
   // This must be called under a lock.
   const OpId& GetCommittedOpIdUnlocked() const;
 
+  // Same as GetCommittedOpIdUnlocked, but does not need the lock.
+  OpId GetCommittedOpIdLockFree() const {
+    return last_committed_op_id_copy_.load(std::memory_order_acquire);
+  }
+
   // Returns the watermark below which all operations are known to be applied according to
   // consensus.
   const OpId& GetLastAppliedOpIdUnlocked() const {
@@ -323,6 +331,9 @@ class ReplicaState {
   // Updates the last received operation from current leader.
   // This must be called under a lock.
   void UpdateLastReceivedOpIdFromCurrentLeaderIfEmptyUnlocked(const OpId& op_id);
+
+  // Same, but advances monotonically instead of only setting when empty. Call under a lock.
+  void UpdateLastReceivedOpIdFromCurrentLeaderMonotonicUnlocked(const OpId& op_id);
 
   // Returns the last received op id. This must be called under the lock.
   const OpId& GetLastReceivedOpIdUnlocked() const;
@@ -342,7 +353,11 @@ class ReplicaState {
   // API to dump pending transactions. Added to debug ENG-520.
   void DumpPendingOperationsUnlocked();
 
-  OpId NewIdUnlocked();
+  // Also checks whether a leader-side operation that was just assigned `op_id` (via NewIdUnlocked)
+  // is allowed by the registered operation filters (e.g. a WRITE_OP / UPDATE_TRANSACTION_OP must be
+  // rejected once a SPLIT_OP has become pending). If it is not allowed, cancels the id allocation
+  // and returns the rejection status; otherwise returns OK.
+  Result<OpId> NewIdUnlocked(OperationType op_type);
 
   // Used when, for some reason, an operation that failed before it could be considered
   // a part of the state machine. Basically restores the id gen to the state it was before
@@ -438,7 +453,7 @@ class ReplicaState {
   RetryableRequestsCounts TEST_CountRetryableRequests();
   bool TEST_HasBootstrapStateOnDisk() const;
 
-  void SetLeaderNoOpCommittedUnlocked(bool value);
+  void SetLeaderNoOpCommittedUnlocked(bool value, int64_t no_op_index = kInvalidOpIdIndex);
 
   void NotifyReplicationFinishedUnlocked(
       const ConsensusRoundPtr& round, const Status& status, int64_t leader_term,
@@ -459,6 +474,11 @@ class ReplicaState {
 
   Status SetLastFlushedOpIdInRetryableRequests(const OpId& op_id);
 
+  int64_t GetFirstIndexOfCurrentTermUnlocked() const {
+    DCHECK(IsLocked());
+    return first_index_of_current_term_;
+  }
+
  private:
   typedef std::deque<ConsensusRoundPtr> PendingOperations;
 
@@ -471,6 +491,9 @@ class ReplicaState {
       const yb::OpId& committed_op_id, CouldStop could_stop);
 
   void SetLastCommittedIndexUnlocked(const yb::OpId& committed_op_id);
+
+  // Returns true if the context postpones applying the operation.
+  bool PostponeApplyUnlocked(const ConsensusRound& round);
 
   // Applies committed config change.
   void ApplyConfigChangeUnlocked(const ConsensusRoundPtr& round);
@@ -528,6 +551,14 @@ class ReplicaState {
   // last_committed_op_id_ are guaranteed to be already applied.
   OpId last_committed_op_id_;
 
+  // Copy of last_committed_op_id_, read without update_lock_ by tasks on the transaction
+  // participant strand, because a Raft apply could wait for them under update_lock_.
+  std::atomic<OpId> last_committed_op_id_copy_{OpId()};
+
+  // The last operation that ConsensusContext::PostponeApply postponed, and its state.
+  OpId postponed_op_id_;
+  PostponedApplyPtr postponed_apply_;
+
   // If set, a leader election is pending upon the specific op id commitment to this peer's log.
   OpId pending_election_opid_;
 
@@ -563,6 +594,10 @@ class ReplicaState {
   // This leader is ready to serve only if NoOp was successfully committed
   // after the new leader successful election.
   bool leader_no_op_committed_ = false;
+
+  // The index of the NO_OP entry at the start of this leader's term.
+  // Only valid when leader_no_op_committed_ is true.
+  int64_t first_index_of_current_term_ = kInvalidOpIdIndex;
 
   std::function<void(const OpIds&)> applied_ops_tracker_;
 

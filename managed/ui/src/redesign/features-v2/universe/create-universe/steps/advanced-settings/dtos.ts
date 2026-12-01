@@ -17,13 +17,16 @@ export interface OtherAdvancedProps {
   redisServerHttpPort: number;
   redisServerRpcPort: number;
   nodeExporterPort: number;
-  ybControllerrRpcPort: number;
+  ybControllerRpcPort: number;
   instanceTags: InstanceTag[];
-  useTimeSync: boolean;
+  // Runtime-config dev tags were already offered once in this create flow.
+  userTagsSeeded?: boolean;
   awsArnString: string;
   useSystemd: boolean;
-  accessKeyCode: string;
-  enableExposingService: boolean;
+  /** SSH access key code keyed by provider UUID. */
+  accessKeyCodeByProvider: Record<string, string>;
+  universeOverrides?: string;
+  azOverrides?: Record<string, string>;
 }
 
 export interface AccessKey {

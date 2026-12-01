@@ -9,7 +9,6 @@ import api.v2.utils.NormalizedPaginationSpec;
 import com.fasterxml.jackson.annotation.JsonBackReference;
 import com.fasterxml.jackson.annotation.JsonIgnore;
 import com.yugabyte.yw.cloud.PublicCloudConstants.Architecture;
-import com.yugabyte.yw.commissioner.Common.CloudType;
 import com.yugabyte.yw.common.ImageBundleUtil;
 import com.yugabyte.yw.common.PlatformServiceException;
 import com.yugabyte.yw.forms.UniverseDefinitionTaskParams.Cluster;
@@ -199,15 +198,14 @@ public class ImageBundle extends Model {
       // In case exception is thrown we will fallback to manual filtering, specifically for UTs
       bundles = find.query().where().eq("provider_uuid", providerUUID).findList();
       bundles.removeIf(
-          bundle -> {
-            return bundle.getMetadata() == null
-                || bundle.getMetadata().getType() == null
-                || !bundle
-                .getMetadata()
-                .getType()
-                .toString()
-                .equals(ImageBundleType.YBA_ACTIVE.toString());
-          });
+          bundle ->
+              bundle.getMetadata() == null
+                  || bundle.getMetadata().getType() == null
+                  || !bundle
+                      .getMetadata()
+                      .getType()
+                      .toString()
+                      .equals(ImageBundleType.YBA_ACTIVE.toString()));
     }
     return bundles;
   }
@@ -229,8 +227,9 @@ public class ImageBundle extends Model {
     // We will allow fine grain edit in case the bundle is associated with
     // the universe. We will allow addition of new AMI in the newly added
     // region but will not allow any other edit.
-    if (existingBundle.getProvider().getCloudCode() == CloudType.aws) {
-      // Compare that AMI is not removed for any region in used bundle for AWS.
+    if (existingBundle.getProvider().getCloudCode().usesPerRegionImages()) {
+      // Compare that the per-region image is not removed for any region in the used
+      // bundle for clouds with per-region images (AWS AMIs, OCI image OCIDs).
       Map<String, ImageBundleDetails.BundleInfo> infoExistingBundle = existingDetails.getRegions();
       Map<String, ImageBundleDetails.BundleInfo> info = details.getRegions();
 
@@ -263,7 +262,7 @@ public class ImageBundle extends Model {
         Customer.get(provider.getCustomerUUID()).getUniversesForProvider(provider.getUuid());
     Set<Universe> universeUsingImageBundle =
         universes.stream()
-            .filter(u -> checkImageBudleInCluster(u, uuid, defaultImageBundle))
+            .filter(u -> checkImageBundleInCluster(u, uuid, defaultImageBundle))
             .collect(Collectors.toSet());
 
     return universeUsingImageBundle.stream().count();
@@ -275,17 +274,22 @@ public class ImageBundle extends Model {
   }
 
   @JsonIgnore
-  private boolean checkImageBudleInCluster(
+  private boolean checkImageBundleInCluster(
       Universe universe, UUID imageBundleUUID, List<ImageBundle> defaultBundles) {
     Architecture arch = universe.getUniverseDetails().arch;
     ImageBundle defaultBundle = ImageBundleUtil.getDefaultBundleForUniverse(arch, defaultBundles);
     for (Cluster cluster : universe.getUniverseDetails().clusters) {
-      if (cluster.userIntent.imageBundleUUID == null
+      if (!cluster.userIntent.getAllProviderUUIDs().contains(provider.getUuid())) {
+        continue;
+      }
+      UUID clusterImageBundleUUID =
+          cluster.userIntent.getImageBundleUUIDForProvider(provider.getUuid());
+
+      if (clusterImageBundleUUID == null
           && defaultBundle != null
           && imageBundleUUID.equals(defaultBundle.getUuid())) {
         return true;
-      } else if (cluster.userIntent.imageBundleUUID != null
-          && cluster.userIntent.imageBundleUUID.equals(imageBundleUUID)) {
+      } else if (clusterImageBundleUUID != null && clusterImageBundleUUID.equals(imageBundleUUID)) {
         return true;
       }
     }

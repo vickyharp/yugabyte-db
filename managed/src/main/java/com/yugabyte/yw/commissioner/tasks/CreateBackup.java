@@ -43,7 +43,6 @@ import com.yugabyte.yw.models.Schedule;
 import com.yugabyte.yw.models.ScheduleTask;
 import com.yugabyte.yw.models.Universe;
 import com.yugabyte.yw.models.configs.CustomerConfig;
-import com.yugabyte.yw.models.configs.CustomerConfig.ConfigState;
 import com.yugabyte.yw.models.helpers.CommonUtils;
 import com.yugabyte.yw.models.helpers.PlatformMetrics;
 import com.yugabyte.yw.models.helpers.TaskType;
@@ -96,6 +95,21 @@ public class CreateBackup extends UniverseTaskBase {
   }
 
   @Override
+  protected void createPrecheckTasks(Universe universe) {
+    super.createPrecheckTasks(universe);
+    boolean ybcBackup =
+        !BackupCategory.YB_BACKUP_SCRIPT.equals(params().backupCategory)
+            && universe.isYbcEnabled()
+            && !params().backupType.equals(TableType.REDIS_TABLE_TYPE);
+    createBackupStorageConfigValidateTask(
+            params().storageConfigUUID,
+            params().customerUUID,
+            params().getUniverseUUID(),
+            ybcBackup)
+        .setSubTaskGroupType(SubTaskGroupType.PreflightChecks);
+  }
+
+  @Override
   public void run() {
     Set<String> tablesToBackup = new HashSet<>();
     Universe universe = Universe.getOrBadRequest(params().getUniverseUUID());
@@ -118,15 +132,19 @@ public class CreateBackup extends UniverseTaskBase {
       lockUniverse(-1 /* expectedUniverseVersion */);
       isUniverseLocked = true;
       try {
-        // Check if the storage config is in active state or not.
+        // Clear any previous subtasks if any.
+        getRunnableTask().reset();
+
+        // Run storage-config network checks before Backup.create() (PLAT-20585).
+        createPrecheckTasks(universe);
+        getRunnableTask().runSubTasks();
+
         CustomerConfig customerConfig =
             customerConfigService.getOrBadRequest(
                 params().customerUUID, params().storageConfigUUID);
-        if (!customerConfig.getState().equals(ConfigState.Active)) {
+        if (!customerConfig.isActive()) {
           throw new RuntimeException("Storage config cannot be used as it is not in Active state");
         }
-        // Clear any previous subtasks if any.
-        getRunnableTask().reset();
 
         if (isFirstTry()
             && !universe
@@ -274,6 +292,10 @@ public class CreateBackup extends UniverseTaskBase {
           stateLogMsg);
       return;
     }
+    // Scheduled backups bypass BackupHelper.createBackupTask, which is where this is normally
+    // stamped; without it the backup is undeletable once its universe is gone.
+    backupHelper.applyCrossCloudFederationSnapshot(taskParams, universe);
+
     UUID taskUUID = commissioner.submit(TaskType.CreateBackup, taskParams);
     // backupTaskUUID is present iff its an incremental backup
     ScheduleTask.create(taskUUID, schedule.getScheduleUUID());

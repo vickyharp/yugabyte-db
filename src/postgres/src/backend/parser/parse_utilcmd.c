@@ -281,13 +281,14 @@ transformCreateStmt(CreateStmt *stmt, const char *queryString)
 	 */
 
 	/*
-	 * YB expects system tables to be created only during YSQL cluster upgrade.
-	 * Both table_oid and row_type_oid should be specified for CREATE statment.
-	 * They should match the ones defined in pg_xxx.h headers, but I don't
-	 * see an easy way to do a sanity check.
+	 * YB expects system tables to be created only during YSQL cluster upgrade
+	 * and global initDB. Both table_oid and row_type_oid should be specified
+	 * for CREATE statement. They should match the ones defined in pg_xxx.h headers,
+	 * but I don't see an easy way to do a sanity check.
 	 */
 	cxt.isSystem = IsCatalogNamespace(namespaceid);
-	if (IsYugaByteEnabled() && cxt.isSystem && !IsYsqlUpgrade)
+	if (IsYugaByteEnabled() && cxt.isSystem && !IsYsqlUpgrade &&
+		!(YBCIsInitDbModeEnvVarSet() && cxt.isforeign))
 		ereport(ERROR,
 				(errcode(ERRCODE_INSUFFICIENT_PRIVILEGE),
 				 errmsg("permission denied to create \"%s.%s\"",
@@ -480,7 +481,7 @@ transformCreateStmt(CreateStmt *stmt, const char *queryString)
 				 errmsg("'colocated' syntax is deprecated and will be removed in a future release"),
 				 errhint("Use 'colocation' instead of 'colocated'.")));
 
-	if (IsYsqlUpgrade && cxt.isSystem &&
+	if (IsYsqlUpgrade && cxt.isSystem && !cxt.isforeign &&
 		(!OidIsValid(cxt.relOid) || !specifies_type_oid))
 		ereport(ERROR, (errcode(ERRCODE_INVALID_TABLE_DEFINITION),
 						errmsg("system tables must specify both table_oid and row_type_oid "
@@ -2587,7 +2588,11 @@ transformIndexConstraints(CreateStmtContext *cxt)
 
 	Bitmapset  *oids_used = NULL;
 
-	if (cxt->isSystem)
+	/*
+	 * YB: Foreign tables in pg_catalog (created for global views
+	 * during initdb) don't have a table_oid
+	 */
+	if (cxt->isSystem && !cxt->isforeign)
 	{
 		Assert(OidIsValid(cxt->relOid));
 		oids_used = bms_make_singleton(cxt->relOid);
@@ -4754,10 +4759,11 @@ transformPartitionBound(ParseState *pstate, Relation parent,
 			colname = get_attname(RelationGetRelid(parent),
 								  key->partattrs[0], false);
 		else
-			colname = deparse_expression((Node *) linitial(partexprs),
-										 deparse_context_for(RelationGetRelationName(parent),
-															 RelationGetRelid(parent)),
-										 false, false);
+		colname = deparse_expression((Node *) linitial(partexprs),
+									 deparse_context_for(RelationGetRelationName(parent),
+														 RelationGetRelid(parent)),
+									 false, false,
+									 false, false); /* yb_pretty, yb_maskconstants */
 		/* Need its type data too */
 		coltype = get_partition_col_typid(key, 0);
 		coltypmod = get_partition_col_typmod(key, 0);
@@ -4904,10 +4910,11 @@ transformPartitionRangeBounds(ParseState *pstate, List *blist,
 									  key->partattrs[i], false);
 			else
 			{
-				colname = deparse_expression((Node *) list_nth(partexprs, j),
-											 deparse_context_for(RelationGetRelationName(parent),
-																 RelationGetRelid(parent)),
-											 false, false);
+			colname = deparse_expression((Node *) list_nth(partexprs, j),
+										 deparse_context_for(RelationGetRelationName(parent),
+															 RelationGetRelid(parent)),
+										 false, false,
+										 false, false); /* yb_pretty, yb_maskconstants */
 				++j;
 			}
 

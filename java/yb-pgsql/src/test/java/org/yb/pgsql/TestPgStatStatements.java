@@ -18,11 +18,17 @@ import static org.yb.pgsql.ExplainAnalyzeUtils.NODE_VALUES_SCAN;
 import static org.yb.AssertionWrappers.*;
 
 import java.sql.Connection;
+import java.sql.PreparedStatement;
 import java.sql.ResultSet;
+import java.sql.SQLException;
 import java.sql.Statement;
+import java.util.ArrayList;
+import java.util.List;
 import java.util.Map;
 import java.io.ByteArrayOutputStream;
 
+import com.google.common.net.HostAndPort;
+import com.google.gson.JsonArray;
 import com.google.gson.JsonElement;
 import com.google.gson.JsonObject;
 import com.google.gson.JsonParser;
@@ -43,6 +49,7 @@ import org.yb.pgsql.ExplainAnalyzeUtils.PlanCheckerBuilder;
 import org.yb.pgsql.ExplainAnalyzeUtils.TopLevelCheckerBuilder;
 
 import org.yb.YBTestRunner;
+import org.yb.client.TestUtils;
 
 /**
  * Test RPC stats in pg_stat_statements.
@@ -51,9 +58,17 @@ import org.yb.YBTestRunner;
 public class TestPgStatStatements extends BasePgExplainAnalyzeTest {
   private static final Logger LOG = LoggerFactory.getLogger(TestPgStatStatements.class);
   private static final String TABLE_NAME = "test_table";
+  private static final String BLOOM_TABLE_NAME = "bloom_pgss";
+  private static final String BLOOM_IN_LIST =
+      "1,2,3,4,5,6,7,8,9,10,11,12,13,14,15,16,17,18,19,20";
   private static final String METRIC_NUM_DB_SEEK = "Metric rocksdb_number_db_seek";
   private static final String METRIC_NUM_DB_NEXT = "Metric rocksdb_number_db_next";
   private static final String METRIC_NUM_DB_PREV = "Metric rocksdb_number_db_prev";
+  private static final String METRIC_BLOOM_FILTER_USEFUL = "Metric rocksdb_bloom_filter_useful";
+  private static final String METRIC_BLOOM_FILTER_CHECKED = "Metric rocksdb_bloom_filter_checked";
+  // RegularDB only; the IntentsDB counterpart is prefixed with intentsdb_.
+  private static final String METRIC_NUM_SST_FILES = "rocksdb_current_version_num_sst_files";
+  private static final int BLOOM_TABLE_SST_FILES = 2;
 
   @Rule
   public TestName testName = new TestName();
@@ -104,6 +119,76 @@ public class TestPgStatStatements extends BasePgExplainAnalyzeTest {
     }
   }
 
+  // YBClient.flushTable is a compaction that merges every SST into one, so flush each
+  // tserver's tablets instead. flush_all_tablets returns once the flush completes.
+  private void flushAllTablets() throws Exception {
+    for (HostAndPort hp : miniCluster.getTabletServers().keySet()) {
+      runProcess(TestUtils.findBinary("yb-ts-cli"),
+                 "--server_address", hp.toString(), "flush_all_tablets");
+    }
+  }
+
+  // Two SST generations so a later point lookup can miss one file (useful > 0).
+  // Writes are non-transactional: a transactional write is applied to RegularDB
+  // asynchronously, and an IntentsDB flush blocked on that applied data forces an
+  // extra RegularDB flush after intents_flush_max_delay_ms, adding an SST.
+  private void populateBloomTable(Statement stmt, String table) throws Exception {
+    stmt.execute("SET yb_disable_transactional_writes = true");
+    stmt.execute("INSERT INTO " + table +
+        " (SELECT i * 4, i * 2 FROM GENERATE_SERIES(1, 5) AS i)");
+    flushAllTablets();
+    stmt.execute("INSERT INTO " + table +
+        " (SELECT i * 4 - 2, i * 2 - 1 FROM GENERATE_SERIES(1, 5) AS i)");
+    flushAllTablets();
+    stmt.execute("RESET yb_disable_transactional_writes");
+  }
+
+  // RegularDB SST file count of each replica of the table's tablets.
+  private List<Long> getSstFileCounts(String table) throws Exception {
+    List<Long> counts = new ArrayList<>();
+    for (JsonArray rawMetric : getRawTSMetric()) {
+      for (JsonElement elem : rawMetric) {
+        JsonObject obj = elem.getAsJsonObject();
+        if (!obj.get("type").getAsString().equals("tablet") ||
+            !obj.getAsJsonObject("attributes").get("table_name").getAsString().equals(table)) {
+          continue;
+        }
+        for (JsonElement metric : obj.getAsJsonArray("metrics")) {
+          if (metric.isJsonObject() &&
+              metric.getAsJsonObject().get("name").getAsString().equals(METRIC_NUM_SST_FILES)) {
+            counts.add(metric.getAsJsonObject().get("value").getAsLong());
+          }
+        }
+      }
+    }
+    return counts;
+  }
+
+  private boolean hasSstFileCount(String table, long expected) throws Exception {
+    List<Long> counts = getSstFileCounts(table);
+    LOG.info("{} SST file counts per replica: {}", table, counts);
+    return !counts.isEmpty() && counts.stream().allMatch(c -> c == expected);
+  }
+
+  // Bloom filter gauges EXPLAIN reports for one execution of query,
+  // as {useful, checked}.
+  private long[] explainBloomMetrics(Statement stmt, String query) throws Exception {
+    ResultSet rs = stmt.executeQuery(
+        "EXPLAIN (FORMAT json, ANALYZE true, DIST true, DEBUG true) " + query);
+    rs.next();
+    JsonObject root = JsonParser.parseString(rs.getString(1))
+        .getAsJsonArray().get(0).getAsJsonObject();
+    JsonObject readMetricsObj = root.has("Read Metrics") ?
+        root.getAsJsonObject("Read Metrics") : null;
+    JsonObject writeMetricsObj = root.has("Write Metrics") ?
+        root.getAsJsonObject("Write Metrics") : null;
+    DocDBMetrics readMetrics = extractDocdbMetrics(readMetricsObj);
+    DocDBMetrics writeMetrics = extractDocdbMetrics(writeMetricsObj);
+    return new long[] {
+        readMetrics.bloomFilterUseful + writeMetrics.bloomFilterUseful,
+        readMetrics.bloomFilterChecked + writeMetrics.bloomFilterChecked};
+  }
+
   private TopLevelCheckerBuilder makeTopLevelBuilder() {
     return JsonUtil.makeCheckerBuilder(TopLevelCheckerBuilder.class);
   }
@@ -125,11 +210,16 @@ public class TestPgStatStatements extends BasePgExplainAnalyzeTest {
     final long seeks;
     final long nexts;
     final long prevs;
+    final long bloomFilterUseful;
+    final long bloomFilterChecked;
 
-    DocDBMetrics(long seeks, long nexts, long prevs) {
+    DocDBMetrics(long seeks, long nexts, long prevs,
+                 long bloomFilterUseful, long bloomFilterChecked) {
       this.seeks = seeks;
       this.nexts = nexts;
       this.prevs = prevs;
+      this.bloomFilterUseful = bloomFilterUseful;
+      this.bloomFilterChecked = bloomFilterChecked;
     }
   }
 
@@ -149,12 +239,14 @@ public class TestPgStatStatements extends BasePgExplainAnalyzeTest {
    */
   private static DocDBMetrics extractDocdbMetrics(JsonObject metricsObj) {
     if (metricsObj == null) {
-      return new DocDBMetrics(0L, 0L, 0L);
+      return new DocDBMetrics(0L, 0L, 0L, 0L, 0L);
     }
     long seeks = getMetricValue(metricsObj, METRIC_NUM_DB_SEEK);
     long nexts = getMetricValue(metricsObj, METRIC_NUM_DB_NEXT);
     long prevs = getMetricValue(metricsObj, METRIC_NUM_DB_PREV);
-    return new DocDBMetrics(seeks, nexts, prevs);
+    long bloomFilterUseful = getMetricValue(metricsObj, METRIC_BLOOM_FILTER_USEFUL);
+    long bloomFilterChecked = getMetricValue(metricsObj, METRIC_BLOOM_FILTER_CHECKED);
+    return new DocDBMetrics(seeks, nexts, prevs, bloomFilterUseful, bloomFilterChecked);
   }
 
   /*
@@ -219,8 +311,23 @@ public class TestPgStatStatements extends BasePgExplainAnalyzeTest {
     }
   }
 
+  // Sets ROUND_ROBIN warmup mode and re-runs setUp() if Connection Manager is active.
+  // All the tests that use this method have following flow of queries:
+  // ROUND_ROBIN routes statements across backends in order: original query -> B1,
+  // pg_stat_statements read -> B2, verifyMetrics JDBC startup SET extra_float_digits
+  // -> B3, SET application_name -> B1, EXPLAIN ANALYZE -> B2. EXPLAIN runs on B2,
+  // a different backend from the original query (B1), so it has no prior DocDB activity
+  // for this query and the seek/next/prev counts reflect only the EXPLAIN execution.
+  private void setUpConnMgrRoundRobinMode() throws Exception {
+    setConnMgrWarmupModeAndRestartCluster(ConnectionManagerWarmupMode.ROUND_ROBIN);
+    if (isTestRunningWithConnectionManager()) {
+      setUp();
+    }
+  }
+
   @Test
   public void testSelectRpcStats() throws Exception {
+    setUpConnMgrRoundRobinMode();
     try (Statement stmt = connection.createStatement()) {
       String selectQuery = String.format("SELECT * FROM %s_%%d WHERE " +
           "c1 < 100 AND c4 = CONCAT('ab', 'c')", TABLE_NAME);
@@ -284,6 +391,7 @@ public class TestPgStatStatements extends BasePgExplainAnalyzeTest {
 
   @Test
   public void testInsertRpcStats() throws Exception {
+    setUpConnMgrRoundRobinMode();
     try (Connection conn = getConnectionBuilder().connect();
          Statement stmt = conn.createStatement()) {
       String insertQuery = String.format("INSERT INTO %s_%%d VALUES " +
@@ -345,6 +453,7 @@ public class TestPgStatStatements extends BasePgExplainAnalyzeTest {
 
   @Test
   public void testUpdateRpcStats() throws Exception {
+    setUpConnMgrRoundRobinMode();
     try (Statement stmt = connection.createStatement()) {
       String updateQuery = String.format("UPDATE %s_%%d SET " +
           "c1 = c1 * 10 WHERE c1 < 100 AND c4 = CONCAT('ab', 'c')", TABLE_NAME);
@@ -416,6 +525,7 @@ public class TestPgStatStatements extends BasePgExplainAnalyzeTest {
 
   @Test
   public void testDeleteRpcStats() throws Exception {
+    setUpConnMgrRoundRobinMode();
     try (Statement stmt = connection.createStatement()) {
       String deleteQuery = String.format("DELETE FROM %s_%%d WHERE " +
           "c1 > 100 AND c4 = CONCAT('ab', 'c')", TABLE_NAME);
@@ -482,6 +592,52 @@ public class TestPgStatStatements extends BasePgExplainAnalyzeTest {
       }
 
       assertEquals("Expected exactly one row in pg_stat_statements", 1, rowCount);
+    }
+  }
+
+  // Range scans on memtable-only tables leave bloom gauges at 0. PK IN-list after
+  // SST flush is the path that actually consults RegularDB bloom filters.
+  @Test
+  public void testBloomFilterDocdbMetrics() throws Exception {
+    setUpConnMgrRoundRobinMode();
+    try (Statement stmt = connection.createStatement()) {
+      stmt.execute(String.format(
+          "CREATE TABLE %s (k INT PRIMARY KEY, v INT) SPLIT INTO 1 TABLETS",
+          BLOOM_TABLE_NAME));
+      populateBloomTable(stmt, BLOOM_TABLE_NAME);
+
+      String selectQuery = String.format(
+          "SELECT * FROM %s WHERE k IN (%s)", BLOOM_TABLE_NAME, BLOOM_IN_LIST);
+
+      // Two files stay below rocksdb_level0_file_num_compaction_trigger, so no
+      // background compaction rewrites the layout afterwards.
+      assertTrue("Unexpected SST layout after populating the table",
+          hasSstFileCount(BLOOM_TABLE_NAME, BLOOM_TABLE_SST_FILES));
+
+      // EXPLAIN runs on its own connection, per setUpConnMgrRoundRobinMode.
+      final long[] expectedBloom;
+      try (Connection explainConn = getConnectionBuilder().connect();
+           Statement explainStmt = explainConn.createStatement()) {
+        expectedBloom = explainBloomMetrics(explainStmt, selectQuery);
+      }
+      LOG.info("EXPLAIN bloom filter useful: {}, checked: {}",
+          expectedBloom[0], expectedBloom[1]);
+      assertGreaterThan(expectedBloom[0], 0L);
+      assertGreaterThan(expectedBloom[1], 0L);
+
+      // Same table and same key set, so PGSS must report exactly what EXPLAIN did.
+      stmt.execute("SELECT pg_stat_statements_reset()");
+      stmt.execute(selectQuery);
+      try (ResultSet rs = stmt.executeQuery(String.format(
+          "SELECT docdb_bloom_filter_useful, docdb_bloom_filter_checked " +
+          "FROM pg_stat_statements WHERE query LIKE 'SELECT * FROM %s%%'",
+          BLOOM_TABLE_NAME))) {
+        assertTrue("Expected a pg_stat_statements row for the bloom filter query", rs.next());
+        assertEquals(expectedBloom[0], rs.getLong("docdb_bloom_filter_useful"));
+        assertEquals(expectedBloom[1], rs.getLong("docdb_bloom_filter_checked"));
+      }
+      assertTrue("SST layout changed during the test",
+          hasSstFileCount(BLOOM_TABLE_NAME, BLOOM_TABLE_SST_FILES));
     }
   }
 
@@ -821,6 +977,299 @@ public class TestPgStatStatements extends BasePgExplainAnalyzeTest {
       while (rs.next()) {
         long docdbRowsReturned = rs.getLong("docdb_rows_returned");
         assertEquals(200, docdbRowsReturned);
+      }
+    }
+  }
+
+  private Connection extendedAcOffConn() throws Exception {
+    return getConnectionBuilder()
+        .withPreferQueryMode("extended")
+        .withAutoCommit(AutoCommit.DISABLED)
+        .connect();
+  }
+
+  private ResultSet pgssRow(Statement stmt, String normalizedQuery) throws SQLException {
+    return stmt.executeQuery(
+        "SELECT calls, rows, docdb_read_rpcs, docdb_read_operations, " +
+        "docdb_rows_scanned, docdb_rows_returned, docdb_seeks " +
+        "FROM pg_stat_statements WHERE query = '" + normalizedQuery + "'");
+  }
+
+  private void runParameterizedSelect(Connection conn, String sql, long param)
+      throws SQLException {
+    try (PreparedStatement ps = conn.prepareStatement(sql)) {
+      ps.setLong(1, param);
+      try (ResultSet rs = ps.executeQuery()) {
+        while (rs.next()) { /* drain */ }
+      }
+    }
+  }
+
+  /** Extended Protocol + AutoCommit OFF SELECT must record non-zero DocDB metrics. */
+  @Test
+  public void testExtendedAutoCommitOffSelectCapturesDocdbMetrics() throws Exception {
+    try (Connection conn = extendedAcOffConn();
+         Statement stmt = conn.createStatement()) {
+      stmt.execute("SELECT pg_stat_statements_reset()");
+      conn.commit();
+
+      String tmpl = "SELECT c1, c2, c3 FROM %s_1 WHERE c1 < %s";
+      runParameterizedSelect(conn, String.format(tmpl, TABLE_NAME, "?"), 100L);
+      conn.commit();
+
+      try (Statement check = conn.createStatement();
+           ResultSet rs = pgssRow(check, String.format(tmpl, TABLE_NAME, "$1"))) {
+        assertTrue(rs.next());
+        assertEquals(1L, rs.getLong("calls"));
+        assertEquals(2L, rs.getLong("rows"));
+        assertGreaterThan(rs.getLong("docdb_read_rpcs"), 0L);
+        assertGreaterThan(rs.getLong("docdb_read_operations"), 0L);
+        assertEquals(2L, rs.getLong("docdb_rows_scanned"));
+        assertEquals(2L, rs.getLong("docdb_rows_returned"));
+        assertFalse(rs.next());
+      }
+    }
+  }
+
+  /** Q1's row must not absorb Q2's parse-time reads when Q2's Parse drives Q1's PortalCleanup. */
+  @Test
+  public void testExtendedAutoCommitOffCrossQueryNoLeak() throws Exception {
+    try (Connection conn = extendedAcOffConn();
+         Statement stmt = conn.createStatement()) {
+      stmt.execute("SELECT pg_stat_statements_reset()");
+      conn.commit();
+
+      String q1Tmpl = "SELECT c1 FROM %s_1 WHERE c1 < %s";
+      String q2Tmpl = "SELECT c1 FROM %s_2 WHERE c1 = %s";
+
+      runParameterizedSelect(conn, String.format(q1Tmpl, TABLE_NAME, "?"), 100L);
+      runParameterizedSelect(conn, String.format(q2Tmpl, TABLE_NAME, "?"), 1000L);
+      conn.commit();
+
+      long q1Rpcs, q1Scanned, q1Returned, q1Rows;
+      try (Statement check = conn.createStatement();
+           ResultSet rs = pgssRow(check, String.format(q1Tmpl, TABLE_NAME, "$1"))) {
+        assertTrue(rs.next());
+        q1Rpcs = rs.getLong("docdb_read_rpcs");
+        q1Scanned = rs.getLong("docdb_rows_scanned");
+        q1Returned = rs.getLong("docdb_rows_returned");
+        q1Rows = rs.getLong("rows");
+      }
+
+      long q2Rpcs, q2Scanned, q2Returned, q2Rows;
+      try (Statement check = conn.createStatement();
+           ResultSet rs = pgssRow(check, String.format(q2Tmpl, TABLE_NAME, "$1"))) {
+        assertTrue(rs.next());
+        q2Rpcs = rs.getLong("docdb_read_rpcs");
+        q2Scanned = rs.getLong("docdb_rows_scanned");
+        q2Returned = rs.getLong("docdb_rows_returned");
+        q2Rows = rs.getLong("rows");
+      }
+
+      assertGreaterThan(q1Rpcs, 0L);
+      assertGreaterThan(q2Rpcs, 0L);
+      assertEquals(2L, q1Rows);
+      assertEquals(1L, q2Rows);
+      assertEquals(2L, q1Scanned);    // range scan: 2 matching rows
+      assertEquals(1L, q2Scanned);    // PK equality: 1 seek, 1 row
+      assertEquals(2L, q1Returned);
+      assertEquals(1L, q2Returned);
+    }
+  }
+
+  /** Executor nesting counter must reset on error so the next statement still captures metrics. */
+  @Test
+  public void testErrorRecoveryPreservesNextStatementMetrics() throws Exception {
+    try (Connection conn = extendedAcOffConn();
+         Statement stmt = conn.createStatement()) {
+      stmt.execute("SELECT pg_stat_statements_reset()");
+      conn.commit();
+
+      String failingTmpl = "SELECT c1, (1::int / 0) FROM %s_1 WHERE c1 < %s";
+      try (PreparedStatement bad = conn.prepareStatement(
+              String.format(failingTmpl, TABLE_NAME, "?"))) {
+        bad.setLong(1, 100L);
+        try (ResultSet rs = bad.executeQuery()) {
+          while (rs.next()) { /* unreachable */ }
+          fail("Expected division-by-zero");
+        } catch (SQLException expected) {
+          // Aborted; recover below.
+        }
+      }
+      conn.rollback();
+
+      String goodTmpl = "SELECT c1 FROM %s_1 WHERE c1 = %s";
+      runParameterizedSelect(conn, String.format(goodTmpl, TABLE_NAME, "?"), 1L);
+      conn.commit();
+
+      try (Statement check = conn.createStatement();
+           ResultSet rs = pgssRow(check, String.format(goodTmpl, TABLE_NAME, "$1"))) {
+        assertTrue(rs.next());
+        assertEquals(1L, rs.getLong("calls"));
+        assertEquals(1L, rs.getLong("rows"));
+        assertGreaterThan(rs.getLong("docdb_read_rpcs"), 0L);
+        assertEquals(1L, rs.getLong("docdb_rows_scanned"));
+        assertEquals(1L, rs.getLong("docdb_rows_returned"));
+      }
+    }
+  }
+
+  /** Nested ExecutorRun must not capture; outer top-level capture must collect the work. */
+  @Test
+  public void testNestedExecutionAttributesMetricsToTopLevelQuery() throws Exception {
+    try (Connection conn = extendedAcOffConn();
+         Statement stmt = conn.createStatement()) {
+      stmt.execute("SELECT pg_stat_statements_reset()");
+      stmt.execute("SET pg_stat_statements.track = 'all'");
+      conn.commit();
+
+      stmt.execute(
+          "CREATE OR REPLACE FUNCTION yb_pgss_nested_select(bound bigint) " +
+          "RETURNS bigint LANGUAGE plpgsql AS $$ " +
+          "DECLARE n bigint; BEGIN " +
+          "  SELECT count(*) INTO n FROM " + TABLE_NAME + "_1 WHERE c1 < bound; " +
+          "  RETURN n; " +
+          "END $$");
+      conn.commit();
+
+      try (PreparedStatement ps =
+              conn.prepareStatement("SELECT yb_pgss_nested_select(?)")) {
+        ps.setLong(1, 100L);
+        try (ResultSet rs = ps.executeQuery()) {
+          assertTrue(rs.next());
+          assertEquals(2L, rs.getLong(1));
+        }
+      }
+      conn.commit();
+
+      // The nested SELECT's DocDB work must roll up to the top-level
+      // function-call row.  We do not assert on the nested row itself:
+      // proper per-statement attribution is follow-up work.
+      try (ResultSet rs = pgssRow(stmt, "SELECT yb_pgss_nested_select($1)")) {
+        assertTrue(rs.next());
+        assertEquals(1L, rs.getLong("calls"));
+        assertEquals(1L, rs.getLong("rows"));            // function returns 1 row
+        assertGreaterThan(rs.getLong("docdb_read_rpcs"), 0L);
+        assertEquals(2L, rs.getLong("docdb_rows_scanned"));   // nested count(*) scans 2
+        assertEquals(1L, rs.getLong("docdb_rows_returned"));  // count returns 1
+      }
+    }
+  }
+
+  /** AFTER triggers fire inside ExecutorFinish; their DocDB work must land on the outer DML row. */
+  @Test
+  public void testAfterTriggerDocdbWorkAttributesToOuterDml() throws Exception {
+    try (Statement stmt = connection.createStatement()) {
+      stmt.execute("CREATE TABLE pgss_trig_src (k bigint PRIMARY KEY, threshold bigint)");
+      stmt.execute("CREATE TABLE pgss_trig_audit (k bigint, count_below bigint)");
+      stmt.execute(
+          "CREATE OR REPLACE FUNCTION pgss_trig_fn() RETURNS trigger LANGUAGE plpgsql AS $$ " +
+          "BEGIN " +
+          "  INSERT INTO pgss_trig_audit (k, count_below) " +
+          "    SELECT NEW.k, count(*) FROM " + TABLE_NAME + "_1 WHERE c1 < NEW.threshold; " +
+          "  RETURN NEW; " +
+          "END $$");
+      stmt.execute(
+          "CREATE TRIGGER pgss_trig AFTER INSERT ON pgss_trig_src " +
+          "FOR EACH ROW EXECUTE FUNCTION pgss_trig_fn()");
+    }
+
+    try (Connection conn = extendedAcOffConn();
+         Statement stmt = conn.createStatement()) {
+      stmt.execute("SELECT pg_stat_statements_reset()");
+      conn.commit();
+
+      String tmpl = "INSERT INTO pgss_trig_src (k, threshold) VALUES (%s, %s)";
+      try (PreparedStatement ps = conn.prepareStatement(
+              String.format(tmpl, "?", "?"))) {
+        ps.setLong(1, 7L);
+        ps.setLong(2, 100L);
+        assertEquals(1, ps.executeUpdate());
+      }
+      conn.commit();
+
+      try (ResultSet rs = pgssRow(stmt, String.format(tmpl, "$1", "$2"))) {
+        assertTrue(rs.next());
+        assertEquals(1L, rs.getLong("calls"));
+        assertGreaterThan(rs.getLong("docdb_read_rpcs"), 0L);   // trigger's SELECT
+        assertEquals(2L, rs.getLong("docdb_rows_scanned"));     // count(*) scans 2 rows
+        assertEquals(1L, rs.getLong("docdb_rows_returned"));    // count returns 1 row
+      }
+    }
+  }
+
+  /** Server-side PREPARE/EXECUTE under extended protocol + AC OFF must record DocDB metrics. */
+  @Test
+  public void testServerSidePrepareExecuteCapturesDocdbMetrics() throws Exception {
+    try (Connection conn = extendedAcOffConn();
+         Statement stmt = conn.createStatement()) {
+      stmt.execute("SELECT pg_stat_statements_reset()");
+      conn.commit();
+
+      stmt.execute(
+          "PREPARE pgss_prep (bigint) AS " +
+          "SELECT c1 FROM " + TABLE_NAME + "_1 WHERE c1 < $1");
+      stmt.execute("EXECUTE pgss_prep(100)");
+      stmt.execute("EXECUTE pgss_prep(2000)");
+      conn.commit();
+
+      // Match by prep name, not full text
+      try (ResultSet rs = stmt.executeQuery(
+              "SELECT calls, rows, docdb_read_rpcs, docdb_rows_scanned, " +
+              "       docdb_rows_returned " +
+              "FROM pg_stat_statements " +
+              "WHERE query LIKE '%pgss_prep%' " +
+              "  AND query NOT LIKE 'EXECUTE%' " +
+              "  AND query NOT LIKE 'DEALLOCATE%'")) {
+        assertTrue("expected one pgss row for the prepared statement", rs.next());
+        assertEquals(2L, rs.getLong("calls"));
+        assertEquals(5L, rs.getLong("rows"));   // 2 (c1 < 100) + 3 (c1 < 2000)
+        assertGreaterThan(rs.getLong("docdb_read_rpcs"), 0L);
+        assertEquals(5L, rs.getLong("docdb_rows_scanned"));
+        assertEquals(5L, rs.getLong("docdb_rows_returned"));
+        assertFalse("expected exactly one matching pgss row", rs.next());
+      }
+
+      // EXECUTE itself must not produce a separate pgss row.
+      try (ResultSet rs = stmt.executeQuery(
+              "SELECT count(*) FROM pg_stat_statements " +
+              "WHERE query LIKE 'EXECUTE pgss_prep%'")) {
+        assertTrue(rs.next());
+        assertEquals(0L, rs.getLong(1));
+      }
+    }
+  }
+
+  /** A tracked utility must leave utility_operation_nesting_level at 0 so the next DML captures. */
+  @Test
+  public void testUtilityDoesNotLeakNestingIntoNextDml() throws Exception {
+    try (Connection conn = extendedAcOffConn();
+         Statement stmt = conn.createStatement()) {
+      stmt.execute("SELECT pg_stat_statements_reset()");
+      conn.commit();
+
+      // Tracked utility -- bumps/decrements utility nesting level.
+      stmt.execute("CREATE TABLE pgss_after_utility (k bigint PRIMARY KEY, v bigint)");
+      conn.commit();
+
+      // If the counter leaked, this SELECT would capture zero metrics.
+      String tmpl = "SELECT c1 FROM %s_1 WHERE c1 < %s";
+      try (PreparedStatement ps = conn.prepareStatement(
+              String.format(tmpl, TABLE_NAME, "?"))) {
+        ps.setLong(1, 100L);
+        try (ResultSet rs = ps.executeQuery()) {
+          while (rs.next()) { /* drain */ }
+        }
+      }
+      conn.commit();
+
+      try (ResultSet rs = pgssRow(stmt, String.format(tmpl, TABLE_NAME, "$1"))) {
+        assertTrue(rs.next());
+        assertEquals(1L, rs.getLong("calls"));
+        assertEquals(2L, rs.getLong("rows"));
+        assertGreaterThan(rs.getLong("docdb_read_rpcs"), 0L);
+        assertEquals(2L, rs.getLong("docdb_rows_scanned"));
+        assertEquals(2L, rs.getLong("docdb_rows_returned"));
       }
     }
   }

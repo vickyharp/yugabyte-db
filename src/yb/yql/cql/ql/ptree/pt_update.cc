@@ -15,6 +15,7 @@
 // Treenode implementation for UPDATE statements.
 //--------------------------------------------------------------------------------------------------
 
+#include "yb/util/format.h"
 #include "yb/yql/cql/ql/ptree/pt_update.h"
 
 #include "yb/common/common.pb.h"
@@ -32,8 +33,7 @@
 using std::string;
 using std::max;
 
-DEFINE_RUNTIME_bool(
-    ycql_bind_collection_assignment_using_column_name, false,
+DEFINE_RUNTIME_bool(ycql_bind_collection_assignment_using_column_name, false,
     "Enable using column name for binding the value of subscripted collection column");
 
 namespace yb {
@@ -241,8 +241,8 @@ Status MultipleColumnSetError(const ColumnDesc* const col_desc,
                               SemContext* sem_context) {
   return sem_context->Error(
       assign_expr,
-      strings::Substitute("Multiple incompatible setting of column $0.",
-                          col_desc->name()).c_str(),
+      Format("Multiple incompatible setting of column $0.",
+             col_desc->name()).c_str(),
       ErrorCode::INVALID_ARGUMENTS);
 }
 

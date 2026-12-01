@@ -37,11 +37,17 @@
 #include <iomanip>
 #include <map>
 #include <memory>
+#include <optional>
 #include <regex>
 #include <sstream>
+#include <tuple>
+#include <unordered_map>
 #include <unordered_set>
+#include <vector>
 
 #include <boost/date_time/posix_time/time_formatters.hpp>
+
+#include "yb/gutil/strings/join.h"
 
 #include "yb/common/common_consensus_util.h"
 #include "yb/common/xcluster_util.h"
@@ -53,15 +59,14 @@
 #include "yb/common/tablet_limits.h"
 #include "yb/common/transaction.h"
 #include "yb/common/wire_protocol.h"
+#include "yb/common/ysql_operation_lease.h"
 
 #include "yb/dockv/partition.h"
 
 #include "yb/gutil/map-util.h"
-#include "yb/gutil/stringprintf.h"
 #include "yb/gutil/strings/human_readable.h"
 #include "yb/gutil/strings/numbers.h"
 #include "yb/gutil/strings/split.h"
-#include "yb/gutil/strings/substitute.h"
 
 #include "yb/master/async_rbs_info_task.h"
 #include "yb/master/catalog_entity_info.h"
@@ -94,18 +99,19 @@
 
 #include "yb/util/curl_util.h"
 #include "yb/util/flags.h"
+#include "yb/util/format.h"
 #include "yb/util/hash_util.h"
 #include "yb/util/html_print_helper.h"
 #include "yb/util/jsonwriter.h"
 #include "yb/util/logging.h"
 #include "yb/util/object_provider.h"
+#include "yb/util/status_format.h"
 #include "yb/util/string_case.h"
 #include "yb/util/timestamp.h"
 #include "yb/util/url-coding.h"
 #include "yb/common/version_info.h"
 
-DEFINE_RUNTIME_int32(
-    hide_dead_node_threshold_mins, 60 * 24,
+DEFINE_RUNTIME_int32(hide_dead_node_threshold_mins, 60 * 24,
     "After this many minutes of no heartbeat from a node, hide it from the UI "
     "(we presume it has been removed from the cluster). If -1, this flag is ignored and node is "
     "never hidden from the UI");
@@ -124,6 +130,8 @@ DEFINE_test_flag(int32, sleep_before_reporting_lb_ui_ms, 0,
                  "Sleep before reporting tasks in the cluster balancer UI, to give tasks a chance "
                  "to complete.");
 
+DECLARE_bool(enable_tiered_storage);
+DECLARE_bool(enable_ysql);
 DECLARE_bool(enforce_tablet_replica_limits);
 DECLARE_int32(ysql_tablespace_info_refresh_secs);
 DECLARE_string(webserver_ca_certificate_file);
@@ -278,7 +286,6 @@ using std::string;
 using std::stringstream;
 using std::unique_ptr;
 using std::min;
-using strings::Substitute;
 using server::MonitoredTask;
 
 using namespace std::placeholders;
@@ -516,6 +523,34 @@ struct LocalTserverInfo {
   }
 };
 
+std::vector<std::string> LoadBalancerServerBlacklistReasons(
+    const std::shared_ptr<TSDescriptor>& ts_desc,
+    const BlacklistSet& persisted_server_blacklist) {
+  std::vector<std::string> reasons;
+  if (ts_desc->IsBlacklisted(persisted_server_blacklist)) {
+    reasons.push_back("config");
+  }
+  if (ts_desc->has_faulty_drive()) {
+    reasons.push_back("faulty_drive");
+  }
+  return reasons;
+}
+
+using EffectiveBlacklistEntry = std::pair<std::string, std::vector<std::string>>;
+
+std::vector<EffectiveBlacklistEntry> EffectiveLoadBalancerServerBlacklist(
+    const std::vector<std::shared_ptr<TSDescriptor>>& descs,
+    const BlacklistSet& persisted_server_blacklist) {
+  std::vector<EffectiveBlacklistEntry> result;
+  for (const auto& desc : descs) {
+    auto reasons = LoadBalancerServerBlacklistReasons(desc, persisted_server_blacklist);
+    if (!reasons.empty()) {
+      result.emplace_back(desc->permanent_uuid(), std::move(reasons));
+    }
+  }
+  return result;
+}
+
 }  // anonymous namespace
 
 MasterPathHandlers::UniverseTabletCounts MasterPathHandlers::CalculateUniverseTabletCounts(
@@ -567,13 +602,22 @@ void MasterPathHandlers::TServerDisplay(
     status = status.CloneAndPrepend("Unable to get preferred zone list");
     LOG(WARNING) << status.ToString();
   }
+  const auto lease_infos =
+      master_->catalog_manager_impl()->object_lock_info_manager()->GetLeaseInfos();
 
+  std::vector<std::string> tserver_column_names = {
+      "Server", "Time since heartbeat", "Status & Uptime", "User Tablet-Peers / Leaders",
+      "System Tablet-Peers / Leaders", "RAM Used", "Used / Total Disk Space"};
+  // With tiered storage off no tserver registers tiers, so the column would be empty.
+  if (FLAGS_enable_tiered_storage) {
+    tserver_column_names.push_back("Storage Tiers");
+  }
+  tserver_column_names.insert(
+      tserver_column_names.end(),
+      {"Num SST Files", "Total SST Files Size", "Uncompressed SST </br>Files Size", "Read ops/sec",
+       "Write ops/sec", "Placement", "Active Tablet-Peers", "YSQL Lease Expiry & Epoch"});
   auto html_table = html_print_helper.CreateTablePrinter(
-      Format("$0_tserver", current_uuid),
-      {"Server", "Time since heartbeat", "Status & Uptime", "User Tablet-Peers / Leaders",
-       "System Tablet-Peers / Leaders", "RAM Used", "Num SST Files", "Total SST Files Size",
-       "Uncompressed SST </br>Files Size", "Read ops/sec", "Write ops/sec", "Placement",
-       "Active Tablet-Peers"});
+      Format("$0_tserver", current_uuid), std::move(tserver_column_names));
 
   int max_peers = 0;
   for (const auto& desc : descs) {
@@ -598,11 +642,11 @@ void MasterPathHandlers::TServerDisplay(
       }
     }
     html_row.AddColumn(std::move(tserver_info.server_id));
-    html_row.AddColumn(StringPrintf("%.1fs", tserver_info.time_since_heartbeat.ToSeconds()));
+    html_row.AddColumn(FixedPoint(tserver_info.time_since_heartbeat.ToSeconds(), 1) + "s");
 
     if (desc->IsBlacklisted(blacklist)) {
       tserver_info.color = tserver_info.color == "Green" ? kYBOrange : tserver_info.color;
-      tserver_info.status += "</br>Blacklisted";
+      tserver_info.status += "</br>Blacklisted (config)";
     }
     if (desc->IsBlacklisted(leader_blacklist)) {
       tserver_info.color = tserver_info.color == "Green" ? kYBOrange : tserver_info.color;
@@ -610,7 +654,7 @@ void MasterPathHandlers::TServerDisplay(
     }
     if (desc->has_faulty_drive()) {
       tserver_info.color = tserver_info.color == "Green" ? kYBOrange : tserver_info.color;
-      tserver_info.status += "</br>Faulty Drive";
+      tserver_info.status += "</br>Blacklisted (faulty drive)";
     }
 
     html_row.AddColumn(
@@ -630,15 +674,65 @@ void MasterPathHandlers::TServerDisplay(
     }
 
     html_row.AddColumn(HumanizeBytes(desc->total_memory_usage()));
+
+    {
+      uint64_t used_disk_space = 0;
+      uint64_t total_disk_space = 0;
+      for (const auto& path_metric : desc->path_metrics()) {
+        used_disk_space += path_metric.second.used_space;
+        total_disk_space += path_metric.second.total_space;
+      }
+      if (total_disk_space == 0) {
+        html_row.AddColumn("N/A");
+      } else {
+        html_row.AddColumn(
+            Format("$0 / $1", HumanizeBytes(used_disk_space), HumanizeBytes(total_disk_space)));
+      }
+    }
+
+    if (FLAGS_enable_tiered_storage) {
+      html_row.AddColumn(JoinStrings(desc->GetStorageTiers(), ", "));
+    }
+
     html_row.AddColumn(desc->num_sst_files());
     html_row.AddColumn(HumanizeBytes(desc->total_sst_file_size()));
     html_row.AddColumn(HumanizeBytes(desc->uncompressed_sst_file_size()));
-    html_row.AddColumn(desc->read_ops_per_sec());
-    html_row.AddColumn(desc->write_ops_per_sec());
+    html_row.AddColumn(FixedPoint(desc->read_ops_per_sec(), 1));
+    html_row.AddColumn(FixedPoint(desc->write_ops_per_sec(), 1));
 
     html_row.AddColumn(tserver_info.placement);
 
     html_row.AddColumn(counts ? desc->num_live_replicas() : 0);
+
+    if (!FLAGS_enable_ysql || !IsYsqlLeaseEnabled()) {
+      html_row.AddColumn("N/A");
+    } else {
+      auto lease_it = lease_infos.find(desc->permanent_uuid());
+      const std::string kLeaseCellTemplate{"<font color=\"$0\">$1</font>"};
+      if (lease_it == lease_infos.end() ||
+          lease_it->second.lease_info.instance_seqno() != desc->latest_seqno()) {
+        html_row.AddColumn(Format(kLeaseCellTemplate, "Red", "NO LEASE"));
+      } else if (lease_it->second.lease_info.lease_relinquished()) {
+        html_row.AddColumn(Format(
+            kLeaseCellTemplate, "Red",
+            Format("RELINQUISHED</br>$0", lease_it->second.lease_info.lease_epoch())));
+      } else if (!lease_it->second.lease_info.live_lease()) {
+        html_row.AddColumn(Format(
+            kLeaseCellTemplate, "Red",
+            Format(
+                "EXPIRED $0 ago</br>$1",
+                std::max(-lease_it->second.time_to_lease_deadline, MonoDelta::kZero).ToString(),
+                lease_it->second.lease_info.lease_epoch())));
+      } else {
+        html_row.AddColumn(Format(
+            kLeaseCellTemplate, "Green",
+            Format(
+                "$0</br>$1",
+                std::max(
+                    lease_it->second.time_to_lease_deadline, MonoDelta::kZero).ToString(),
+                lease_it->second.lease_info.lease_epoch())));
+      }
+    }
   }
   html_table.Print();
 }
@@ -660,7 +754,7 @@ void TServerClockDisplay(
     LocalTserverInfo tserver_info(*desc);
 
     html_row.AddColumn(std::move(tserver_info.server_id));
-    html_row.AddColumn(StringPrintf("%.1fs", tserver_info.time_since_heartbeat.ToSeconds()));
+    html_row.AddColumn(FixedPoint(tserver_info.time_since_heartbeat.ToSeconds(), 1) + "s");
     html_row.AddColumn(tserver_info.FormattedStatus());
 
     // Render physical time.
@@ -679,7 +773,7 @@ void TServerClockDisplay(
       html_row.AddColumn(std::move(uptime));
     }
 
-    html_row.AddColumn(StringPrintf("%.2fms", desc->heartbeat_rtt().ToMicroseconds() / 1000.0));
+    html_row.AddColumn(FixedPoint(desc->heartbeat_rtt().ToMicroseconds() / 1000.0, 2) + "ms");
 
     html_row.AddColumn(tserver_info.placement);
   }
@@ -706,7 +800,7 @@ void MasterPathHandlers::DisplayUniverseSummary(
        universe_counts.per_placement_cluster_counts) {
     auto placement_uuid_entry = Format(
         "$0 $1", placement_uuid == live_id ? "Primary Cluster" : "Read Replica", placement_uuid);
-    std::string limit_entry = "N/A";
+    std::string limit_entry = "limit undefined";
     if (cluster_counts.tablet_replica_limit.has_value()) {
       limit_entry = Format(
           cluster_counts.active_tablet_peer_count > *cluster_counts.tablet_replica_limit
@@ -965,6 +1059,8 @@ void MasterPathHandlers::HandleGetTserverStatus(const Webserver::WebRequest& req
     return;
   }
   auto descs = master_->ts_manager()->GetAllDescriptors();
+  const auto lease_infos =
+      master_->catalog_manager_impl()->object_lock_info_manager()->GetLeaseInfos();
   // Get user and system tablet leader and follower counts for each TabletServer.
   TabletCountMap tablet_map;
   auto s = CalculateTabletMap(&tablet_map);
@@ -995,7 +1091,7 @@ void MasterPathHandlers::HandleGetTserverStatus(const Webserver::WebRequest& req
 
         // Some stats may be repeated as strings due to backwards compatability.
         jw.String("time_since_hb");
-        jw.String(StringPrintf("%.1fs", desc->TimeSinceHeartbeat().ToSeconds()));
+        jw.String(FixedPoint(desc->TimeSinceHeartbeat().ToSeconds(), 1) + "s");
         jw.String("time_since_hb_sec");
         jw.Double(desc->TimeSinceHeartbeat().ToSeconds());
 
@@ -1037,6 +1133,15 @@ void MasterPathHandlers::HandleGetTserverStatus(const Webserver::WebRequest& req
         jw.String("uncompressed_sst_file_size_bytes");
         jw.Uint64(desc->uncompressed_sst_file_size());
 
+        if (FLAGS_enable_tiered_storage) {
+          jw.String("storage_tiers");
+          jw.StartArray();
+          for (const auto& tier : desc->GetStorageTiers()) {
+            jw.String(tier);
+          }
+          jw.EndArray();
+        }
+
         jw.String("path_metrics");
         jw.StartArray();
         for(const auto& path_metric : desc->path_metrics()) {
@@ -1047,6 +1152,10 @@ void MasterPathHandlers::HandleGetTserverStatus(const Webserver::WebRequest& req
           jw.Uint64(path_metric.second.used_space);
           jw.String("total_space_size");
           jw.Uint64(path_metric.second.total_space);
+          if (!path_metric.second.storage_tier.empty()) {
+            jw.String("storage_tier");
+            jw.String(path_metric.second.storage_tier);
+          }
           jw.EndObject();
         }
         jw.EndArray();
@@ -1100,6 +1209,22 @@ void MasterPathHandlers::HandleGetTserverStatus(const Webserver::WebRequest& req
 
         jw.String("permanent_uuid");
         jw.String(desc->permanent_uuid());
+
+        if (FLAGS_enable_ysql && IsYsqlLeaseEnabled()) {
+          auto lease_it = lease_infos.find(desc->permanent_uuid());
+          if (lease_it != lease_infos.end() &&
+              lease_it->second.lease_info.instance_seqno() == desc->latest_seqno()) {
+            jw.String("lease_info");
+            jw.StartObject();
+            jw.String("is_live");
+            jw.Bool(lease_it->second.lease_info.live_lease());
+            jw.String("lease_expiry_sec");
+            jw.Double(std::max(lease_it->second.time_to_lease_deadline.ToSeconds(), 0.0));
+            jw.String("lease_epoch");
+            jw.Uint64(lease_it->second.lease_info.lease_epoch());
+            jw.EndObject();
+          }
+        }
 
         jw.EndObject();
       }
@@ -1263,18 +1388,27 @@ string MasterPathHandlers::GetParentTableOid(scoped_refptr<TableInfo> parent_tab
   return std::to_string(*parent_result);
 }
 
+// The "Total" line of the on-disk size column, also used as that column's sort key.
+uint64 GetOnDiskTotalSize(const TabletReplicaDriveInfo& info) {
+  return info.sst_files_size + info.wal_files_size + info.vector_index_size;
+}
+
 string GetOnDiskSizeInHtml(const TabletReplicaDriveInfo &info) {
   std::ostringstream disk_size_html;
   disk_size_html << "<ul>"
                  << "<li>" << "Total: "
-                 << HumanReadableNumBytes::ToString(info.sst_files_size + info.wal_files_size)
+                 << HumanizeBytes(GetOnDiskTotalSize(info))
                  << "<li>" << "WAL Files: "
-                 << HumanReadableNumBytes::ToString(info.wal_files_size)
+                 << HumanizeBytes(info.wal_files_size)
                  << "<li>" << "SST Files: "
-                 << HumanReadableNumBytes::ToString(info.sst_files_size)
+                 << HumanizeBytes(info.sst_files_size)
                  << "<li>" << "SST Files Uncompressed: "
-                 << HumanReadableNumBytes::ToString(info.uncompressed_sst_file_size)
-                 << "</ul>";
+                 << HumanizeBytes(info.uncompressed_sst_file_size);
+  if (info.vector_index_size > 0) {
+    disk_size_html << "<li>" << "Vector Indexes: "
+                   << HumanizeBytes(info.vector_index_size);
+  }
+  disk_size_html << "</ul>";
 
   return disk_size_html.str();
 }
@@ -1293,6 +1427,9 @@ void MasterPathHandlers::HandleAllTables(
   // The first stores user tables, the second index tables, the third parent tables,
   // and the fourth system tables.
   StringMap ordered_tables[kNumTypes];
+  // Total bytes behind each table's kOnDiskSize cell, keyed like ordered_tables; it is the
+  // numeric sort key for that column.
+  std::unordered_map<TableId, uint64> on_disk_size_bytes;
   bool has_tablegroups[kNumTypes];
   bool has_colocated_tables[kNumTypes];
   bool show_missing_size_footer[kNumTypes];
@@ -1368,6 +1505,8 @@ void MasterPathHandlers::HandleAllTables(
       auto tablets_result = table->GetTablets();
       if (!tablets_result) continue;
       bool table_has_missing_size = false;
+      // Sum the leader replica of each tablet, so the result is one copy of the data rather
+      // than the total across all replicas.
       for (const auto& tablet : *tablets_result) {
         auto drive_info = tablet->GetLeaderReplicaDriveInfo();
         if (drive_info.ok()) {
@@ -1375,6 +1514,7 @@ void MasterPathHandlers::HandleAllTables(
           aggregated_drive_info.sst_files_size += drive_info.get().sst_files_size;
           aggregated_drive_info.uncompressed_sst_file_size +=
               drive_info.get().uncompressed_sst_file_size;
+          aggregated_drive_info.vector_index_size += drive_info.get().vector_index_size;
         } else {
           show_missing_size_footer[table_cat] = true;
           table_has_missing_size = true;
@@ -1382,6 +1522,7 @@ void MasterPathHandlers::HandleAllTables(
       }
 
       table_row[kOnDiskSize] = GetOnDiskSizeInHtml(aggregated_drive_info);
+      on_disk_size_bytes[table->id()] = GetOnDiskTotalSize(aggregated_drive_info);
       if (table_has_missing_size) {
         table_row[kOnDiskSize] += "*";
       }
@@ -1423,7 +1564,7 @@ void MasterPathHandlers::HandleAllTables(
       }
 
       if (type_index != kSystemTable) {
-        columns.push_back("On-disk size");
+        columns.push_back("On-disk size (leader replicas)");
       }
 
       auto html_table = html_print_helper.CreateTablePrinter("table", type_index, columns);
@@ -1449,11 +1590,20 @@ void MasterPathHandlers::HandleAllTables(
         }
 
         if (type_index != kSystemTable) {
-          row.AddColumn(table.second[kOnDiskSize]);
+          // The cell is a multi-line list, which the page's sort script can only compare as
+          // text, so pass the total bytes as the sort key to get a numeric sort.
+          auto size_it = on_disk_size_bytes.find(table.first);
+          row.AddColumn(
+              table.second[kOnDiskSize],
+              size_it == on_disk_size_bytes.end() ? 0 : size_it->second);
         }
       }
       html_table.Print();
 
+      if (type_index != kSystemTable) {
+        (*output) << "<p>On-disk sizes are summed over the leader replica of each tablet,"
+                  << " i.e. one copy of the data, not the total across all replicas.</p>";
+      }
       if (show_missing_size_footer[type_index]) {
         (*output) << "<p>* Some tablets did not provide disk size estimates,"
                   << " and were not added to the displayed totals.</p>";
@@ -1553,6 +1703,8 @@ void MasterPathHandlers::HandleAllTablesJSON(
       auto tablets_result = table->GetTablets();
       if (!tablets_result) continue;
       bool table_has_missing_size = false;
+      // Sum the leader replica of each tablet, so the result is one copy of the data rather
+      // than the total across all replicas.
       for (const auto& tablet : *tablets_result) {
         auto drive_info = tablet->GetLeaderReplicaDriveInfo();
         if (drive_info.ok()) {
@@ -1560,6 +1712,7 @@ void MasterPathHandlers::HandleAllTablesJSON(
           aggregated_drive_info.sst_files_size += drive_info.get().sst_files_size;
           aggregated_drive_info.uncompressed_sst_file_size +=
               drive_info.get().uncompressed_sst_file_size;
+          aggregated_drive_info.vector_index_size += drive_info.get().vector_index_size;
         } else {
           table_has_missing_size = true;
         }
@@ -1614,21 +1767,27 @@ void MasterPathHandlers::HandleAllTablesJSON(
       }
 
       if (type_index != kSystemTable) {
+        // Leader replicas only (one copy of the data); see the aggregation above. The field
+        // name is kept as-is because yugabyted-ui reads it.
         jw.String("on_disk_size");
         jw.StartObject();
         jw.String("wal_files_size");
-        jw.String(HumanReadableNumBytes::ToString(table.second.on_disk_size.wal_files_size));
+        jw.String(HumanizeBytes(table.second.on_disk_size.wal_files_size));
         jw.String("wal_files_size_bytes");
         jw.Uint64(table.second.on_disk_size.wal_files_size);
         jw.String("sst_files_size");
-        jw.String(HumanReadableNumBytes::ToString(table.second.on_disk_size.sst_files_size));
+        jw.String(HumanizeBytes(table.second.on_disk_size.sst_files_size));
         jw.String("sst_files_size_bytes");
         jw.Uint64(table.second.on_disk_size.sst_files_size);
         jw.String("uncompressed_sst_file_size");
         jw.String(
-            HumanReadableNumBytes::ToString(table.second.on_disk_size.uncompressed_sst_file_size));
+            HumanizeBytes(table.second.on_disk_size.uncompressed_sst_file_size));
         jw.String("uncompressed_sst_file_size_bytes");
         jw.Uint64(table.second.on_disk_size.uncompressed_sst_file_size);
+        jw.String("vector_index_size");
+        jw.String(HumanizeBytes(table.second.on_disk_size.vector_index_size));
+        jw.String("vector_index_size_bytes");
+        jw.Uint64(table.second.on_disk_size.vector_index_size);
         jw.String("has_missing_size");
         jw.Bool(table.second.has_missing_size);
         jw.EndObject();
@@ -1690,7 +1849,7 @@ void MasterPathHandlers::HandleNamespacesHTML(
                 << "  <th>Colocated</th>\n";
 
       for (const auto& namespace_row : *namespaces) {
-        (*output) << Substitute(
+        (*output) << Format(
             "<tr>"
             "<td>$0</td>"
             "<td>$1</td>"
@@ -1773,6 +1932,92 @@ TabletReplicaMapToSortedVector(const TabletReplicaMap& replicas) {
   }
   std::sort(sorted_replicas.begin(), sorted_replicas.end(), &CompareByHost);
   return sorted_replicas;
+}
+
+// A table-page row for a split parent that is no longer in memory.
+struct RemovedSplitParentRow {
+  TabletId tablet_id;
+  std::string partition;
+  uint64_t split_depth;
+  std::string state_msg;
+};
+
+// A removed split parent keeps only its children and state message, so its partition and split
+// depth are rebuilt from its children's: it covers the union of their ranges, one split level up.
+// Resolved bottom-up, since a child can itself be a removed parent.
+std::vector<RemovedSplitParentRow> RemovedSplitParentRows(
+    const TabletInfos& tablets,
+    const std::vector<std::pair<TabletId, DeletedSplitParent>>& removed_split_parents,
+    const dockv::PartitionSchema& partition_schema, const Schema& partition_keys_schema) {
+  struct TabletRange {
+    std::string start;
+    std::string end;  // Empty means unbounded.
+    uint64_t split_depth;
+  };
+  std::unordered_map<TabletId, TabletRange> known;
+  for (const auto& tablet : tablets) {
+    auto l = tablet->LockForRead();
+    known.emplace(
+        tablet->tablet_id(),
+        TabletRange{
+            l->pb.partition().partition_key_start(), l->pb.partition().partition_key_end(),
+            l->pb.split_depth()});
+  }
+  std::vector<std::tuple<TabletId, std::string, TabletRange>> resolved;
+  auto pending = removed_split_parents;
+  for (bool progress = true; progress;) {
+    progress = false;
+    for (auto it = pending.begin(); it != pending.end();) {
+      const auto& [parent_id, parent] = *it;
+      std::optional<TabletRange> range;
+      for (const auto& child_id : parent.child_ids) {
+        auto child_it = known.find(child_id);
+        if (child_it == known.end()) {
+          range.reset();
+          break;
+        }
+        const auto& child = child_it->second;
+        if (!range) {
+          range = TabletRange{
+              child.start, child.end, child.split_depth > 0 ? child.split_depth - 1 : 0};
+          continue;
+        }
+        range->start = std::min(range->start, child.start);
+        if (!range->end.empty() && (child.end.empty() || child.end > range->end)) {
+          range->end = child.end;
+        }
+      }
+      if (!range) {
+        ++it;
+        continue;
+      }
+      known.emplace(parent_id, *range);
+      resolved.emplace_back(parent_id, parent.state_msg, *range);
+      it = pending.erase(it);
+      progress = true;
+    }
+  }
+  std::ranges::sort(resolved, [](const auto& lhs, const auto& rhs) {
+    const auto& l = std::get<2>(lhs);
+    const auto& r = std::get<2>(rhs);
+    return l.start == r.start ? l.split_depth < r.split_depth : l.start < r.start;
+  });
+
+  std::vector<RemovedSplitParentRow> rows;
+  rows.reserve(resolved.size());
+  for (auto& [tablet_id, state_msg, range] : resolved) {
+    PartitionPB partition_pb;
+    partition_pb.set_partition_key_start(range.start);
+    partition_pb.set_partition_key_end(range.end);
+    dockv::Partition partition;
+    dockv::Partition::FromPB(partition_pb, &partition);
+    rows.push_back(RemovedSplitParentRow{
+        .tablet_id = std::move(tablet_id),
+        .partition = partition_schema.PartitionDebugString(partition, partition_keys_schema),
+        .split_depth = range.split_depth,
+        .state_msg = std::move(state_msg)});
+  }
+  return rows;
 }
 
 }  // anonymous namespace
@@ -1982,7 +2227,12 @@ void MasterPathHandlers::HandleTablePage(const Webserver::WebRequest& req,
 
   server::HtmlOutputSchemaTable(schema, output);
 
-  bool has_deleted_tablets = false;
+  // Split parents already dropped from memory are no longer among the table's tablets, but can
+  // still be listed with their children.
+  const auto removed_split_parents =
+      master_->catalog_manager_impl()->GetDeletedSplitParents(table->id());
+
+  bool has_deleted_tablets = !removed_split_parents.empty();
   for (const auto& tablet : tablets) {
     if (tablet->LockForRead()->is_deleted()) {
       has_deleted_tablets = true;
@@ -2038,6 +2288,16 @@ void MasterPathHandlers::HandleTablePage(const Webserver::WebRequest& req,
         state,
         l->is_hidden(),
         EscapeForHtmlToString(l->pb.state_msg()));
+  }
+  if (show_deleted_tablets) {
+    for (const auto& row : RemovedSplitParentRows(
+             tablets, removed_split_parents, partition_schema, *partition_keys_schema)) {
+      *output << Format(
+          "<tr><th>$0</th><td>$1</td><td>$2</td><td></td><td>Deleted</td><td>0</td><td>$3</td>"
+          "</tr>\n",
+          row.tablet_id, EscapeForHtmlToString(row.partition), row.split_depth,
+          EscapeForHtmlToString(row.state_msg));
+    }
   }
   *output << "</table>\n";
 
@@ -2373,6 +2633,25 @@ void MasterPathHandlers::HandleTablePageJSON(const Webserver::WebRequest& req,
     RaftConfigToJson(sorted_locations, tablet->tablet_id(), &jw);
     jw.EndObject();
   }
+  for (const auto& row : RemovedSplitParentRows(
+           tablets, master_->catalog_manager_impl()->GetDeletedSplitParents(table->id()),
+           partition_schema, *partition_keys_schema)) {
+    jw.StartObject();
+    jw.String("tablet_id");
+    jw.String(row.tablet_id);
+    jw.String("partition");
+    jw.String(row.partition);
+    jw.String("split_depth");
+    jw.Uint64(row.split_depth);
+    jw.String("state");
+    jw.String("Deleted");
+    jw.String("hidden");
+    jw.String("false");
+    jw.String("message");
+    jw.String(row.state_msg);
+    RaftConfigToJson({}, row.tablet_id, &jw);
+    jw.EndObject();
+  }
   jw.EndArray();
 
   JsonOutputTasks(table->GetTasks(), &jw);
@@ -2475,8 +2754,33 @@ MasterPathHandlers::GetLeaderlessTablets() {
   return leaderless_tablets;
 }
 
-// Returns the placement_uuids of any placement in which the given tablet is underreplicated.
-vector<string> GetTabletUnderReplicatedPlacements(
+namespace {
+
+struct PlacementMissingReplicas {
+  struct PlacementBlockMissingReplicas {
+    std::string cloud_info;
+    int missing_replicas = 0;
+  };
+
+  std::string placement_uuid;
+  bool is_live = false;
+  int missing_replicas = 0;
+  std::vector<PlacementBlockMissingReplicas> block_missing_replicas;
+};
+
+struct UnderReplicatedTabletInfo {
+  TabletInfoPtr tablet;
+  int expected_num_replicas = 0;
+  std::vector<PlacementMissingReplicas> missing_placements;
+};
+
+string FormatCloudInfoCompact(const CloudInfoPB& cloud_info) {
+  return Format("$0.$1.$2", cloud_info.placement_cloud(), cloud_info.placement_region(),
+      cloud_info.placement_zone());
+}
+
+// Returns the placements in which the given tablet is underreplicated.
+vector<PlacementMissingReplicas> GetTabletUnderReplicatedPlacements(
     const TabletInfoPtr& tablet, const ReplicationInfoPB& replication_info) {
   VLOG_WITH_FUNC(1) << "Processing tablet " << tablet->id();
   // We will decrement the num_replicas and replication_factor counters in each placement as we find
@@ -2535,61 +2839,80 @@ vector<string> GetTabletUnderReplicatedPlacements(
   }
 
   // If the tablet is under-replicated, it will have some counter > 0.
-  vector<string> underreplicated_placements;
-  for (const auto* placement : placements) {
-    if (placement->num_replicas() > 0) {
-      VLOG_WITH_FUNC(1) << Format("Tablet $0 underreplicated in placement $1. Need $2 more "
-          "replicas.", tablet->id(), placement->placement_uuid(), placement->num_replicas());
-      underreplicated_placements.push_back(placement->placement_uuid());
-      continue;
-    }
+  vector<PlacementMissingReplicas> result;
+  for (size_t i = 0; i < placements.size(); ++i) {
+    const auto* placement = placements[i];
+    VLOG_IF_WITH_FUNC(1, placement->num_replicas() > 0)
+        << Format("Tablet $0 underreplicated in placement $1. Need $2 more replicas.",
+          tablet->id(), placement->placement_uuid(), placement->num_replicas());
 
     // Check placement blocks within this placement.
-    for (auto& placement_block : placement->placement_blocks()) {
+    std::vector<PlacementMissingReplicas::PlacementBlockMissingReplicas> missing_placement_blocks;
+    for (const auto& placement_block : placement->placement_blocks()) {
       if (placement_block.min_num_replicas() > 0) {
+        missing_placement_blocks.push_back(
+            {FormatCloudInfoCompact(placement_block.cloud_info()),
+             placement_block.min_num_replicas()});
         VLOG_WITH_FUNC(1) << Format("Tablet $0 underreplicated in placement block $1 for placement "
             "$2. Need $3 more replicas.", tablet->id(),
             placement_block.cloud_info().ShortDebugString(), placement->placement_uuid(),
             placement_block.min_num_replicas());
-        underreplicated_placements.push_back(placement->placement_uuid());
-        break;
       }
     }
+
+    if (placement->num_replicas() > 0 || !missing_placement_blocks.empty()) {
+      result.push_back(PlacementMissingReplicas{
+          .placement_uuid = placement->placement_uuid(),
+          .is_live = (i == 0),
+          .missing_replicas = placement->num_replicas(),
+          .block_missing_replicas = std::move(missing_placement_blocks)});
+    }
   }
-  return underreplicated_placements;
+  return result;
 }
 
-Result<vector<pair<TabletInfoPtr, vector<string>>>>
-    MasterPathHandlers::GetUnderReplicatedTablets() {
-  auto* catalog_mgr = master_->catalog_manager();
+Result<vector<UnderReplicatedTabletInfo>> GetUnderReplicatedTablets(Master* master) {
+  auto* catalog_mgr = master->catalog_manager();
 
   catalog_mgr->AssertLeaderLockAcquiredForReading();
-  auto tables = catalog_mgr->GetTables(GetTablesMode::kRunning);
+  // Skip colocated children: they share the parent tablegroup's tablets, and tablespace lookup
+  // always fails for those children so GetTableReplicationInfoWithDefault would use the cluster
+  // spec and report false under-replication for tablets that follow a custom tablespace.
+  auto tables = catalog_mgr->GetTables(GetTablesMode::kRunning, PrimaryTablesOnly::kTrue);
 
-  vector<pair<TabletInfoPtr, vector<string>>> underreplicated_tablets;
+  vector<UnderReplicatedTabletInfo> underreplicated_tablets;
   for (const auto& table : tables) {
     if (table->is_system()) {
       continue;
     }
     auto replication_info = catalog_mgr->GetTableReplicationInfoWithDefault(table);
+
+    int expected_num_replicas = replication_info.live_replicas().num_replicas();
+    for (int i = 0; i < replication_info.read_replicas_size(); ++i) {
+      expected_num_replicas += replication_info.read_replicas(i).num_replicas();
+    }
     for (TabletInfoPtr tablet : VERIFY_RESULT(table->GetTablets())) {
       auto underreplicated_placements =
           GetTabletUnderReplicatedPlacements(tablet, replication_info);
       if (!underreplicated_placements.empty()) {
-        underreplicated_tablets.emplace_back(
-            std::move(tablet), std::move(underreplicated_placements));
+        underreplicated_tablets.push_back(UnderReplicatedTabletInfo{
+            .tablet = std::move(tablet),
+            .expected_num_replicas = expected_num_replicas,
+            .missing_placements = std::move(underreplicated_placements)});
       }
     }
   }
   return underreplicated_tablets;
 }
 
+}  // anonymous namespace
+
 void MasterPathHandlers::HandleTabletReplicasPage(const Webserver::WebRequest& req,
                                                   Webserver::WebResponse* resp) {
   std::stringstream *output = &resp->output;
 
   auto leaderless_tablets = GetLeaderlessTablets();
-  auto underreplicated_tablets = GetUnderReplicatedTablets();
+  auto underreplicated_tablets = GetUnderReplicatedTablets(master_);
 
   if (!leaderless_tablets || !underreplicated_tablets) {
     *output << "<h2>Cannot calculate tablet replicas. Try again.</h2>\n";
@@ -2613,7 +2936,7 @@ void MasterPathHandlers::HandleTabletReplicasPage(const Webserver::WebRequest& r
   *output << "</table>\n";
 
   if (!underreplicated_tablets.ok()) {
-    LOG(WARNING) << underreplicated_tablets.ToString();
+    LOG(WARNING) << underreplicated_tablets.status().ToString();
     *output << "<h2>Call to GetUnderReplicatedTablets failed</h2>\n";
     return;
   }
@@ -2621,24 +2944,39 @@ void MasterPathHandlers::HandleTabletReplicasPage(const Webserver::WebRequest& r
   *output << "<h3>Underreplicated Tablets</h3>\n";
   *output << "<table class='table table-striped'>\n";
   *output << "<tr><th>Table Name</th><th>Table UUID</th><th>Tablet ID</th>"
-          << "<th>Tablet Replication Count</th><th>Underreplicated Placements</th></tr>\n";
+          << "<th>Tablet Replication Count</th><th>Expected Replica Count</th>"
+          << "<th>Missing Placements</th></tr>\n";
 
-  for (auto& [tablet, placement_uuids] : *underreplicated_tablets) {
+  for (auto& [tablet, expected_num_replicas, missing_placements] : *underreplicated_tablets) {
+
     auto rm = tablet.get()->GetReplicaLocations();
 
-    stringstream underreplicated_placements;
-    for (auto& uuid : placement_uuids) {
-      underreplicated_placements << (uuid == "" ? "Live (primary) cluster" : uuid) << "\n";
+    stringstream missing_replicas;
+    for (auto& placement : missing_placements) {
+      const string header = placement.is_live
+          ? "Primary cluster"
+          : Format("Read replica $0", EscapeForHtmlToString(placement.placement_uuid));
+      missing_replicas << "<b>" << header << "</b>\n";
+      if (placement.missing_replicas > 0) {
+        missing_replicas << "missing replicas: " << placement.missing_replicas << "\n";
+      }
+      for (auto& block : placement.block_missing_replicas) {
+        missing_replicas << "  " << EscapeForHtmlToString(block.cloud_info) << ": "
+                         << block.missing_replicas << "\n";
+      }
     }
     *output << Format(
         "<tr><td><a href=\"/table?id=$0\">$1</a></td><td>$2</td>"
-        "<td>$3</td><td>$4</td><td>$5</td></tr>\n",
+        "<td>$3</td><td>$4</td><td>$5</td>"
+        "<td><pre style=\"margin: 0; padding: 0; border: none; background: none; "
+        "font: inherit;\">$6</pre></td></tr>\n",
         UrlEncodeToString(tablet->table()->id()),
         EscapeForHtmlToString(tablet->table()->name()),
         EscapeForHtmlToString(tablet->table()->id()),
         EscapeForHtmlToString(tablet->tablet_id()),
         EscapeForHtmlToString(std::to_string(rm->size())),
-        EscapeForHtmlToString(underreplicated_placements.str()));
+        EscapeForHtmlToString(std::to_string(expected_num_replicas)),
+        missing_replicas.str());
   }
 
   *output << "</table>\n";
@@ -2682,7 +3020,7 @@ void MasterPathHandlers::HandleGetUnderReplicationStatus(const Webserver::WebReq
   std::stringstream *output = &resp->output;
   JsonWriter jw(output, JsonWriter::COMPACT);
 
-  auto underreplicated_tablets = GetUnderReplicatedTablets();
+  auto underreplicated_tablets = GetUnderReplicatedTablets(master_);
 
   if (!underreplicated_tablets.ok()) {
     jw.StartObject();
@@ -2696,16 +3034,42 @@ void MasterPathHandlers::HandleGetUnderReplicationStatus(const Webserver::WebReq
   jw.String("underreplicated_tablets");
   jw.StartArray();
 
-  for (auto& [tablet, placement_uuids] : *underreplicated_tablets) {
+  for (auto& [tablet, expected_num_replicas, missing_placements] : *underreplicated_tablets) {
     jw.StartObject();
     jw.String("table_uuid");
     jw.String(tablet->table()->id());
     jw.String("tablet_uuid");
     jw.String(tablet.get()->tablet_id());
+    jw.String("expected_num_replicas");
+    jw.Int(expected_num_replicas);
     jw.String("underreplicated_placements");
     jw.StartArray();
-    for (auto& uuid : placement_uuids) {
-      jw.String(uuid);
+    for (auto& placement : missing_placements) {
+      jw.String(placement.placement_uuid);
+    }
+    jw.EndArray();
+    jw.String("missing_replicas");
+    jw.StartArray();
+    for (auto& placement : missing_placements) {
+      jw.StartObject();
+      jw.String("placement_uuid");
+      jw.String(placement.placement_uuid);
+      jw.String("is_live");
+      jw.Bool(placement.is_live);
+      jw.String("missing_replicas");
+      jw.Int(placement.missing_replicas);
+      jw.String("placement_blocks");
+      jw.StartArray();
+      for (auto& block : placement.block_missing_replicas) {
+        jw.StartObject();
+        jw.String("cloud_info");
+        jw.String(block.cloud_info);
+        jw.String("missing_replicas");
+        jw.Int(block.missing_replicas);
+        jw.EndObject();
+      }
+      jw.EndArray();
+      jw.EndObject();
     }
     jw.EndArray();
     jw.EndObject();
@@ -3194,7 +3558,29 @@ void MasterPathHandlers::HandleGetClusterConfig(
     return;
   }
 
-  *output << "<div class=\"alert alert-success\">Successfully got cluster config!</div>"
+  *output << "<div class=\"alert alert-success\">Successfully got cluster config!</div>";
+
+  *output << "<h2>Effective load balancer server blacklist</h2>\n";
+  {
+    auto persisted_bl = master_->catalog_manager()->BlacklistSetFromPB(false);
+    const BlacklistSet bl = persisted_bl.ok() ? *persisted_bl : BlacklistSet();
+    auto effective_blacklist =
+        EffectiveLoadBalancerServerBlacklist(master_->ts_manager()->GetAllDescriptors(), bl);
+    if (!effective_blacklist.empty()) {
+      *output << "<table class=\"table\"><tr><th>Tablet server UUID</th><th>Blacklist reasons</th>"
+                 "</tr>\n";
+      for (const auto& [uuid, reasons] : effective_blacklist) {
+        *output << "<tr><td>" << EscapeForHtmlToString(uuid) << "</td><td>"
+                << EscapeForHtmlToString(JoinStrings(reasons, ", ")) << "</td></tr>\n";
+      }
+      *output << "</table>\n";
+    } else {
+      *output << "<p><i>None: no tablet servers are currently treated as server-blacklisted by "
+                 "the load balancer.</i></p>\n";
+    }
+  }
+
+  *output << "<h2>Persisted cluster configuration (sys catalog)</h2>\n"
           << "<pre class=\"prettyprint\">"
           << EscapeForHtmlToString(cluster_config_result->DebugString()) << "</pre>";
 }
@@ -3294,7 +3680,10 @@ void MasterPathHandlers::HandleXCluster(
 
         for (const auto& table_status : namespace_status.table_statuses) {
           auto color = HtmlTableRowColor::Default;
-          if (table_status.state.contains("PAUSED") || table_status.state.contains("INITIATED")) {
+          if (table_status.is_wal_anchor) {
+            // A WAL anchor is expected to sit unconsumed, so leave it uncolored.
+          } else if (table_status.state.contains("PAUSED") ||
+                     table_status.state.contains("INITIATED")) {
             color = HtmlTableRowColor::Yellow;
           } else if (table_status.state != "ACTIVE") {
             color = HtmlTableRowColor::Red;
@@ -3732,9 +4121,26 @@ string MasterPathHandlers::ReplicaInfoToHtml(
     html << Format("UUID: $0<br/>", ts_uuid);
     html << Format(
         "Active SSTs size: $0<br/>",
-        HumanReadableNumBytes::ToString(replica.drive_info.sst_files_size));
+        HumanizeBytes(replica.drive_info.sst_files_size));
     html << Format(
-        "WALs size: $0\n", HumanReadableNumBytes::ToString(replica.drive_info.wal_files_size));
+        "WALs size: $0\n", HumanizeBytes(replica.drive_info.wal_files_size));
+    // Tiered storage; reported only by tservers running with --enable_tiered_storage.
+    if (!replica.current_storage_tier.empty() || !replica.target_storage_tier.empty()) {
+      std::string tier = replica.current_storage_tier;
+      if (tier.empty()) {
+        // No single tier to name: nothing has looked at the tablet yet (not open, NONE), or a
+        // migration straddles two.
+        tier = replica.tier_migration_state == tserver::TierMigrationStatusPB::NONE
+            ? "unknown" : "migrating";
+      }
+      html << Format("<br/>Storage tier: $0", tier);
+      if (!replica.target_storage_tier.empty()) {
+        html << Format(
+            " (target $0, $1)", replica.target_storage_tier,
+            tserver::TierMigrationStatusPB::State_Name(replica.tier_migration_state));
+      }
+      html << "\n";
+    }
   }
   html << "</ul>\n";
   return html.str();
@@ -3869,10 +4275,12 @@ void MasterPathHandlers::RenderLoadBalancerViewPanel(
 
     std::unordered_set<TabletId> tablet_ids;
     for (const auto& [_, table_tree] : tserver_tree) {
-      for (const auto& [_, replicas] : table_tree) {
-        for (const auto& replica : replicas) {
-          tablet_ids.insert(replica.tablet_id);
-        }
+      const auto* replicas = FindOrNull(table_tree, table_id);
+      if (replicas == nullptr) {
+        continue;
+      }
+      for (const auto& replica : *replicas) {
+        tablet_ids.insert(replica.tablet_id);
       }
     }
     auto tablet_count = tablet_ids.size();

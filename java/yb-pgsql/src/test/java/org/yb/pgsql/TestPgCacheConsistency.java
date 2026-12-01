@@ -15,11 +15,12 @@ package org.yb.pgsql;
 
 import static org.yb.AssertionWrappers.*;
 
+import com.google.common.net.HostAndPort;
+import com.yugabyte.util.PSQLException;
 import org.hamcrest.CoreMatchers;
 import org.junit.Ignore;
 import org.junit.Test;
 import org.junit.runner.RunWith;
-import com.yugabyte.util.PSQLException;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 import org.yb.minicluster.MiniYBCluster;
@@ -47,12 +48,19 @@ public class TestPgCacheConsistency extends BasePgSQLTest {
   protected Map<String, String> getTServerFlags() {
     Map<String, String> flags = super.getTServerFlags();
     appendToYsqlPgConf(flags, "log_statement=all");
-    // The test suite asserts for DML failing with catalog version mismatch when run
-    // immediately after DDLs, which isn't true with object locking enabled.
-    flags.put("enable_object_locking_for_table_locks", "false");
-    // TODO(29142): Fix the test with txn ddl and reenable.
-    flags.put("ysql_yb_ddl_transaction_block_enabled", "false");
+    // The test suite asserts for DML failing with catalog version mismatch when run immediately
+    // after DDLs, which isn't true with object locking enabled. It also asserts that a CREATE TABLE
+    // inside an aborted transaction block survives, which isn't true with transactional DDL.
+    // Therefore, the suite runs in the legacy DDL mode.
+    toggleDDLMode(flags, /* useLegacy */ true);
     return flags;
+  }
+
+  @Override
+  protected Map<String, String> getMasterFlags() {
+    Map<String, String> flagMap = super.getMasterFlags();
+    toggleDDLMode(flagMap, /* useLegacy */ true);
+    return flagMap;
   }
 
   @Test
@@ -135,12 +143,23 @@ public class TestPgCacheConsistency extends BasePgSQLTest {
         statement2.execute("INSERT INTO cache_test2(a,b) VALUES (true, 11)");
         expectedRows.add(new Row(true, 11));
       } catch (PSQLException psqle) {
-        // Any failure should be due to a catalog version mismatch.
+        // Any failure should be due to a stale catalog cache that hasn't learned about column b.
         assertThat(
             psqle.getMessage(),
-            CoreMatchers.containsString("Catalog Version Mismatch")
+            CoreMatchers.anyOf(
+                CoreMatchers.containsString(
+                  "column \"b\" of relation \"cache_test2\" does not exist"),
+                CoreMatchers.containsString("schema version mismatch")
+            )
         );
       }
+
+      // A failed attempt only refreshes the catcache of the physical backend that served it.
+      // With ConnMgr the next statement of this logical connection can run on a different,
+      // still stale backend of the same node, and a DDL commit only waits for its own node's
+      // shared memory catalog version. So let the heartbeat deliver the new version to
+      // connection 2's node, which makes every backend there refresh before it parses.
+      waitForTServerHeartbeatIfConnMgrEnabled();
 
       // Second attempt should always succeed.
       statement2.execute("INSERT INTO cache_test2(a,b) VALUES (false, 12)");
@@ -276,48 +295,78 @@ public class TestPgCacheConsistency extends BasePgSQLTest {
       // Force a cache refresh on connection 2.
       statement2.execute("SELECT * FROM test_table");
 
+      // Disable heartbeats so that catalog version updates from each ALTER on
+      // connection 1 are not propagated to connection 2's tserver during the
+      // loop. Without this, the prologue check in
+      // YBCheckSharedCatalogCacheVersion may refresh connection 2's catcache
+      // before the SELECT runs, hiding the expected "Catalog Version
+      // Mismatch" error. The race window is widened under TSAN where ALTER
+      // runtimes span multiple heartbeat intervals. This applies to the
+      // ConnMgr path as well: a DDL commit only waits for its own node's
+      // shared memory catalog version, so connection 2's node learns about
+      // each ALTER through the heartbeat, the same as without ConnMgr.
+      final boolean disableHeartbeats = true;
+
       final int attempts = 5;
-      List<Throwable> errors = IntStream.range(0, attempts)
-          .boxed()
-          .map((i) -> captureThrow(() -> {
-            // Add some artificial delay to space out attempts.
-            Thread.sleep(MiniYBCluster.TSERVER_HEARTBEAT_INTERVAL_MS / attempts);
+      final List<Throwable> errors;
+      try {
+        if (disableHeartbeats) {
+          for (HostAndPort hp : miniCluster.getTabletServers().keySet()) {
+            // Each SELECT waits 60 s for the catalog version, so the loop outlasts the
+            // TServers' xCluster-guarded lease, which only heartbeats renew; without the lease,
+            // the later ALTERs would be refused.  This test is not about that.
+            assertTrue(miniCluster.getClient().setFlag(
+                hp, "enforce_xcluster_guarded_lease", "false", true));
+            assertTrue(miniCluster.getClient().setFlag(
+                hp, "TEST_tserver_disable_heartbeat", "true", true));
+          }
+        }
 
-            // Add new row from connection 1.
-            statement1.execute("ALTER TABLE test_table ADD COLUMN x" + i + " int");
+        errors = IntStream.range(0, attempts)
+            .boxed()
+            .map((i) -> captureThrow(() -> {
+              // Add some artificial delay to space out attempts.
+              Thread.sleep(MiniYBCluster.TSERVER_HEARTBEAT_INTERVAL_MS / attempts);
 
-            // Immediately try selecting row from connection 2.
-            statement2.execute("SELECT x" + i + " FROM test_table");
-          }))
-          .filter(Optional::isPresent)
-          .map(Optional::get)
-          .collect(Collectors.toList());
+              // Add new row from connection 1.
+              statement1.execute("ALTER TABLE test_table ADD COLUMN x" + i + " int");
 
-      if (isTestRunningWithConnectionManager()) {
-        // Due to DDL sleeps with Connection Manager, all select statements
-        // should succeed.
-        assertEquals("No failures are expected with Connection Manager enabled",
-         errors.size(),
-         0);
-      } else {
-        // At least half the select statements should fail.
-        assertGreaterThanOrEqualTo(
-            String.format(
-                "Expected at least %d failures out of %d attempts, got %d",
-                attempts / 2,
-                attempts,
-                errors.size()
-              ),
-            errors.size(),
-            attempts / 2
-          );
+              // Immediately try selecting row from connection 2.
+              statement2.execute("SELECT x" + i + " FROM test_table");
+            }))
+            .filter(Optional::isPresent)
+            .map(Optional::get)
+            .collect(Collectors.toList());
+      } finally {
+        if (disableHeartbeats) {
+          for (HostAndPort hp : miniCluster.getTabletServers().keySet()) {
+            assertTrue(miniCluster.getClient().setFlag(
+                hp, "TEST_tserver_disable_heartbeat", "false", true));
+          }
+        }
       }
 
-      // All errors should be catalog version mismatches.
+      // Expect at least one of the select statements to fail (the transparent retry can mask
+      // most of them, but the very first attempt typically races the heartbeat).
+      assertGreaterThanOrEqualTo(
+          String.format(
+              "Expected at least 1 failure out of %d attempts, got %d",
+              attempts,
+              errors.size()
+            ),
+          errors.size(),
+          1
+        );
+
+      // All errors should be due to a stale catalog cache (either the new column is not yet
+      // visible in pg's parser, or docdb returns a schema version mismatch).
       for (Throwable error : errors) {
         assertThat(
             error.getMessage(),
-            CoreMatchers.containsString("Catalog Version Mismatch")
+            CoreMatchers.anyOf(
+                CoreMatchers.containsString("schema version mismatch"),
+                CoreMatchers.containsString("does not exist")
+            )
         );
       }
     }
@@ -358,18 +407,18 @@ public class TestPgCacheConsistency extends BasePgSQLTest {
       waitForTServerHeartbeat();
 
       statement2.execute("BEGIN");
-      // Perform a DDL operation, which cannot (as of 07/01/2019) be rolled back.
+      // CREATE TABLE runs in an autonomous transaction and cannot be rolled back.
       statement2.execute("CREATE TABLE other_table(id int)");
 
       statement2.execute("SELECT * FROM test_table");
 
-      // Modify table from connection 2.
+      // Modify table from connection 1.
       statement1.execute("ALTER TABLE test_table ADD COLUMN c int");
 
       waitForTServerHeartbeat();
 
-      // Select should fail because the alter modified the table (catalog version mismatch).
-      runInvalidQuery(statement2,"SELECT * FROM test_table", "Catalog Version Mismatch");
+      // Select should fail because the alter modified the table (schema version mismatch).
+      runInvalidQuery(statement2,"SELECT * FROM test_table", "schema version mismatch");
 
       // COMMIT will succeed as a command but will rollback the transaction due to the error above.
       statement2.execute("COMMIT");
@@ -572,6 +621,11 @@ public class TestPgCacheConsistency extends BasePgSQLTest {
 
   @Test
   public void testPgInheritsCacheConsistency() throws Exception {
+    // Force a single backend so stmt2's transaction reuses the backend that cached
+    // prt, matching the snapshot assumptions below. Under Connection Manager the
+    // default warmup spreads queries across backends, so the transaction could pin
+    // its snapshot on a backend that loads prt after the concurrent CREATE.
+    setConnMgrWarmupModeAndRestartCluster(ConnectionManagerWarmupMode.NONE);
     try (Connection connection1 = getConnectionBuilder().withTServer(0).connect();
          Connection connection2 = getConnectionBuilder().withTServer(1).connect();
          Statement stmt1 = connection1.createStatement();
@@ -785,8 +839,25 @@ public class TestPgCacheConsistency extends BasePgSQLTest {
         final int endPartition = 10 * (part_idx + 1);
 
         stmt1.execute("BEGIN");
-        stmt1.executeUpdate(String.format("INSERT INTO prt(a,b) VALUES (%d, 'abc')",
-                                          startPartition + 1));
+        // The previous iteration's DDL ran on connection 2's node and bumped the DocDB schema
+        // version of prt_default. Until its catalog version reaches this node, the insert is
+        // rejected with a retryable stale schema version error instead of reaching the commit.
+        for (int attempt = 0; ; ++attempt) {
+          try {
+            stmt1.executeUpdate(String.format("INSERT INTO prt(a,b) VALUES (%d, 'abc')",
+                                              startPartition + 1));
+            break;
+          } catch (PSQLException e) {
+            if (attempt == 30 || !e.getMessage().contains("schema version mismatch")) {
+              throw e;
+            }
+            LOG.info(String.format("Iteration %d: retrying insert after attempt %d: %s",
+                                   part_idx, attempt, e.getMessage()));
+            stmt1.execute("ROLLBACK");
+            Thread.sleep(100);
+            stmt1.execute("BEGIN");
+          }
+        }
 
         // Alternatively test creating a new partition and attaching a new partition.
         if (part_idx % 2 == 0) {
@@ -818,9 +889,10 @@ public class TestPgCacheConsistency extends BasePgSQLTest {
     }
   }
 
-  // Check that an error message contains all the relevant error information with the Catalog
-  // Version Mismatch message appended.
+  // Check that when a query fails due to a stale catalog cache, the original error information
+  // (including the hint) is preserved.
   @Test
+  @BypassConnMgr(reason = "Disabling heartbeats causes Connection Manager DDL sleeps to hang")
   public void testCatalogVersionLogging() throws Exception {
     try (Connection connection1 = getConnectionBuilder().withTServer(0).connect();
          Connection connection2 = getConnectionBuilder().withTServer(1).connect();
@@ -834,26 +906,24 @@ public class TestPgCacheConsistency extends BasePgSQLTest {
       // Force a cache refresh on connection 2.
       statement2.execute("SELECT * FROM test_table");
 
+      // Disable heartbeats so the catalog version bump from the ALTER
+      // cannot propagate to tserver 1 before the SELECT x1.
+      for (HostAndPort hostAndPort : miniCluster.getTabletServers().keySet()) {
+        assertTrue(miniCluster.getClient().setFlag(
+            hostAndPort, "TEST_tserver_disable_heartbeat", "true", true));
+      }
+
       statement1.execute("ALTER TABLE test_table ADD COLUMN x1 int");
 
+      // Connection 2's tserver still has stale catalog; SELECT x1 must fail.
+      String query = "SELECT x1 FROM test_table";
       try {
-        // Immediately try selecting row from connection 2.
-        String query = "SELECT x1 FROM test_table";
         statement2.execute(query);
-
-        // Connection Manager enabled runs will not fail due to DDL sleeps.
-        if (!isTestRunningWithConnectionManager()) {
-          fail(String.format("Statement did not fail: %s", query));
-        }
+        fail(String.format("Statement did not fail: %s", query));
       } catch (SQLException error) {
-        if (isTestRunningWithConnectionManager()) {
-          fail("Connection Manager enabled run should not have failed");
-        }
         LOG.info(error.getMessage());
-        assertThat(
-          error.getMessage(),
-          CoreMatchers.containsString("Catalog Version Mismatch")
-        );
+        // The original hint must be preserved (we used to also append a "Catalog Version
+        // Mismatch" context; this assertion guards against regressing to a "(null)" hint).
         assertThat(
           error.getMessage(),
           CoreMatchers.containsString("Hint: Perhaps you meant to reference the column " +

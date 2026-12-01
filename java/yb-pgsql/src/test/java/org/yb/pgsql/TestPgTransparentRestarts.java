@@ -40,8 +40,10 @@ import org.junit.runner.RunWith;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 import static org.yb.util.BuildTypeUtil.getTimeoutMultiplier;
+import static org.yb.util.BuildTypeUtil.nonTsanVsTsan;
 
 import org.yb.client.YBClient;
+import org.yb.minicluster.MiniYBClusterBuilder;
 import org.yb.util.CatchingThread;
 import org.yb.util.RandomUtil;
 import org.yb.util.ThreadUtil;
@@ -128,9 +130,31 @@ public class TestPgTransparentRestarts extends BasePgSQLTest {
     flags.put("ysql_output_buffer_size", String.valueOf(PG_OUTPUT_BUFFER_SIZE_BYTES));
     flags.put("yb_enable_read_committed_isolation", "true");
     flags.put("wait_queue_poll_interval_ms", "5");
-    flags.put("enable_object_locking_for_table_locks", "true");
-    flags.put("ysql_yb_ddl_transaction_block_enabled", "true");
+    // Exaggerate the clock skew to make read restarts more likely.
+    flags.put("max_clock_skew_usec", "2000000");
+    // Scan tablets sequentially (see the NUM_TABLETS comment). With parallel reads a tablet that
+    // requires a query restart tends to respond first, before any rows are emitted, so the restart
+    // is resolved transparently and never surfaces as an error. Tests that expect restart errors
+    // then flakily observe zero of them. Reading one tablet at a time makes surfacing depend only
+    // on the first scanned tablet not being a recently-written one, which is far more reliable.
+    flags.put("ysql_select_parallelism", "1");
+    // Under loaded TSAN hosts, CREATE DATABASE copying the template catalog can exceed 180s.
+    flags.put("ysql_ddl_rpc_timeout_sec", String.valueOf(nonTsanVsTsan(180, 600)));
     return flags;
+  }
+
+  @Override
+  protected Map<String, String> getMasterFlags() {
+    Map<String, String> flags = super.getMasterFlags();
+    flags.put("max_clock_skew_usec", "2000000");
+    return flags;
+  }
+
+  @Override
+  protected void customizeMiniClusterBuilder(MiniYBClusterBuilder builder) {
+    super.customizeMiniClusterBuilder(builder);
+    // Under TSAN, restoring the initdb snapshot on the new master leader can take over 80s.
+    builder.defaultAdminOperationTimeoutMs(nonTsanVsTsan(90000, 300000));
   }
 
   @Before
@@ -593,6 +617,233 @@ public class TestPgTransparentRestarts extends BasePgSQLTest {
     ).runTest();
   }
 
+  private static final String COUNT_PROC_DDL =
+      "CREATE PROCEDURE test_rr_count_proc() LANGUAGE plpgsql AS $$" +
+      "  DECLARE cnt bigint;" +
+      "  BEGIN SELECT count(*) INTO cnt FROM test_rr; END;" +
+      "$$";
+
+  private static final String COUNT_DO_BLOCK =
+      "DO $$ DECLARE cnt bigint; BEGIN SELECT count(*) INTO cnt FROM test_rr; END $$";
+
+  // A procedure whose body runs a non-DML statement (LOCK TABLE, which is not in the retriable
+  // set) before reading test_rr. The query layer must not retry the CALL unless LOCK TABLE is
+  // added to yb_extra_commands_to_retry_in_proc. ACCESS SHARE does not conflict with the
+  // concurrent inserts.
+  private static final String NONRETRIABLE_PROC_DDL =
+      "CREATE PROCEDURE test_rr_count_proc_non_retriable() LANGUAGE plpgsql AS $$" +
+      "  DECLARE cnt bigint;" +
+      "  BEGIN" +
+      "    LOCK TABLE test_rr IN ACCESS SHARE MODE;" +
+      "    SELECT count(*) INTO cnt FROM test_rr;" +
+      "  END;" +
+      "$$";
+
+  /**
+   * Read restarts hit inside a procedure invoked via CALL are retried transparently under
+   * READ COMMITTED. The procedure body only reads, so it is safe to re-execute.
+   */
+  @Test
+  public void callProcReadRestartReadCommitted() throws Exception {
+    try (Statement stmt = connection.createStatement()) {
+      stmt.execute(COUNT_PROC_DDL);
+    }
+    new ConcurrentProcRetryTester(getConnectionBuilder(), "CALL test_rr_count_proc()",
+        IsolationLevel.READ_COMMITTED).runTest();
+  }
+
+  /**
+   * Same as callProcReadRestartReadCommitted but for an anonymous DO block.
+   */
+  @Test
+  public void doBlockReadRestartReadCommitted() throws Exception {
+    new ConcurrentProcRetryTester(getConnectionBuilder(), COUNT_DO_BLOCK,
+        IsolationLevel.READ_COMMITTED).runTest();
+  }
+
+  /**
+   * A procedure whose body ran a statement that is not safe to re-execute (here a DDL) is not
+   * re-executed, so the read restart is not retried and surfaces to the client.
+   */
+  @Test
+  public void nonRetriableProcReadRestartNotRetried() throws Exception {
+    try (Statement stmt = connection.createStatement()) {
+      stmt.execute(NONRETRIABLE_PROC_DDL);
+    }
+    new ConcurrentProcRetryTester(getConnectionBuilder(),
+        "CALL test_rr_count_proc_non_retriable()",
+        IsolationLevel.READ_COMMITTED, false /* expectRetried */, null /* sessionSetupSql */)
+        .runTest();
+  }
+
+  /**
+   * The proc-retriability gate tracks runtime-accumulated state, not the static body. When the
+   * DML faces the read restart before the non-retriable statement has been executed, the flag is
+   * still clean and the retry is allowed. (Same NONRETRIABLE proc reordered to put the SELECT
+   * first.)
+   */
+  @Test
+  public void dmlThenLockReadRestartRetried() throws Exception {
+    try (Statement stmt = connection.createStatement()) {
+      stmt.execute(
+          "CREATE PROCEDURE test_rr_count_proc_dml_then_lock() LANGUAGE plpgsql AS $$" +
+          "  DECLARE cnt bigint;" +
+          "  BEGIN" +
+          "    SELECT count(*) INTO cnt FROM test_rr;" +
+          "    LOCK TABLE test_rr IN ACCESS SHARE MODE;" +
+          "  END;" +
+          "$$");
+    }
+    new ConcurrentProcRetryTester(getConnectionBuilder(),
+        "CALL test_rr_count_proc_dml_then_lock()",
+        IsolationLevel.READ_COMMITTED).runTest();
+  }
+
+  /**
+   * Listing the offending command tag in yb_extra_commands_to_retry_in_proc moves it into the
+   * retriable set for proc bodies, so read restarts are once again handled transparently.
+   */
+  @Test
+  public void forceProcRetryRetriesNonRetriableProc() throws Exception {
+    try (Statement stmt = connection.createStatement()) {
+      stmt.execute(NONRETRIABLE_PROC_DDL);
+    }
+    new ConcurrentProcRetryTester(getConnectionBuilder(),
+        "CALL test_rr_count_proc_non_retriable()",
+        IsolationLevel.READ_COMMITTED, true /* expectRetried */,
+        "SET yb_extra_commands_to_retry_in_proc = 'LOCK TABLE'").runTest();
+  }
+
+  /**
+   * The non-retriable statement is isolated in a nested proc, and the outer proc's read-restart-
+   * prone DML runs after it. Confirms the proc-retriability flag set inside the nested SPI
+   * connection survives back into the outer body, so the outer's SELECT is not retried.
+   */
+  @Test
+  public void dmlAfterNestedLockReadRestartNotRetried() throws Exception {
+    try (Statement stmt = connection.createStatement()) {
+      stmt.execute(
+          "CREATE PROCEDURE test_rr_inner_lock_only() LANGUAGE plpgsql AS $$" +
+          "  BEGIN LOCK TABLE test_rr IN ACCESS SHARE MODE; END;" +
+          "$$");
+      stmt.execute(
+          "CREATE PROCEDURE test_rr_outer_lock_then_dml() LANGUAGE plpgsql AS $$" +
+          "  DECLARE cnt bigint;" +
+          "  BEGIN" +
+          "    CALL test_rr_inner_lock_only();" +
+          "    SELECT count(*) INTO cnt FROM test_rr;" +
+          "  END;" +
+          "$$");
+    }
+    new ConcurrentProcRetryTester(getConnectionBuilder(),
+        "CALL test_rr_outer_lock_then_dml()",
+        IsolationLevel.READ_COMMITTED, false /* expectRetried */, null /* sessionSetupSql */)
+        .runTest();
+  }
+
+  /**
+   * An outer proc that calls a non-retriable inner proc inherits its non-retriability: the
+   * proc-retriability flag accumulates across nested SPI connections, so the outer CALL is not
+   * retried.
+   */
+  @Test
+  public void nestedNonRetriableProcReadRestartNotRetried() throws Exception {
+    try (Statement stmt = connection.createStatement()) {
+      stmt.execute(NONRETRIABLE_PROC_DDL);
+      stmt.execute(
+          "CREATE PROCEDURE test_rr_outer_non_retriable() LANGUAGE plpgsql AS $$" +
+          "  BEGIN CALL test_rr_count_proc_non_retriable(); END;" +
+          "$$");
+    }
+    new ConcurrentProcRetryTester(getConnectionBuilder(),
+        "CALL test_rr_outer_non_retriable()",
+        IsolationLevel.READ_COMMITTED, false /* expectRetried */, null /* sessionSetupSql */)
+        .runTest();
+  }
+
+  /**
+   * A procedure whose body issues SQL EXECUTE of a prepared SELECT statement is retriable: the
+   * EXECUTE command tag is resolved to the prepared statement's own tag (SELECT) before checking
+   * retriability.
+   */
+  @Test
+  public void executePreparedStatementInProcReadRestartReadCommitted() throws Exception {
+    try (Statement stmt = connection.createStatement()) {
+      stmt.execute(
+          "CREATE PROCEDURE test_rr_count_proc_execute() LANGUAGE plpgsql AS $$" +
+          "  DECLARE cnt bigint;" +
+          "  BEGIN EXECUTE 'EXECUTE test_rr_count_q' INTO cnt; END;" +
+          "$$");
+    }
+    new ConcurrentProcRetryTester(getConnectionBuilder(),
+        "CALL test_rr_count_proc_execute()",
+        IsolationLevel.READ_COMMITTED, true /* expectRetried */,
+        "PREPARE test_rr_count_q AS SELECT count(*) FROM test_rr").runTest();
+  }
+
+  /**
+   * EXPLAIN is resolved to the command tag of the statement it wraps, so EXPLAIN of a retriable
+   * statement is retried transparently. REPEATABLE READ is used because it has no read-committed
+   * carve-out for non-DML tags, so only the tag resolution can make the retry happen.
+   */
+  @Test
+  public void explainAnalyzeReadRestartRetried() throws Exception {
+    new ConcurrentProcRetryTester(getConnectionBuilder(),
+        "EXPLAIN (ANALYZE, COSTS OFF, TIMING OFF, SUMMARY OFF) SELECT count(*) FROM test_rr",
+        IsolationLevel.REPEATABLE_READ).runTest();
+  }
+
+  /**
+   * EXPLAIN EXECUTE carries two wrappers, both of which have to be peeled off to reach the
+   * prepared statement's own tag.
+   */
+  @Test
+  public void explainAnalyzeExecutePreparedReadRestartRetried() throws Exception {
+    new ConcurrentProcRetryTester(getConnectionBuilder(),
+        "EXPLAIN (ANALYZE, COSTS OFF, TIMING OFF, SUMMARY OFF) EXECUTE test_rr_count_q",
+        IsolationLevel.REPEATABLE_READ, true /* expectRetried */,
+        "PREPARE test_rr_count_q AS SELECT count(*) FROM test_rr").runTest();
+  }
+
+  /**
+   * The proc-retriability flag is per top-level CALL: it is reset on the outermost SPI connect.
+   * So a retriable proc invoked right after a non-retriable one (whose body blocked retries)
+   * still retries transparently. Covers both autocommit and an explicit transaction block.
+   */
+  @Test
+  public void retryTrackerResetAcrossProcsNoTxnBlock() throws Exception {
+    try (Statement stmt = connection.createStatement()) {
+      stmt.execute(COUNT_PROC_DDL);
+      stmt.execute(NONRETRIABLE_PROC_DDL);
+    }
+    new ConcurrentProcRetryTester(getConnectionBuilder(),
+        Arrays.asList("CALL test_rr_count_proc_non_retriable()",
+                      "CALL test_rr_count_proc()"),
+        IsolationLevel.READ_COMMITTED,
+        Arrays.asList(false /* expectRetried for non-retriable */,
+                      true  /* expectRetried for retriable */),
+        Collections.emptyList()).runTest();
+  }
+
+  @Test
+  public void retryTrackerResetAcrossProcsInTxnBlock() throws Exception {
+    try (Statement stmt = connection.createStatement()) {
+      stmt.execute(COUNT_PROC_DDL);
+      stmt.execute(NONRETRIABLE_PROC_DDL);
+    }
+    new ConcurrentProcRetryTester(getConnectionBuilder(),
+        Arrays.asList("BEGIN",
+                      "CALL test_rr_count_proc_non_retriable()",
+                      "CALL test_rr_count_proc()",
+                      "COMMIT"),
+        IsolationLevel.READ_COMMITTED,
+        Arrays.asList(true  /* BEGIN never raises rr */,
+                      false /* expectRetried for non-retriable */,
+                      true  /* expectRetried for retriable */,
+                      true  /* COMMIT never raises rr */),
+        Collections.emptyList()).runTest();
+  }
+
   //
   // Helpers methods
   //
@@ -652,7 +903,11 @@ public class TestPgTransparentRestarts extends BasePgSQLTest {
   }
 
   private static boolean isRetriesExhaustedError(Exception ex) {
-    return ex.getMessage().contains("All transparent retries exhausted");
+    String msg = ex.getMessage();
+    // TODO(#31761): A few retries should always be enough to close out the uncertainty
+    // window. Currently, for parallel execution, retries don't close the uncertainty window
+    // because the read time is never advanced to the restart read time.
+    return msg.contains("yb_max_query_layer_retries") && msg.contains("exhausted");
   }
 
   /** Whether this exception represents expected transaction concurrency related error */
@@ -948,7 +1203,12 @@ public class TestPgTransparentRestarts extends BasePgSQLTest {
         ConnectionBuilder cb,
         String valueToInsert,
         boolean expectRestartErrors) {
-      super(cb, valueToInsert, 50 /* numInserts */);
+      // A surfaced read restart requires an INSERT to commit while a SELECT is in flight, so the
+      // expected number of restarts per isolation level scales with the number of INSERTs, not with
+      // the speed of a single SELECT. Tests that require restarts to happen need a bigger INSERT
+      // budget to keep that expectation comfortably above zero; tests that require no restarts keep
+      // the smaller budget to avoid increasing test time.
+      super(cb, valueToInsert, expectRestartErrors ? 150 : 50 /* numInserts */);
       this.expectRestartErrors = expectRestartErrors;
     }
 
@@ -995,8 +1255,8 @@ public class TestPgTransparentRestarts extends BasePgSQLTest {
 
       List<ThrowingRunnable> runnables = new ArrayList<>();
       //
-      // Singular SELECT statement (equal probability of being either serializable/repeatable read/
-      // /read committed isolation level)
+      // Singular SELECT statement (isolation level rotates over serializable/repeatable read/
+      // read committed, so each level gets the same number of attempts)
       //
       runnables.add(() -> {
         Map<IsolationLevel, Integer> selectsAttempted =
@@ -1040,9 +1300,12 @@ public class TestPgTransparentRestarts extends BasePgSQLTest {
               setReadAfterCommitVisibility + getReadAfterCommitVisibility());
           }
 
-          for (/* No setup */; !isExecutionDone.getAsBoolean(); /* NOOP */) {
+          for (int attempt = 0; !isExecutionDone.getAsBoolean(); ++attempt) {
+            // Rotate over isolation levels rather than picking one at random: a random split gives
+            // one level noticeably fewer attempts than the others often enough that it ends up with
+            // no restart opportunity at all.
             IsolationLevel isolation =
-                RandomUtil.getRandomElement(isolationLevels);
+                isolationLevels.get(attempt % isolationLevels.size());
             Stmt stmt =
                 chooseForIsolation(isolation, serializableStmt, rrStmt, rcStmt);
 
@@ -1314,6 +1577,127 @@ public class TestPgTransparentRestarts extends BasePgSQLTest {
     }
   }
 
+  /**
+   * Runs a statement in a loop at the given isolation level while test_rr is populated
+   * concurrently, so it repeatedly hits read restarts.
+   *
+   * When expectRetried is true, the query layer should retry the body transparently and no
+   * read restart should surface. When it is false, the proc-retriability gate is expected to block
+   * the retry, so read restarts surface to the client. sessionSetupSql, if non-null, is run on
+   * the worker connection before the loop (e.g. to set yb_extra_commands_to_retry_in_proc).
+   */
+  private class ConcurrentProcRetryTester extends ConcurrentInsertQueryTester<Statement> {
+    private final List<String> execSqls;
+    private final IsolationLevel isolation;
+    private final List<Boolean> expectRetriedPerStmt;
+    private final List<String> sessionSetupSqls;
+
+    public ConcurrentProcRetryTester(ConnectionBuilder cb, String execSql,
+                                     IsolationLevel isolation) {
+      this(cb, Collections.singletonList(execSql), isolation,
+           Collections.singletonList(true) /* expectRetriedPerStmt */,
+           Collections.emptyList() /* sessionSetupSqls */);
+    }
+
+    public ConcurrentProcRetryTester(ConnectionBuilder cb, String execSql, IsolationLevel isolation,
+                                     boolean expectRetried, String sessionSetupSql) {
+      this(cb, Collections.singletonList(execSql), isolation,
+           Collections.singletonList(expectRetried),
+           sessionSetupSql == null ? Collections.emptyList()
+                                   : Collections.singletonList(sessionSetupSql));
+    }
+
+    public ConcurrentProcRetryTester(ConnectionBuilder cb, List<String> execSqls,
+                                     IsolationLevel isolation,
+                                     List<Boolean> expectRetriedPerStmt,
+                                     List<String> sessionSetupSqls) {
+      super(cb, getShortString(), 50 /* numInserts */);
+      assertEquals("execSqls and expectRetriedPerStmt must have the same length",
+          execSqls.size(), expectRetriedPerStmt.size());
+      this.execSqls = execSqls;
+      this.isolation = isolation;
+      this.expectRetriedPerStmt = expectRetriedPerStmt;
+      this.sessionSetupSqls = sessionSetupSqls;
+    }
+
+    @Override
+    public List<ThrowingRunnable> getRunnableThreads(
+        ConnectionBuilder cb, BooleanSupplier isExecutionDone) {
+      List<ThrowingRunnable> runnables = new ArrayList<>();
+      runnables.add(() -> {
+        int n = execSqls.size();
+        int[] succeeded = new int[n];
+        int[] restartRequired = new int[n];
+        int[] retriesExhausted = new int[n];
+        int[] abortError = new int[n];
+        int[] conflictError = new int[n];
+
+        try (Connection conn = cb.withIsolationLevel(isolation).connect();
+             Statement stmt = conn.createStatement()) {
+          stmt.execute(LOG_RESTARTS_SQL);
+          for (String setupSql : sessionSetupSqls) {
+            stmt.execute(setupSql);
+          }
+          // Keep going after the inserts finish until every statement has succeeded once: a
+          // non-retriable statement may surface a read restart on each run during a short insert
+          // phase.
+          while (!isExecutionDone.getAsBoolean() ||
+                 Arrays.stream(succeeded).anyMatch(s -> s == 0)) {
+            for (int i = 0; i < n; ++i) {
+              String execSql = execSqls.get(i);
+              try {
+                stmt.execute(execSql);
+                ++succeeded[i];
+              } catch (Exception ex) {
+                if (!isTxnError(ex)) {
+                  fail(execSql + " thread failed: " + ex.getMessage());
+                } else if (isRetriesExhaustedError(ex)) {
+                  ++retriesExhausted[i];
+                } else if (isRestartReadError(ex)) {
+                  ++restartRequired[i];
+                } else if (isAbortError(ex)) {
+                  ++abortError[i];
+                } else if (isConflictError(ex)) {
+                  ++conflictError[i];
+                } else {
+                  fail(execSql + " thread failed: " + ex.getMessage());
+                }
+              }
+            }
+          }
+        } catch (Exception ex) {
+          LOG.error("Connection-wide exception! This shouldn't happen", ex);
+          fail("Connection-wide exception! This shouldn't happen: " + ex.getMessage());
+        }
+
+        for (int i = 0; i < n; ++i) {
+          String execSql = execSqls.get(i);
+          boolean expectRetried = expectRetriedPerStmt.get(i);
+          LOG.info(execSql + " (" + isolation + ", expectRetried=" + expectRetried + "):\n" +
+              " succeeded=" + succeeded[i] + "\n" +
+              " restartRequired=" + restartRequired[i] + "\n" +
+              " retriesExhausted=" + retriesExhausted[i] + "\n" +
+              " abortError=" + abortError[i] + "\n" +
+              " conflictError=" + conflictError[i]);
+
+          assertEquals(execSql + " (" + isolation + "): unexpected conflict errors",
+              0, conflictError[i]);
+          assertGreaterThan(execSql + " (" + isolation + "): expected at least one successful " +
+              "execution", succeeded[i], 0);
+          if (expectRetried) {
+            assertEquals(execSql + " (" + isolation + "): read restarts should be retried " +
+                "transparently, but some surfaced to the client", 0, restartRequired[i]);
+          } else {
+            assertGreaterThan(execSql + " (" + isolation + "): the proc-retriability gate should " +
+                "have blocked retries, so read restarts should have surfaced", restartRequired[i],
+                0);
+          }
+        }
+      });
+      return runnables;
+    }
+  }
+
   /* DmlTester tests read restarts for DML statements. */
   private abstract class DmlTester <Stmt extends AutoCloseable> extends
       ConcurrentInsertQueryTester<Stmt> {
@@ -1484,7 +1868,9 @@ public class TestPgTransparentRestarts extends BasePgSQLTest {
     public ConcurrentInsertParallelSelectTester(
         ConnectionBuilder cb,
         String queryString) {
-      super(cb, getLongString(), 50);
+      // Under TSAN each INSERT waits ~20s behind slow parallel SERIALIZABLE SELECTs, so 50 INSERTs
+      // overrun INSERTS_AWAIT_TIME_SEC.
+      super(cb, getLongString(), nonTsanVsTsan(50, 20));
       this.queryString = queryString;
     }
 

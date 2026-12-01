@@ -20,6 +20,8 @@ type: docs
 
 You can upgrade the YugabyteDB release that is powering a universe to get new features and fixes included in the release.
 
+For production universes, validate the upgrade on a [staging universe](../../create-deployments/create-universes-overview/#staging-universe) first.
+
 {{< note title="Upgrading YugabyteDB on deprecated operating systems" >}}
 
 If your universe is running on a [deprecated OS](../../../reference/configuration/operating-systems/), you will need to update your OS before you can upgrade to the next major YugabyteDB release. Refer to [Patch and upgrade the Linux operating system](../upgrade-nodes/).
@@ -27,10 +29,11 @@ If your universe is running on a [deprecated OS](../../../reference/configuratio
 {{< /note >}}
 
 {{< note title="Upgrading universes in xCluster deployments" >}}
-When upgrading universes in [xCluster Replication](../../manage-deployments/xcluster-replication/xcluster-replication-setup/#upgrading-the-database-version) or [xCluster Disaster Recovery](../../back-up-restore-universes/disaster-recovery/#upgrading-universes-in-dr):
+When upgrading universes in [xCluster Replication](../../create-deployments/xcluster-replication/xcluster-replication-setup/#upgrading-the-database-version) or [xCluster Disaster Recovery](../../back-up-restore-universes/disaster-recovery/#upgrading-universes-in-dr):
 
 - Use the same version of YugabyteDB on both the source/DR primary and target/DR replica.
 - Upgrade and finalize the target/DR replica before upgrading and finalizing the source/DR primary.
+- For some xCluster setups, before upgrading, you should run a verification script to check if the universe is affected by TA-31533. For more information, refer to {{<ta 31533>}}.
 {{< /note >}}
 
 {{< warning title="YSQL major version upgrades" >}}

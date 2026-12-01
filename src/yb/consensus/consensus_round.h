@@ -35,6 +35,9 @@ class ConsensusRoundCallback {
   // Should initialize appropriate replicate message.
   virtual Status AddedToLeader(const OpId& op_id, const OpId& committed_op_id) = 0;
 
+  // Invoked once the round has been accepted into the leader's consensus queue.
+  virtual void SubmittedToLeaderQueue() {}
+
   // Invoked when appropriate operation replication finished.
   virtual void ReplicationFinished(
       const Status& status, int64_t leader_term, OpIds* applied_op_ids) = 0;
@@ -59,6 +62,14 @@ class ConsensusRound : public RefCountedThreadSafe<ConsensusRound> {
     return replicate_msg_;
   }
 
+  bool replication_deferrable() const {
+    return replication_deferrable_;
+  }
+
+  void set_replication_deferrable(bool value) {
+    replication_deferrable_ = value;
+  }
+
   // Returns the id of the (replicate) operation this context
   // refers to. This is only set _after_ Consensus::Replicate(context).
   OpId id() const;
@@ -74,6 +85,8 @@ class ConsensusRound : public RefCountedThreadSafe<ConsensusRound> {
   }
 
   Status NotifyAddedToLeader(const OpId& op_id, const OpId& committed_op_id);
+
+  void NotifySubmittedToLeaderQueue();
 
   // If a continuation was set, notifies it that the round has been replicated.
   void NotifyReplicationFinished(
@@ -118,6 +131,8 @@ class ConsensusRound : public RefCountedThreadSafe<ConsensusRound> {
   //
   // Set to -1 if no term has been bound.
   int64_t bound_term_ = OpId::kUnknownTerm;
+
+  bool replication_deferrable_ = false;
 
   ConsensusRoundCallback* callback_ = nullptr;
   std::unique_ptr<ConsensusRoundCallback> callback_holder_;

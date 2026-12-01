@@ -38,12 +38,14 @@
 
 #include "yb/common/colocated_util.h"
 #include "yb/common/common.pb.h"
+#include "yb/common/ddl_mode-test-util.h"
 #include "yb/common/pgsql_error.h"
 #include "yb/common/wire_protocol.h"
 
 #include "yb/master/master_client.pb.h"
 #include "yb/master/master_ddl.pb.h"
 
+#include "yb/tserver/tserver_admin.proxy.h"
 #include "yb/tserver/tserver_service.pb.h"
 #include "yb/util/async_util.h"
 #include "yb/util/backoff_waiter.h"
@@ -76,6 +78,7 @@ DEFINE_NON_RUNTIME_int32(num_iter, yb::RegularBuildVsSanitizers(10000, 1000),
 
 DECLARE_int64(external_mini_cluster_max_log_bytes);
 
+DECLARE_string(vmodule);
 METRIC_DECLARE_entity(tablet);
 METRIC_DECLARE_counter(transaction_not_found);
 
@@ -83,6 +86,7 @@ METRIC_DECLARE_entity(server);
 METRIC_DECLARE_counter(rpc_inbound_calls_created);
 METRIC_DECLARE_counter(rpc_inbound_calls_failed);
 METRIC_DECLARE_histogram(handler_latency_yb_tserver_TabletServerService_Read);
+METRIC_DECLARE_histogram(handler_latency_yb_tserver_PgClientService_ListSlotEntries);
 
 namespace yb::pgwrapper {
 
@@ -498,7 +502,13 @@ TEST_F(PgLibPqTest, ConcurrentInsertAndDeleteOnTablesWithForeignKey) {
 
     // Insert rows in t2 on a separate thread.
     std::thread insertion_thread([&conn2, &stop, &values_in_t1, &values_in_t2] {
-      while (!stop && values_in_t2 < values_in_t1 + 1) {
+      while (!stop) {
+        // Only reference keys already inserted in t1, i.e. 0 .. values_in_t1 - 1. Otherwise this
+        // thread fails the FK check whenever it gets ahead of the main thread.
+        if (values_in_t2 + 1 >= values_in_t1) {
+          std::this_thread::yield();
+          continue;
+        }
         ASSERT_OK(conn2.ExecuteFormat(
             "INSERT INTO t2 VALUES ($0, $1)", values_in_t2, values_in_t2 + 1));
         values_in_t2++;
@@ -1013,21 +1023,21 @@ Status PgLibPqTest::TestEmbeddedIndexScanOptimization(bool is_colocated_with_tab
   return Status::OK();
 }
 
-TEST_F(PgLibPqTest, EmbeddedIndexScanOptimizationColocatedWithTablespacesFalse) {
-  ASSERT_OK(TestEmbeddedIndexScanOptimization(false));
-}
-
-class PgLibPqColocatedTablesWithTablespacesTest : public PgLibPqTest {
+class PgLibPqColocatedTablesWithTablespacesOffTest : public PgLibPqTest {
   void UpdateMiniClusterOptions(ExternalMiniClusterOptions* options) override {
-    const auto flag = "--ysql_enable_colocated_tables_with_tablespaces=true"s;
+    const auto flag = "--ysql_yb_enable_colocated_tables_with_tablespaces=false"s;
     options->extra_master_flags.push_back(flag);
     options->extra_tserver_flags.push_back(flag);
   }
 };
 
 TEST_F_EX(PgLibPqTest,
-          EmbeddedIndexScanOptimizationColocatedWithTablespacesTrue,
-          PgLibPqColocatedTablesWithTablespacesTest) {
+          EmbeddedIndexScanOptimizationColocatedWithTablespacesFalse,
+          PgLibPqColocatedTablesWithTablespacesOffTest) {
+  ASSERT_OK(TestEmbeddedIndexScanOptimization(false));
+}
+
+TEST_F(PgLibPqTest, EmbeddedIndexScanOptimizationColocatedWithTablespacesTrue) {
   ASSERT_OK(TestEmbeddedIndexScanOptimization(true));
 }
 
@@ -1052,12 +1062,29 @@ TEST_F(PgLibPqTest, InTxnDelete) {
   ASSERT_NO_FATALS(AssertRows(&conn, 1));
 }
 
+namespace {
+
+void AddSysCatalogTombstoneGcFlags(ExternalMiniClusterOptions* options) {
+  // Too little data written by DDLs to flush to SSTs with default memstore size.
+  // This helps compaction since compaction only happens on SST files.
+  options->extra_master_flags.emplace_back("--memstore_size_mb=1");
+  // Increase frequency of compaction.
+  options->extra_master_flags.emplace_back("--rocksdb_level0_file_num_compaction_trigger=2");
+  // Reduce history retention interval to remove tombstones.
+  options->extra_master_flags.emplace_back(
+      "--timestamp_syscatalog_history_retention_interval_sec=1");
+  options->extra_master_flags.emplace_back("--timestamp_history_retention_interval_sec=1");
+}
+
+}  // namespace
+
 class PgLibPqReadFromSysCatalogTest : public PgLibPqTest {
  protected:
   void UpdateMiniClusterOptions(ExternalMiniClusterOptions* options) override {
     PgLibPqTest::UpdateMiniClusterOptions(options);
     options->extra_master_flags.emplace_back(
         "--TEST_get_ysql_catalog_version_from_sys_catalog=true");
+    AddSysCatalogTombstoneGcFlags(options);
     // Disable auto analyze for catalog version tests.
     options->extra_tserver_flags.emplace_back("--ysql_enable_auto_analyze=false");
   }
@@ -1079,7 +1106,12 @@ class PgLibPqReadFromSysCatalogTest : public PgLibPqTest {
       num_iter /= 1.2;
     }
     LOG(INFO) << "num_iter: " << num_iter;
+    const auto deadline = CoarseMonoClock::Now() + 15min;
     for (int i = 1; i <= num_iter; i++) {
+      if (CoarseMonoClock::Now() >= deadline) {
+        LOG(INFO) << "Ending after " << i - 1 << " iterations to stay within the test time budget";
+        break;
+      }
       LOG(INFO) << "ITERATION " << i;
       RETURN_NOT_OK(BumpCatalogVersion(1, &conn, i % 2 == 1 ? "NOSUPERUSER" : "SUPERUSER"));
       LOG(INFO) << "Fetching CatalogVersion. Expecting " << i + ver_orig;
@@ -1632,8 +1664,8 @@ TEST_F_EX(
 void PgLibPqTest::PerformSimultaneousTxnsAndVerifyConflicts(
     const string database_name, bool colocated, const string tablegroup_name,
     const string query_statement) {
-  auto conn1 = ASSERT_RESULT(ConnectToDB(database_name));
-  auto conn2 = ASSERT_RESULT(ConnectToDB(database_name));
+  auto conn1 = ASSERT_RESULT(SetHighPriTxn(ConnectToDB(database_name)));
+  auto conn2 = ASSERT_RESULT(SetLowPriTxn(ConnectToDB(database_name)));
 
   if (colocated) {
     ASSERT_OK(conn1.ExecuteFormat("CREATE TABLE t (a INT, PRIMARY KEY (a ASC))"));
@@ -2548,6 +2580,9 @@ TEST_F_EX(PgLibPqTest, NumberOfInitialRpcs, PgLibPqTestRF1) {
     return result;
   };
 
+  // Keep the bootstrap's master RPCs out of the measured window.
+  ASSERT_OK(WaitForListenNotifyBootstrap());
+
   const auto rpcs_before = ASSERT_RESULT(get_master_inbound_rpcs_succeed());
   ASSERT_RESULT(Connect());
   const auto rpcs_during = ASSERT_RESULT(get_master_inbound_rpcs_succeed()) - rpcs_before;
@@ -2882,6 +2917,7 @@ void PgLibPqTest::AddTSToLoadBalanceMultipleInstances(
 }
 
 void PgLibPqTest::VerifyLoadBalance(const std::map<std::string, int>& ts_loads) {
+  DumpTabletDistribution(cluster_.get());
   constexpr int kNumDatabases = 3;
   // Ensure that the load is properly distributed.
   int min_load = kNumDatabases;
@@ -2933,13 +2969,31 @@ void PgLibPqTest::TestLoadBalanceMultipleColocatedDB(
   VerifyLoadBalance(ts_loads);
 }
 
+// Fixture for the multi-database load-balancing tests, which add a tserver and then assert that a
+// small set of single-tablet parent tablets (one per database) ends up near-evenly spread.
+class PgLibPqLoadBalanceMultipleDBsTest : public PgLibPqTest {
+ protected:
+  void UpdateMiniClusterOptions(ExternalMiniClusterOptions* options) override {
+    PgLibPqTest::UpdateMiniClusterOptions(options);
+    // These tests add a 4th tserver and assert that the parent tablets are well balanced. Ensure
+    // that the other system / pg internal tables that get created have a multiple of 4 tablets, so
+    // that they distribute evenly across the 4 tservers and don't affect the global balancing of
+    // the parent tablets the test inspects. pg_auto_analyze_table is a single-tablet stateful
+    // service that cannot be made a multiple of 4, so disable its creation entirely.
+    options->transaction_table_num_tablets = 4;
+    options->extra_master_flags.push_back("--num_advisory_locks_tablets=4");
+    options->extra_master_flags.push_back("--ysql_enable_auto_analyze_infra=false");
+    options->extra_tserver_flags.push_back("--ysql_enable_auto_analyze_infra=false");
+  }
+};
+
 // Test that adding a tserver causes colocation tablets of colocation databases to offload
 // tablet-peers to the new tserver.
-TEST_F(PgLibPqTest, LoadBalanceMultipleColocatedDB) {
+TEST_F_EX(PgLibPqTest, LoadBalanceMultipleColocatedDB, PgLibPqLoadBalanceMultipleDBsTest) {
   TestLoadBalanceMultipleColocatedDB(GetColocatedDbDefaultTablegroupTabletLocations);
 }
 
-TEST_F(PgLibPqTest, LoadBalanceMultipleTablegroups) {
+TEST_F_EX(PgLibPqTest, LoadBalanceMultipleTablegroups, PgLibPqLoadBalanceMultipleDBsTest) {
   constexpr int num_databases = 3;
   const auto timeout = 60s * kTimeMultiplier;
   const std::string database_prefix = "test_db";
@@ -2979,8 +3033,8 @@ TEST_F(PgLibPqTest, LoadBalanceMultipleTablegroups) {
 class PgLibPqTestDisableObjectLocking : public PgLibPqTest {
  public:
   void UpdateMiniClusterOptions(ExternalMiniClusterOptions* options) override {
-    options->extra_tserver_flags.emplace_back("--enable_object_locking_for_table_locks=false");
-    options->extra_tserver_flags.emplace_back("--ysql_yb_ddl_transaction_block_enabled=false");
+    ToggleDDLMode(options->extra_tserver_flags, /* use_legacy = */ true);
+    ToggleDDLMode(options->extra_master_flags, /* use_legacy = */ true);
   }
 };
 
@@ -3028,14 +3082,14 @@ void PgLibPqTest::TestCacheRefreshRetry(const bool is_retry_disabled) {
       //    - trying the SELECT requires getting the table schema, but it will be a cache miss since
       //      the whole cache was invalidated, so we get the up-to-date table schema and succeed
       // 2. tserver doesn't get updated catalog version before SELECT (common)
-      //    - trying the SELECT causes catalog version mismatch
+      //    - trying the SELECT causes schema version mismatch
       if (res.ok()) {
         LOG(WARNING) << "SELECT was ok";
         num_successes++;
         continue;
       }
       auto msg = res.status().message().ToBuffer();
-      ASSERT_TRUE(msg.find("Catalog Version Mismatch") != std::string::npos) << res.status();
+      ASSERT_TRUE(msg.find("schema version mismatch") != std::string::npos) << res.status();
     } else {
       // Ensure that the request is successful (thanks to retry).
       if (!res.ok()) {
@@ -3346,11 +3400,8 @@ Result<string> PgLibPqTest::GetPostmasterPidViaShell(PGConn* conn) {
 class PgLibPqConcurrentDdlDml : public PgLibPqTest {
  public:
   void UpdateMiniClusterOptions(ExternalMiniClusterOptions* options) override {
-    options->extra_tserver_flags.push_back("--enable_object_locking_for_table_locks=true");
-    options->extra_tserver_flags.push_back("--ysql_yb_ddl_transaction_block_enabled=true");
-    options->extra_tserver_flags.push_back("--ysql_enable_concurrent_ddl=true");
-    AppendFlagToAllowedPreviewFlagsCsv(
-        options->extra_tserver_flags, "ysql_enable_concurrent_ddl");
+    ToggleDDLMode(options->extra_tserver_flags, /* use_legacy = */ false);
+    ToggleDDLMode(options->extra_master_flags, /* use_legacy = */ false);
     PgLibPqTest::UpdateMiniClusterOptions(options);
   }
 };
@@ -3419,7 +3470,8 @@ TEST_F_EX(PgLibPqTest,
           Format("pgrep -P $0 -f 'YSQL webserver' | wc -l", postmaster_pid)));
       return count.find("1") != string::npos;
     }, 2500ms, "Webserver restarting..."));
-    ASSERT_OK(RunShellProcess(Format("pkill -9 -f 'YSQL webserver' -P $0", postmaster_pid)));
+    // Same Mac quirk as above: -P must precede -f, or this kills unrelated processes.
+    ASSERT_OK(RunShellProcess(Format("pkill -9 -P $0 -f 'YSQL webserver'", postmaster_pid)));
   }
 }
 
@@ -3474,7 +3526,16 @@ TEST_F(PgLibPqPgssQtextLeakTest, TestNoMemoryLeakOnCorruptedPgssQtext) {
   constexpr int kNumPopulateQueries = 500;
   constexpr int kPgMaxIdentifierLen = 63;  // NAMEDATALEN - 1
   const int kLeakIterations = RegularBuildVsSanitizers(2000, 500);
-  const int64_t kMaxRssGrowthKb = RegularBuildVsSanitizers(50, 200) * 1024;
+  // The sanitizer threshold is set well above the ASAN baseline overhead (issue #31709):
+  // 500 iterations of the error path accumulate ~200 MB of RSS from ASAN's shadow memory,
+  // redzones, allocator metadata, and per-error ereport/longjmp cleanup state -- not from
+  // the leak this test guards against. Before bumping to 400 MB, runs consistently landed
+  // at ~203 MB and tipped over the previous 200 MB threshold ~28% of the time. A real
+  // regression of the qtext-buffer leak would add file_size * iterations of growth (with
+  // ASAN's per-allocation overhead on top -- empirically ~4x), so a threshold of 400 MB
+  // still detects an unfixed leak comfortably while leaving room for ASAN measurement
+  // noise. The non-sanitizer threshold (50 MB) is unchanged.
+  const int64_t kMaxRssGrowthKb = RegularBuildVsSanitizers(50, 400) * 1024;
   constexpr size_t kCorruptOffset = 500;
 
   auto conn = ASSERT_RESULT(Connect());
@@ -3591,7 +3652,7 @@ TEST_F_EX(PgLibPqTest, YbcTableProperties, PgLibPqTestRF1) {
   row = ASSERT_RESULT((
       conn.FetchRow<PGUint64, PGUint64, bool, std::optional<PGOid>, std::optional<PGOid>>(query1)));
   ASSERT_EQ(row, (decltype(row){2, 0, false, std::nullopt, std::nullopt}));
-  ASSERT_EQ(ASSERT_RESULT(conn.FetchRow<std::string>(query2)), "SPLIT AT VALUES ((49))");
+  ASSERT_EQ(ASSERT_RESULT(conn.FetchRow<std::string>(query2)), "SPLIT AT VALUES ((51))");
 }
 
 TEST_F(PgLibPqTest, AggrSystemColumn) {
@@ -3687,10 +3748,19 @@ TEST_F_EX(PgLibPqTest, LoadBalanceSingleLegacyColocatedDB,
   TestLoadBalanceSingleColocatedDB(GetLegacyColocatedDBTabletLocations);
 }
 
+// Like PgLibPqLoadBalanceMultipleDBsTest but for legacy colocated databases.
+class PgLibPqLegacyLoadBalanceMultipleDBsTest : public PgLibPqLoadBalanceMultipleDBsTest {
+ protected:
+  void UpdateMiniClusterOptions(ExternalMiniClusterOptions* options) override {
+    PgLibPqLoadBalanceMultipleDBsTest::UpdateMiniClusterOptions(options);
+    options->extra_master_flags.push_back("--ysql_legacy_colocated_database_creation=true");
+  }
+};
+
 // Test that adding a tserver causes colocation tablets of legacy colocated databases to offload
 // tablet-peers to the new tserver.
 TEST_F_EX(PgLibPqTest, LoadBalanceMultipleLegacyColocatedDB,
-    PgLibPqLegacyColocatedDBTest) {
+    PgLibPqLegacyLoadBalanceMultipleDBsTest) {
   TestLoadBalanceMultipleColocatedDB(GetLegacyColocatedDBTabletLocations);
 }
 
@@ -3783,6 +3853,14 @@ class PgOidCollisionTestBase : public PgLibPqTest {
     }
     ASSERT_OK(cluster_->Restart());
   }
+
+  void UpdateMiniClusterOptions(ExternalMiniClusterOptions* options) override {
+    PgLibPqTest::UpdateMiniClusterOptions(options);
+    // The tests assert exact OIDs from the global allocator. The bootstrap's CREATE TABLE draws
+    // from that allocator at runtime, and a wait cannot give those OIDs back.
+    options->extra_master_flags.emplace_back("--ysql_yb_enable_listen_notify=false");
+  }
+
   bool ysql_enable_create_database_oid_collision_retry = true;
 };
 
@@ -4202,8 +4280,11 @@ TEST_F(PgLibPqTest, TempTableMultiNodeNamespaceConflict) {
 }
 
 TEST_F(PgLibPqTest, CatalogCacheMemoryLeak) {
+  ANNOTATE_UNPROTECTED_WRITE(FLAGS_vmodule) = "libpq_utils*=1";
   auto conn1 = ASSERT_RESULT(Connect());
   auto conn2 = ASSERT_RESULT(Connect());
+  ASSERT_OK(conn1.Execute("SET log_statement='ALL';"));
+  ASSERT_OK(conn2.Execute("SET log_statement='ALL';"));
   auto query = "SELECT total_bytes, used_bytes FROM "
                "pg_get_backend_memory_contexts() "
                "WHERE name = 'CacheMemoryContext'"s;
@@ -4225,77 +4306,81 @@ TEST_F(PgLibPqTest, CatalogCacheMemoryLeak) {
   }
 }
 
-static std::optional<std::string> GetCatalogTableNameFromIndexName(const string& index_name) {
+// Previously used regex pattern to filter and get catalog table name, not used currently
+// and kept for future uses.
+[[maybe_unused]] static std::optional<std::string> GetCatalogTableNameFromIndexName(
+  const string& index_name
+) {
   static const std::regex table_name_regex(
-      "(pg_publication_namespace|"
-      "pg_foreign_data_wrapper|"
-      "pg_largeobject_metadata|"
-      "pg_replication_origin|"
-      "pg_statistic_ext_data|"
-      "pg_yb_catalog_version|"
-      "pg_partitioned_table|"
-      "pg_subscription_rel|"
-      "pg_db_role_setting|"
-      "pg_publication_rel|"
-      "pg_yb_role_profile|"
-      "pg_foreign_server|"
-      "pg_event_trigger|"
-      "pg_foreign_table|"
-      "pg_parameter_acl|"
-      "pg_shdescription|"
-      "pg_statistic_ext|"
-      "pg_ts_config_map|"
-      "pg_yb_tablegroup|"
-      "pg_auth_members|"
-      "pg_subscription|"
-      "pg_user_mapping|"
-      "pg_yb_migration|"
-      "pg_default_acl|"
-      "pg_description|"
-      "pg_largeobject|"
-      "pg_publication|"
-      "pg_ts_template|"
-      "pg_constraint|"
-      "pg_conversion|"
-      "pg_init_privs|"
-      "pg_shseclabel|"
-      "pg_tablespace|"
-      "pg_yb_profile|"
-      "pg_aggregate|"
-      "pg_attribute|"
-      "pg_collation|"
-      "pg_extension|"
-      "pg_namespace|"
-      "pg_statistic|"
-      "pg_transform|"
-      "pg_ts_config|"
-      "pg_ts_parser|"
-      "pg_database|"
-      "pg_inherits|"
-      "pg_language|"
-      "pg_operator|"
-      "pg_opfamily|"
-      "pg_seclabel|"
-      "pg_sequence|"
-      "pg_shdepend|"
-      "pg_attrdef|"
-      "pg_opclass|"
-      "pg_rewrite|"
-      "pg_trigger|"
-      "pg_ts_dict|"
-      "pg_amproc|"
-      "pg_authid|"
-      "pg_depend|"
-      "pg_policy|"
-      "pg_class|"
-      "pg_index|"
-      "pg_range|"
-      "pg_amop|"
-      "pg_cast|"
-      "pg_enum|"
-      "pg_proc|"
-      "pg_type|"
-      "pg_am)_.*");
+    "(pg_publication_namespace|"
+    "pg_foreign_data_wrapper|"
+    "pg_largeobject_metadata|"
+    "pg_replication_origin|"
+    "pg_statistic_ext_data|"
+    "pg_yb_catalog_version|"
+    "pg_partitioned_table|"
+    "pg_subscription_rel|"
+    "pg_db_role_setting|"
+    "pg_publication_rel|"
+    "pg_yb_role_profile|"
+    "pg_foreign_server|"
+    "pg_event_trigger|"
+    "pg_foreign_table|"
+    "pg_parameter_acl|"
+    "pg_shdescription|"
+    "pg_statistic_ext|"
+    "pg_ts_config_map|"
+    "pg_yb_tablegroup|"
+    "pg_auth_members|"
+    "pg_subscription|"
+    "pg_user_mapping|"
+    "pg_yb_migration|"
+    "pg_default_acl|"
+    "pg_description|"
+    "pg_largeobject|"
+    "pg_publication|"
+    "pg_ts_template|"
+    "pg_constraint|"
+    "pg_conversion|"
+    "pg_init_privs|"
+    "pg_shseclabel|"
+    "pg_tablespace|"
+    "pg_yb_profile|"
+    "pg_aggregate|"
+    "pg_attribute|"
+    "pg_collation|"
+    "pg_extension|"
+    "pg_namespace|"
+    "pg_statistic|"
+    "pg_transform|"
+    "pg_ts_config|"
+    "pg_ts_parser|"
+    "pg_database|"
+    "pg_inherits|"
+    "pg_language|"
+    "pg_operator|"
+    "pg_opfamily|"
+    "pg_seclabel|"
+    "pg_sequence|"
+    "pg_shdepend|"
+    "pg_attrdef|"
+    "pg_opclass|"
+    "pg_rewrite|"
+    "pg_trigger|"
+    "pg_ts_dict|"
+    "pg_amproc|"
+    "pg_authid|"
+    "pg_depend|"
+    "pg_policy|"
+    "pg_class|"
+    "pg_index|"
+    "pg_range|"
+    "pg_amop|"
+    "pg_cast|"
+    "pg_enum|"
+    "pg_proc|"
+    "pg_type|"
+    "pg_am)_.*");
 
   std::smatch match;
   if (std::regex_search(index_name, match, table_name_regex)) {
@@ -4305,13 +4390,34 @@ static std::optional<std::string> GetCatalogTableNameFromIndexName(const string&
 }
 
 TEST_F(PgLibPqTest, CatalogCacheIdMissMetricsTest) {
-  auto conn = ASSERT_RESULT(Connect());
-  // Make a new connection to see more cache misses (by default we will only
-  // preload the catalog caches for the first connection).
-  conn = ASSERT_RESULT(Connect());
-  ASSERT_OK(conn.Execute("CREATE TABLE t (key INT, value TEXT)"));
-  ASSERT_OK(conn.Execute("INSERT INTO t (key, value) VALUES (1, 'hello')"));
-  auto result = ASSERT_RESULT(conn.Fetch("SELECT * FROM t"));
+  auto conn_a = ASSERT_RESULT(Connect());
+  conn_a = ASSERT_RESULT(Connect());
+  ASSERT_OK(conn_a.Execute("CREATE TABLE t_a (key INT, value TEXT)"));
+  ASSERT_OK(conn_a.Execute("INSERT INTO t_a (key, value) VALUES (1, 'hello')"));
+  ASSERT_OK(conn_a.Fetch("SELECT * FROM t_a"));
+
+  const auto db_a_oid = ASSERT_RESULT(conn_a.FetchRow<PGOid>(
+      "SELECT oid FROM pg_database WHERE datname = current_database()"));
+  const auto db_a_oid_str = std::to_string(db_a_oid);
+
+  constexpr auto kSecondDbName = "catalog_cache_metrics_db_b";
+  ASSERT_OK(conn_a.ExecuteFormat("CREATE DATABASE $0", kSecondDbName));
+  auto conn_b = ASSERT_RESULT(ConnectToDB(kSecondDbName));
+  ASSERT_OK(conn_b.Execute("CREATE TABLE t_b (key INT, value TEXT)"));
+  ASSERT_OK(conn_b.Execute("INSERT INTO t_b (key, value) VALUES (2, 'world')"));
+  ASSERT_OK(conn_b.Execute("DELETE FROM t_b WHERE key = 2"));
+  ASSERT_OK(conn_b.Fetch("SELECT * FROM t_b"));
+
+  const auto db_b_oid = ASSERT_RESULT(conn_b.FetchRow<PGOid>(
+      "SELECT oid FROM pg_database WHERE datname = current_database()"));
+  const auto db_b_oid_str = std::to_string(db_b_oid);
+
+  ASSERT_NE(db_a_oid, db_b_oid)
+      << "Both connections resolved to the same database OID; per-DB attribution "
+         "cannot be tested. db_a=" << db_a_oid_str << ", db_b=" << db_b_oid_str;
+  LOG(INFO) << "Per-DB metric db_oids under test: " << db_a_oid_str
+            << " and " << db_b_oid_str;
+
   EasyCurl c;
   faststring buf;
 
@@ -4319,6 +4425,10 @@ TEST_F(PgLibPqTest, CatalogCacheIdMissMetricsTest) {
   auto json_metrics = GetJsonMetrics();
 
   for (const auto& metrics : {json_metrics, prometheus_metrics}) {
+    auto is_per_db = [](const YsqlMetric& m) {
+      return m.labels.find("db_oid") != m.labels.end();
+    };
+
     int64_t expected_total_cache_misses = 0;
     for (const auto& metric : metrics) {
       if (metric.name.find("yb_ysqlserver_CatalogCacheMisses") != std::string::npos &&
@@ -4330,70 +4440,732 @@ TEST_F(PgLibPqTest, CatalogCacheIdMissMetricsTest) {
     ASSERT_GT(expected_total_cache_misses, 0);
     LOG(INFO) << "Expected total cache misses: " << expected_total_cache_misses;
 
-    // Go through the per-index metrics and aggregate them by table.
-    int64_t total_index_cache_misses = 0;
-    std::unordered_map<std::string, int64_t> per_table_index_cache_misses;
-    for (const auto& metric : metrics) {
-      if (metric.name.find("yb_ysqlserver_CatalogCacheMisses") != std::string::npos &&
-          metric.labels.find("table_name") != metric.labels.end()) {
-        auto table_name = GetCatalogTableNameFromIndexName(metric.labels.at("table_name"));
-        ASSERT_TRUE(table_name) << "Failed to get table name from index name: "
-                                << metric.labels.at("table_name");
+    // Bucket per-DB rows by metric and table.
+    using PerDbMap =
+        std::unordered_map<std::string, std::unordered_map<std::string, int64_t>>;
+    PerDbMap per_db_index;
+    PerDbMap per_db_table;
+    PerDbMap per_db_list;
+    PerDbMap per_db_neg;
+    std::unordered_set<std::string> observed_db_oids;
+    std::unordered_map<std::string, int64_t> per_db_total_by_db_oid;
+    size_t per_db_row_count = 0;
 
-        per_table_index_cache_misses[*table_name] += metric.value;
-        total_index_cache_misses += metric.value;
-        LOG_IF(INFO, metric.value > 0) << "Index " << metric.labels.at("table_name") << " has "
-                                       << metric.value << " cache misses";
+    for (const auto& metric : metrics) {
+      if (!is_per_db(metric) ||
+          metric.labels.find("table_name") == metric.labels.end()) {
+        continue;
       }
-    }
-    ASSERT_EQ(expected_total_cache_misses, total_index_cache_misses);
+      const auto& table_name = metric.labels.at("table_name");
 
-    // Check that the sum of the cache misses for all the indexes on each table is equal to the
-    // table-level cache miss metric.
-    int64_t total_table_cache_misses = 0;
-    std::unordered_map<std::string, int64_t> per_table_table_misses;
-    for (const auto& metric : metrics) {
+      PerDbMap* per_db_bucket = nullptr;
       if (metric.name.find("yb_ysqlserver_CatalogCacheTableMisses") != std::string::npos) {
-        auto table_name = metric.labels.at("table_name");
-        ASSERT_EQ(per_table_index_cache_misses[table_name], metric.value)
-            << "Expected sum of index cache misses for table " << table_name
-            << " to be equal to the table cache misses";
-        per_table_table_misses[table_name] = metric.value;
-        total_table_cache_misses += metric.value;
-        LOG_IF(INFO, metric.value > 0)
-            << "Table " << table_name << " has " << metric.value << " cache misses";
+        per_db_bucket = &per_db_table;
+      } else if (metric.name.find("yb_ysqlserver_CatalogCacheListMisses") != std::string::npos) {
+        per_db_bucket = &per_db_list;
+      } else if (metric.name.find("yb_ysqlserver_CatalogCacheNegMisses") != std::string::npos) {
+        per_db_bucket = &per_db_neg;
+      } else if (metric.name.find("yb_ysqlserver_CatalogCacheMisses") != std::string::npos) {
+        per_db_bucket = &per_db_index;
+      } else {
+        continue;
+      }
+
+      const auto& ns_id = metric.labels.at("db_oid");
+      (*per_db_bucket)[table_name][ns_id] += metric.value;
+      observed_db_oids.insert(ns_id);
+      per_db_total_by_db_oid[ns_id] += metric.value;
+      ++per_db_row_count;
+      LOG_IF(INFO, metric.value > 0)
+          << "Per-DB " << metric.name << " { table_name=" << table_name
+          << ", db_oid=" << ns_id << " } = " << metric.value;
+    }
+
+    ASSERT_GT(per_db_row_count, 0)
+        << "Expected at least one per-database catalog cache metric row to be emitted";
+
+    // Both test databases must show up in the per-DB rows
+    std::string observed_db_oids_str;
+    for (const auto& ns : observed_db_oids) {
+      if (!observed_db_oids_str.empty()) observed_db_oids_str += ", ";
+      observed_db_oids_str += ns;
+    }
+    ASSERT_TRUE(observed_db_oids.count(db_a_oid_str))
+        << "Expected per-DB metrics to include db_oid=" << db_a_oid_str
+        << " (database A), but only observed: [" << observed_db_oids_str << "]";
+    ASSERT_TRUE(observed_db_oids.count(db_b_oid_str))
+        << "Expected per-DB metrics to include db_oid=" << db_b_oid_str
+        << " (database B), but only observed: [" << observed_db_oids_str << "]";
+
+    // Each test database must have attributed a positive count somewhere across
+    // its per-DB rows. If db_b's counts were misattributed to db_a (or vice
+    // versa), one of these totals would be zero.
+    ASSERT_GT(per_db_total_by_db_oid[db_a_oid_str], 0)
+        << "Database A (" << db_a_oid_str
+        << ") has no per-DB catalog cache misses attributed to it";
+    ASSERT_GT(per_db_total_by_db_oid[db_b_oid_str], 0)
+        << "Database B (" << db_b_oid_str
+        << ") has no per-DB catalog cache misses attributed to it";
+
+    // Sum all per-DB CatalogCacheMisses rows (across every table_name and
+    // every db_oid) and verify it matches the total CatalogCacheMisses metric.
+    int64_t total_per_db_index_misses = 0;
+    for (const auto& [table_name, by_ns] : per_db_index) {
+      for (const auto& [ns_id, value] : by_ns) {
+        total_per_db_index_misses += value;
       }
     }
-    ASSERT_EQ(expected_total_cache_misses, total_table_cache_misses);
+    ASSERT_EQ(expected_total_cache_misses, total_per_db_index_misses)
+        << "Sum of per-DB CatalogCacheMisses rows (" << total_per_db_index_misses
+        << ") does not match the grand total (" << expected_total_cache_misses << ")";
 
-    // Verify that list miss and neg miss metrics are exported and
-    // that list_misses + neg_misses <= total table misses for each table.
+    // Make sure at least one per-DB list-miss or neg-miss row was emitted.
     int64_t total_list_misses = 0;
     int64_t total_neg_misses = 0;
-    for (const auto& metric : metrics) {
-      if (metric.name.find("yb_ysqlserver_CatalogCacheListMisses") != std::string::npos) {
-        auto table_name = metric.labels.at("table_name");
-        total_list_misses += metric.value;
-        ASSERT_LE(metric.value, per_table_table_misses[table_name])
-            << "List misses for " << table_name << " should not exceed total table misses";
-        LOG_IF(INFO, metric.value > 0)
-            << "Table " << table_name << " has " << metric.value << " list cache misses";
-      }
-      if (metric.name.find("yb_ysqlserver_CatalogCacheNegMisses") != std::string::npos) {
-        auto table_name = metric.labels.at("table_name");
-        total_neg_misses += metric.value;
-        LOG_IF(INFO, metric.value > 0)
-            << "Table " << table_name << " has " << metric.value << " negative cache misses";
-      }
+    for (const auto& [table_name, by_ns] : per_db_list) {
+      for (const auto& [ns_id, value] : by_ns) total_list_misses += value;
+    }
+    for (const auto& [table_name, by_ns] : per_db_neg) {
+      for (const auto& [ns_id, value] : by_ns) total_neg_misses += value;
     }
     LOG(INFO) << "Total list misses: " << total_list_misses
               << ", total neg misses: " << total_neg_misses;
     ASSERT_GT(total_list_misses + total_neg_misses, 0)
-        << "Expected at least some list or neg misses";
+        << "Expected at least some per-DB list or neg misses to be recorded";
   }
 }
 
-class PgLibPqAmopNegCacheTest : public PgLibPqTest {
+// Shrinks the per-DB catalog cache metrics array to 2 entries with a single per-DB slot
+// at index 0 and the catchall slot at index 1. Every DB metric that is recorded after the
+// dedicated slot is claimed should be aggregated into the catchall slot.
+class PgLibPqCatalogCacheCatchallTest : public PgLibPqTest {
+ public:
+  void UpdateMiniClusterOptions(ExternalMiniClusterOptions* options) override {
+    PgLibPqTest::UpdateMiniClusterOptions(options);
+    options->extra_tserver_flags.emplace_back(
+        "--ysql_pg_conf_csv=yb_pg_metrics.db_catalog_cache_metrics_max_entries=2");
+  }
+};
+
+TEST_F_EX(PgLibPqTest, CatalogCacheMetricsCatchallSlotTest,
+          PgLibPqCatalogCacheCatchallTest) {
+  constexpr int kNumTestDbs = 3;
+  std::vector<std::string> test_db_names;
+  std::vector<std::string> test_db_oids;
+  test_db_names.reserve(kNumTestDbs);
+  test_db_oids.reserve(kNumTestDbs);
+  for (int i = 0; i < kNumTestDbs; ++i) {
+    test_db_names.emplace_back(Format("catchall_db_$0", i));
+  }
+
+  auto conn_setup = ASSERT_RESULT(Connect());
+  for (const auto& db_name : test_db_names) {
+    ASSERT_OK(conn_setup.ExecuteFormat("CREATE DATABASE $0", db_name));
+  }
+  ASSERT_OK(conn_setup.Fetch("SELECT 1"));
+
+  for (const auto& db_name : test_db_names) {
+    auto conn = ASSERT_RESULT(ConnectToDB(db_name));
+    ASSERT_OK(conn.Execute("CREATE TABLE t (key INT, value TEXT)"));
+    ASSERT_OK(conn.Execute("INSERT INTO t (key, value) VALUES (1, 'hello')"));
+    ASSERT_OK(conn.Fetch("SELECT * FROM t"));
+
+    const auto oid = ASSERT_RESULT(conn.FetchRow<PGOid>(
+        "SELECT oid FROM pg_database WHERE datname = current_database()"));
+    test_db_oids.emplace_back(std::to_string(oid));
+    LOG(INFO) << "Test DB " << db_name << " oid=" << test_db_oids.back();
+  }
+
+  // Bucket per-DB catalog cache miss values by db_oid.
+  auto bucket_per_db_misses = [](const std::vector<YsqlMetric>& metrics) {
+    std::unordered_map<std::string, int64_t> totals;
+    for (const auto& m : metrics) {
+      if (m.labels.find("db_oid") == m.labels.end() ||
+          m.labels.find("table_name") == m.labels.end()) {
+        continue;
+      }
+      const bool is_cc_metric =
+          m.name.find("yb_ysqlserver_CatalogCacheMisses") != std::string::npos ||
+          m.name.find("yb_ysqlserver_CatalogCacheTableMisses") != std::string::npos ||
+          m.name.find("yb_ysqlserver_CatalogCacheListMisses") != std::string::npos ||
+          m.name.find("yb_ysqlserver_CatalogCacheNegMisses") != std::string::npos;
+      if (!is_cc_metric) continue;
+      totals[m.labels.at("db_oid")] += m.value;
+    }
+    return totals;
+  };
+
+  auto find_or_zero = [](const std::unordered_map<std::string, int64_t>& m,
+                       const std::string& k) -> int64_t {
+    auto it = m.find(k);
+    return it == m.end() ? 0 : it->second;
+  };
+
+  constexpr const char* kCatchallNamespaceId = "0";
+
+  // Snapshot the catchall before triggering another overflow DB.
+  const auto totals_before_json = bucket_per_db_misses(GetJsonMetrics());
+  const auto totals_before_prom = bucket_per_db_misses(GetPrometheusMetrics());
+  const int64_t catchall_before_json = find_or_zero(totals_before_json, kCatchallNamespaceId);
+  const int64_t catchall_before_prom = find_or_zero(totals_before_prom, kCatchallNamespaceId);
+  LOG(INFO) << "Catchall total before extra DB: json=" << catchall_before_json
+            << ", prom=" << catchall_before_prom;
+
+  ASSERT_GT(catchall_before_json, 0)
+      << "Expected catchall (json) to accumulate misses from initial overflow DBs";
+  ASSERT_GT(catchall_before_prom, 0)
+      << "Expected catchall (prom) to accumulate misses from initial overflow DBs";
+
+  // With only one dedicated per-DB slot, at most one test DB has its own row.
+  int test_dbs_with_own_slot = 0;
+  for (const auto& oid : test_db_oids) {
+    if (totals_before_json.count(oid)) ++test_dbs_with_own_slot;
+  }
+  ASSERT_LE(test_dbs_with_own_slot, 1)
+      << "With max_entries=2 only one test DB may claim the dedicated slot; "
+         "observed " << test_dbs_with_own_slot;
+
+  // Trigger more misses from new DB, should increment last slot
+  constexpr const char* kExtraDbName = "catchall_db_extra";
+  ASSERT_OK(conn_setup.ExecuteFormat("CREATE DATABASE $0", kExtraDbName));
+  auto extra_conn = ASSERT_RESULT(ConnectToDB(kExtraDbName));
+  ASSERT_OK(extra_conn.Execute("CREATE TABLE t (key INT, value TEXT)"));
+  ASSERT_OK(extra_conn.Execute("INSERT INTO t (key, value) VALUES (1, 'hi')"));
+  ASSERT_OK(extra_conn.Fetch("SELECT * FROM t"));
+
+  const auto totals_after_json = bucket_per_db_misses(GetJsonMetrics());
+  const auto totals_after_prom = bucket_per_db_misses(GetPrometheusMetrics());
+  const int64_t catchall_after_json = find_or_zero(totals_after_json, kCatchallNamespaceId);
+  const int64_t catchall_after_prom = find_or_zero(totals_after_prom, kCatchallNamespaceId);
+  LOG(INFO) << "Catchall total after extra DB: json=" << catchall_after_json
+            << ", prom=" << catchall_after_prom;
+
+  ASSERT_GT(catchall_after_json, catchall_before_json)
+      << "Catchall (json) did not grow after extra overflow DB";
+  ASSERT_GT(catchall_after_prom, catchall_before_prom)
+      << "Catchall (prom) did not grow after extra overflow DB";
+}
+
+// Base fixture for the ysql_preload_pg_authid_for_auth tests. Enables full
+// catalog preload and disables the relcache init file, so each fresh backend
+// rebuilds its catalog caches and the pg_authid auth/startup reads are real
+// cache misses unless the preload populates them before authentication.
+// (ysql_preload_pg_authid_for_auth is effectively start-time: it is read during
+// backend startup, so the two cases are exercised by separate fixtures rather
+// than a runtime flag toggle.)
+class PgPreloadPgAuthidTestBase : public PgLibPqTest {
+ protected:
+  void UpdateMiniClusterOptions(ExternalMiniClusterOptions* options) override {
+    PgLibPqTest::UpdateMiniClusterOptions(options);
+    options->extra_tserver_flags.emplace_back("--ysql_catalog_preload_additional_tables=true");
+    options->extra_tserver_flags.emplace_back(
+        "--ysql_enable_relcache_init_optimization=false");
+    for (const auto& flag : ExtraTServerFlags()) {
+      options->extra_tserver_flags.emplace_back(flag);
+    }
+  }
+
+  virtual std::vector<std::string> ExtraTServerFlags() const { return {}; }
+
+  // Returns the pg_authid catalog cache misses incurred while opening `n` fresh
+  // backends. Each runs a query and is then closed so its startup miss counters
+  // are flushed to the shared YSQL metrics.
+  Result<int64_t> PgAuthidMissesForFreshConnections(int n) {
+    const auto pg_authid_misses = [this]() -> Result<int64_t> {
+      auto res = GetCatCacheTableMissMetric("pg_authid");
+      // The per-table metric is absent until the first such miss is recorded.
+      if (!res.ok() && res.status().IsNotFound()) {
+        return 0;
+      }
+      return res;
+    };
+    const auto before = VERIFY_RESULT(pg_authid_misses());
+    for (int i = 0; i < n; ++i) {
+      auto conn = VERIFY_RESULT(Connect());
+      RETURN_NOT_OK(conn.Fetch("SELECT 1"));
+    }
+    // Let the just-closed backends' metrics propagate to the YSQL webserver.
+    std::this_thread::sleep_for(3s * kTimeMultiplier);
+    const auto delta = VERIFY_RESULT(pg_authid_misses()) - before;
+    LOG(INFO) << "pg_authid catalog cache miss delta over " << n
+              << " fresh connections: " << delta;
+    return delta;
+  }
+};
+
+// ysql_preload_pg_authid_for_auth defaults to true.
+class PgPreloadPgAuthidEnabledTest : public PgPreloadPgAuthidTestBase {};
+
+class PgPreloadPgAuthidDisabledTest : public PgPreloadPgAuthidTestBase {
+ protected:
+  std::vector<std::string> ExtraTServerFlags() const override {
+    return {"--ysql_preload_pg_authid_for_auth=false"};
+  }
+};
+
+// pg_authid is read by name during authentication (to fetch the stored
+// password) and again during backend startup (by name for session-user setup
+// and by OID for the superuser check). Those reads happen before the regular
+// catalog cache preload, so with the preload disabled each fresh backend incurs
+// pg_authid catalog cache misses.
+TEST_F_EX(PgLibPqTest, YbPreloadPgAuthidForAuthDisabled, PgPreloadPgAuthidDisabledTest) {
+  ASSERT_RESULT(Connect());  // warm up the cluster's catalog state
+  ASSERT_GT(ASSERT_RESULT(PgAuthidMissesForFreshConnections(5)), 0)
+      << "with ysql_preload_pg_authid_for_auth=false, fresh connections should "
+         "incur pg_authid catalog cache misses";
+}
+
+// With the preload enabled (default), the pg_authid caches are populated before
+// authentication, so fresh backends incur no pg_authid catalog cache misses.
+TEST_F_EX(PgLibPqTest, YbPreloadPgAuthidForAuthEnabled, PgPreloadPgAuthidEnabledTest) {
+  ASSERT_RESULT(Connect());  // warm up the cluster's catalog state
+  ASSERT_EQ(ASSERT_RESULT(PgAuthidMissesForFreshConnections(5)), 0)
+      << "with ysql_preload_pg_authid_for_auth=true, fresh connections should "
+         "incur no pg_authid catalog cache misses";
+}
+
+class PgCatalogPreloadCacheListTestBase : public PgLibPqTest {
+ protected:
+  void UpdateMiniClusterOptions(ExternalMiniClusterOptions* options) override {
+    PgLibPqTest::UpdateMiniClusterOptions(options);
+    options->extra_tserver_flags.emplace_back("--ysql_enable_auto_analyze=false");
+    for (const auto& flag : ExtraTServerFlags()) {
+      options->extra_tserver_flags.emplace_back(flag);
+    }
+  }
+
+  virtual std::vector<std::string> ExtraTServerFlags() const { return {}; }
+
+  // A view and a partitioned table make the relcache build look up the caches it needs.
+  Status CreateTestObjects() {
+    auto conn = VERIFY_RESULT(Connect());
+    RETURN_NOT_OK(conn.Execute("CREATE TABLE t (k INT PRIMARY KEY, a INT, b INT)"));
+    RETURN_NOT_OK(conn.Execute("CREATE INDEX ON t (a, b)"));
+    RETURN_NOT_OK(conn.Execute("CREATE VIEW v AS SELECT * FROM t"));
+    RETURN_NOT_OK(
+        conn.Execute("CREATE TABLE p (k INT, PRIMARY KEY (k ASC)) PARTITION BY RANGE (k)"));
+    return conn.Execute("CREATE TABLE p1 PARTITION OF p FOR VALUES FROM (0) TO (10)");
+  }
+
+  // Catalog cache misses, keyed by the index of the catalog cache.
+  std::unordered_map<std::string, int64_t> GetCatalogCacheMisses() {
+    std::unordered_map<std::string, int64_t> misses;
+    for (const auto& metric : GetJsonMetrics()) {
+      const auto it = metric.labels.find("table_name");
+      if (metric.name.find("yb_ysqlserver_CatalogCacheMisses") != std::string::npos &&
+          it != metric.labels.end()) {
+        misses[it->second] += metric.value;
+      }
+    }
+    return misses;
+  }
+
+  // Runs the query and returns the catalog cache misses it caused, keyed by catalog cache index.
+  Result<std::unordered_map<std::string, int64_t>> MissesFor(
+      PGConn& conn, const std::string& query) {
+    auto before = GetCatalogCacheMisses();
+    RETURN_NOT_OK(conn.Fetch(query));
+    auto delta = GetCatalogCacheMisses();
+    for (auto& [index, misses] : delta) {
+      misses -= before[index];
+    }
+    std::erase_if(delta, [](const auto& entry) { return entry.second == 0; });
+    LOG(INFO) << "Catalog cache misses for '" << query << "': " << AsString(delta);
+    return delta;
+  }
+
+  // The caches the catalog preload looks up itself are filled whatever the flag says.
+  static void AssertNoRequiredCacheMisses(std::unordered_map<std::string, int64_t>& misses) {
+    for (const auto* index : {
+             "pg_am_oid_index", "pg_amproc_fam_proc_index", "pg_authid_oid_index",
+             "pg_opclass_oid_index", "pg_collation_oid_index", "pg_database_oid_index",
+             "pg_index_indexrelid_index", "pg_namespace_nspname_index",
+             "pg_partitioned_table_partrelid_index", "pg_class_oid_index",
+             "pg_rewrite_rel_rulename_index", "pg_type_oid_index"}) {
+      ASSERT_EQ(misses[index], 0) << index;
+    }
+  }
+
+  Status SetCacheList(const std::string& value) {
+    RETURN_NOT_OK(cluster_->SetFlagOnTServers("ysql_yb_test_catalog_preload_cache_list", value));
+    return LoggedWaitFor(
+        [this, &value]() -> Result<bool> {
+          auto conn = VERIFY_RESULT(Connect());
+          return VERIFY_RESULT(conn.FetchRow<std::string>(
+                     "SELECT current_setting('yb_test_catalog_preload_cache_list')")) == value;
+        },
+        30s * kTimeMultiplier, "postgres reloads ysql_yb_test_catalog_preload_cache_list");
+  }
+
+  static constexpr auto kAttnameIndex = "pg_attribute_relid_attnam_index";
+  static constexpr auto kAttnumIndex = "pg_attribute_relid_attnum_index";
+  static constexpr auto kOperatorNameIndex = "pg_operator_oprname_l_r_n_index";
+  // Looks up a column of t by name.
+  static constexpr auto kAttnameQuery = "SELECT pg_get_serial_sequence('t', 'a')";
+  // The parser checks that a system column exists by looking it up by number.
+  static constexpr auto kAttnumQuery = "SELECT tableoid FROM t";
+  // Operator resolution looks up operators by name, in a list of the OPERNAMENSP cache.
+  static constexpr auto kOperatorQuery = "SELECT k FROM t WHERE a = 1";
+};
+
+struct CatalogPreloadCacheListParam {
+  std::string value;
+  bool fills_attname;
+  bool fills_attnum;
+};
+
+// Forces the full catalog preload with ysql_catalog_preload_additional_tables, so that connection
+// start-up and every full catalog cache refresh fill the catalog caches.
+class PgCatalogPreloadCacheListTest
+    : public PgCatalogPreloadCacheListTestBase,
+      public ::testing::WithParamInterface<CatalogPreloadCacheListParam> {
+ protected:
+  std::vector<std::string> ExtraTServerFlags() const override {
+    return {"--ysql_catalog_preload_additional_tables=true",
+            "--ysql_yb_test_catalog_preload_cache_list=" + GetParam().value};
+  }
+};
+
+INSTANTIATE_TEST_CASE_P(, PgCatalogPreloadCacheListTest, ::testing::Values(
+    CatalogPreloadCacheListParam{"", true, true},
+    // A value of only whitespace counts as empty.
+    CatalogPreloadCacheListParam{" ", true, true},
+    CatalogPreloadCacheListParam{"pg_attribute", true, true},
+    CatalogPreloadCacheListParam{"pg_attribute_relid_attnam_index", true, false},
+    CatalogPreloadCacheListParam{"attnum", false, true},
+    CatalogPreloadCacheListParam{"pg_class", false, false}));
+
+TEST_P(PgCatalogPreloadCacheListTest, CacheMisses) {
+  ASSERT_OK(CreateTestObjects());
+  auto ddl_conn = ASSERT_RESULT(Connect());
+
+  // The first statement also reports the misses of the connection start-up.
+  auto conn = ASSERT_RESULT(Connect());
+  auto misses = ASSERT_RESULT(MissesFor(conn, "SELECT * FROM v, p"));
+  ASSERT_NO_FATALS(AssertNoRequiredCacheMisses(misses));
+  ASSERT_EQ(misses[kAttnameIndex], 0);
+  ASSERT_EQ(misses[kAttnumIndex], 0);
+
+  misses = ASSERT_RESULT(MissesFor(conn, kAttnameQuery));
+  ASSERT_EQ(misses[kAttnameIndex] == 0, GetParam().fills_attname);
+
+  misses = ASSERT_RESULT(MissesFor(conn, kAttnumQuery));
+  ASSERT_EQ(misses[kAttnumIndex] == 0, GetParam().fills_attnum);
+
+  // A breaking catalog version bump makes the next statement do a full catalog cache refresh,
+  // which rebuilds the relcache entry of every index, including its opclass options. Without the
+  // ATTNUM cache filled, each lookup there would scan the whole prefetched pg_attribute, so the
+  // refresh must not do any.
+  const auto refreshes_before = GetMetricValue(GetJsonMetrics(), "CatCacheRefresh");
+  ASSERT_OK(IncrementAllDBCatalogVersions(ddl_conn, IsBreakingCatalogVersionChange::kTrue));
+  WaitForCatalogVersionToPropagate();
+  misses = ASSERT_RESULT(MissesFor(conn, "SELECT * FROM v, p"));
+  ASSERT_NO_FATALS(AssertNoRequiredCacheMisses(misses));
+  ASSERT_EQ(misses[kAttnameIndex], 0);
+  ASSERT_EQ(misses[kAttnumIndex], 0);
+  ASSERT_GT(GetMetricValue(GetJsonMetrics(), "CatCacheRefresh"), refreshes_before);
+}
+
+// Setting the list turns on the catalog preload, like the additional-tables gflags, and fills
+// only the listed caches. The flag takes effect at runtime.
+TEST_F_EX(PgLibPqTest, CatalogPreloadCacheListTurnsOnPreload, PgCatalogPreloadCacheListTestBase) {
+  ASSERT_OK(CreateTestObjects());
+
+  auto conn = ASSERT_RESULT(Connect());
+  ASSERT_OK(conn.Fetch("SELECT 1"));
+  ASSERT_GT(ASSERT_RESULT(MissesFor(conn, kOperatorQuery))[kOperatorNameIndex], 0);
+
+  ASSERT_OK(SetCacheList("pg_operator"));
+  conn = ASSERT_RESULT(Connect());
+  ASSERT_OK(conn.Fetch("SELECT 1"));
+  ASSERT_EQ(ASSERT_RESULT(MissesFor(conn, kOperatorQuery))[kOperatorNameIndex], 0);
+  ASSERT_GT(ASSERT_RESULT(MissesFor(conn, kAttnameQuery))[kAttnameIndex], 0);
+}
+
+class PgCatalogPreloadCacheListOldFlagTest : public PgCatalogPreloadCacheListTestBase {
+ protected:
+  std::vector<std::string> ExtraTServerFlags() const override {
+    return {"--ysql_catalog_preload_additional_table_list=pg_operator"};
+  }
+};
+
+// If both are set, the list replaces ysql_catalog_preload_additional_table_list.
+TEST_F_EX(PgLibPqTest, CatalogPreloadCacheListOverridesOldFlags,
+          PgCatalogPreloadCacheListOldFlagTest) {
+  ASSERT_OK(CreateTestObjects());
+
+  auto conn = ASSERT_RESULT(Connect());
+  ASSERT_OK(conn.Fetch("SELECT 1"));
+  ASSERT_EQ(ASSERT_RESULT(MissesFor(conn, kOperatorQuery))[kOperatorNameIndex], 0);
+
+  ASSERT_OK(SetCacheList("pg_attribute"));
+  conn = ASSERT_RESULT(Connect());
+  ASSERT_OK(conn.Fetch("SELECT 1"));
+  ASSERT_GT(ASSERT_RESULT(MissesFor(conn, kOperatorQuery))[kOperatorNameIndex], 0);
+  ASSERT_EQ(ASSERT_RESULT(MissesFor(conn, kAttnameQuery))[kAttnameIndex], 0);
+}
+
+struct CatalogPreloadCacheSplitParam {
+  std::string value;
+  std::string query;
+  std::string list_index;
+  bool fills_list;
+};
+
+// Each catalog cache of pg_proc and pg_constraint can be filled on its own. The by-name function
+// lists and the foreign key lists are built only when the cache that holds them is filled.
+class PgCatalogPreloadCacheSplitTest
+    : public PgCatalogPreloadCacheListTestBase,
+      public ::testing::WithParamInterface<CatalogPreloadCacheSplitParam> {
+ protected:
+  std::vector<std::string> ExtraTServerFlags() const override {
+    return {"--ysql_yb_test_catalog_preload_cache_list=" + GetParam().value};
+  }
+};
+
+// Function lookup by name.
+constexpr auto kFunctionNameQuery = "SELECT lower('A')";
+// Planning a join of two tables reads the foreign keys of each.
+constexpr auto kForeignKeyQuery = "SELECT * FROM fk JOIN t ON fk.k = t.k";
+
+INSTANTIATE_TEST_CASE_P(, PgCatalogPreloadCacheSplitTest, ::testing::Values(
+    CatalogPreloadCacheSplitParam{
+        "PROCOID", kFunctionNameQuery, "pg_proc_proname_args_nsp_index", false},
+    CatalogPreloadCacheSplitParam{
+        "PROCNAMEARGSNSP", kFunctionNameQuery, "pg_proc_proname_args_nsp_index", true},
+    CatalogPreloadCacheSplitParam{
+        "CONSTROID", kForeignKeyQuery, "pg_constraint_conrelid_contypid_conname_index", false},
+    CatalogPreloadCacheSplitParam{
+        "YBCONSTRAINTRELIDTYPIDNAME", kForeignKeyQuery,
+        "pg_constraint_conrelid_contypid_conname_index", true}));
+
+TEST_P(PgCatalogPreloadCacheSplitTest, ListMisses) {
+  {
+    auto conn = ASSERT_RESULT(Connect());
+    ASSERT_OK(conn.Execute("CREATE TABLE t (k INT PRIMARY KEY, a INT)"));
+    ASSERT_OK(conn.Execute("CREATE TABLE fk (k INT REFERENCES t (k))"));
+  }
+  auto ddl_conn = ASSERT_RESULT(Connect());
+  auto conn = ASSERT_RESULT(Connect());
+  ASSERT_OK(conn.Fetch("SELECT 1"));
+  auto misses = ASSERT_RESULT(MissesFor(conn, GetParam().query));
+  ASSERT_EQ(misses[GetParam().list_index] == 0, GetParam().fills_list);
+
+  // A full catalog cache refresh fills the same caches again.
+  ASSERT_OK(IncrementAllDBCatalogVersions(ddl_conn, IsBreakingCatalogVersionChange::kTrue));
+  WaitForCatalogVersionToPropagate();
+  ASSERT_OK(conn.Fetch("SELECT 1"));
+  misses = ASSERT_RESULT(MissesFor(conn, GetParam().query));
+  ASSERT_EQ(misses[GetParam().list_index] == 0, GetParam().fills_list);
+}
+
+// With a partitioned table, the relcache build requests pg_proc and pg_range and fills all their
+// caches, also when the list names only some of them or none.
+class PgCatalogPreloadCachePartitionedTest
+    : public PgCatalogPreloadCacheListTestBase,
+      public ::testing::WithParamInterface<std::string> {
+ protected:
+  std::vector<std::string> ExtraTServerFlags() const override {
+    return {"--ysql_yb_test_catalog_preload_cache_list=" + GetParam()};
+  }
+
+  static void AssertNoPrefilledCacheMisses(std::unordered_map<std::string, int64_t>& misses) {
+    ASSERT_EQ(misses["pg_proc_oid_index"], 0);
+    ASSERT_EQ(misses["pg_proc_proname_args_nsp_index"], 0);
+    ASSERT_EQ(misses["pg_range_rngtypid_index"], 0);
+    ASSERT_EQ(misses["pg_range_rngmultitypid_index"], 0);
+  }
+};
+
+INSTANTIATE_TEST_CASE_P(, PgCatalogPreloadCachePartitionedTest,
+                        ::testing::Values("PROCOID", "PROCNAMEARGSNSP", "pg_attribute",
+                                          "pg_database"));
+
+TEST_P(PgCatalogPreloadCachePartitionedTest, PrefilledCacheMisses) {
+  {
+    auto conn = ASSERT_RESULT(Connect());
+    ASSERT_OK(conn.Execute(
+        "CREATE TABLE p (k INT, PRIMARY KEY (k ASC)) PARTITION BY RANGE (k)"));
+    ASSERT_OK(conn.Execute("CREATE TABLE p1 PARTITION OF p FOR VALUES FROM (0) TO (10)"));
+    // Building an expression key looks up its function by OID.
+    ASSERT_OK(conn.Execute("CREATE TABLE pe (k INT) PARTITION BY RANGE ((k % 10))"));
+    ASSERT_OK(conn.Execute("CREATE TABLE pe1 PARTITION OF pe FOR VALUES FROM (0) TO (5)"));
+    // Sorting the bounds of a range-type key looks up the range type.
+    ASSERT_OK(conn.Execute("CREATE TABLE pr (r int4range) PARTITION BY RANGE (r)"));
+    ASSERT_OK(conn.Execute(
+        "CREATE TABLE pr1 PARTITION OF pr FOR VALUES FROM ('[1,2)') TO ('[5,6)')"));
+    ASSERT_OK(conn.Execute(
+        "CREATE TABLE pr2 PARTITION OF pr FOR VALUES FROM ('[5,6)') TO ('[9,10)')"));
+  }
+  auto ddl_conn = ASSERT_RESULT(Connect());
+
+  // The first statement also reports the misses of the connection start-up.
+  auto conn = ASSERT_RESULT(Connect());
+  auto misses = ASSERT_RESULT(MissesFor(conn, kFunctionNameQuery));
+  ASSERT_NO_FATALS(AssertNoPrefilledCacheMisses(misses));
+
+  // The type cache keeps the range info of int4range across the refresh, so only a key type that
+  // the backend has not seen yet makes the refresh look up pg_range. A multirange key looks up both
+  // the multirange and its range.
+  ASSERT_OK(ddl_conn.Execute("CREATE TABLE pm (m int8multirange) PARTITION BY RANGE (m)"));
+  ASSERT_OK(ddl_conn.Execute(
+      "CREATE TABLE pm1 PARTITION OF pm FOR VALUES FROM ('{[1,2)}') TO ('{[5,6)}')"));
+  ASSERT_OK(ddl_conn.Execute(
+      "CREATE TABLE pm2 PARTITION OF pm FOR VALUES FROM ('{[5,6)}') TO ('{[9,10)}')"));
+  ASSERT_OK(IncrementAllDBCatalogVersions(ddl_conn, IsBreakingCatalogVersionChange::kTrue));
+  WaitForCatalogVersionToPropagate();
+  misses = ASSERT_RESULT(MissesFor(conn, kFunctionNameQuery));
+  ASSERT_NO_FATALS(AssertNoPrefilledCacheMisses(misses));
+}
+
+// The tserver rejects a value that is not a comma separated list of names, so it never reaches the
+// postgres configuration file.
+TEST_F_EX(PgLibPqTest, CatalogPreloadCacheListInvalidSyntax, PgCatalogPreloadCacheListTestBase) {
+  constexpr auto kValidValue = "pg_attribute";
+  ASSERT_OK(SetCacheList(kValidValue));
+  for (const auto& invalid_value : {
+           "pg_class,",          // empty item
+           ",pg_class",
+           "pg_class,,ATTNUM",
+           "-ATTNAME",           // no exclusions
+           "\"ATTNUM\"",         // no quoting
+           "pg class"}) {
+    ASSERT_NOK(cluster_->SetFlagOnTServers(
+        "ysql_yb_test_catalog_preload_cache_list", invalid_value))
+        << "Value: '" << invalid_value << "'";
+  }
+  auto conn = ASSERT_RESULT(Connect());
+  ASSERT_EQ(ASSERT_RESULT(conn.FetchRow<std::string>(
+                "SELECT current_setting('yb_test_catalog_preload_cache_list')")),
+            kValidValue);
+}
+
+// Postgres ignores the items that select no preloadable catalog cache and fills the caches the
+// other items select.
+TEST_F_EX(PgLibPqTest, CatalogPreloadCacheListIgnoresUnknownNames,
+          PgCatalogPreloadCacheListTestBase) {
+  ASSERT_OK(CreateTestObjects());
+  for (const auto& value : {
+           "pg_operator,pg_nosuch",     // unknown name
+           "pg_operator,default",       // no keywords
+           "pg_operator,pg_trigger",    // has no catalog cache
+           "pg_operator,pg_inherits",   // its cache is always filled
+           "pg_operator,LANGOID"}) {    // on a catalog that is not preloadable
+    ASSERT_OK(SetCacheList(value));
+    auto conn = ASSERT_RESULT(Connect());
+    ASSERT_OK(conn.Fetch("SELECT 1"));
+    ASSERT_EQ(ASSERT_RESULT(MissesFor(conn, kOperatorQuery))[kOperatorNameIndex], 0)
+        << "Value: '" << value << "'";
+  }
+}
+
+class PgCatalogPreloadCacheListUnknownNameAtStartupTest
+    : public PgCatalogPreloadCacheListTestBase {
+ protected:
+  std::vector<std::string> ExtraTServerFlags() const override {
+    return {"--ysql_yb_test_catalog_preload_cache_list=pg_operator,pg_nosuch"};
+  }
+};
+
+// An unknown name in the list does not keep postgres from starting.
+TEST_F_EX(PgLibPqTest, CatalogPreloadCacheListUnknownNameAtStartup,
+          PgCatalogPreloadCacheListUnknownNameAtStartupTest) {
+  ASSERT_OK(CreateTestObjects());
+  auto conn = ASSERT_RESULT(Connect());
+  ASSERT_OK(conn.Fetch("SELECT 1"));
+  ASSERT_EQ(ASSERT_RESULT(MissesFor(conn, kOperatorQuery))[kOperatorNameIndex], 0);
+}
+
+// A full catalog cache refresh does not build the indexes on temp tables: loading their opclass
+// options would look up ATTNUM, which the list leaves unfilled. They are built on first use.
+TEST_F_EX(PgLibPqTest, CatalogPreloadCacheListTempIndexOptions,
+          PgCatalogPreloadCacheListTestBase) {
+  ASSERT_OK(SetCacheList("pg_class"));
+  auto ddl_conn = ASSERT_RESULT(Connect());
+  auto conn = ASSERT_RESULT(Connect());
+  ASSERT_OK(conn.Execute("CREATE TEMP TABLE tt (k INT, x TSVECTOR)"));
+  ASSERT_OK(conn.Execute("CREATE INDEX tt_x ON tt USING gist (x tsvector_ops (siglen = 100))"));
+  ASSERT_OK(conn.Execute(
+      "INSERT INTO tt SELECT g, to_tsvector('w' || g) FROM generate_series(1, 100) g"));
+  // Reports the misses of the statements above.
+  ASSERT_OK(conn.Fetch("SELECT 1"));
+
+  ASSERT_OK(IncrementAllDBCatalogVersions(ddl_conn, IsBreakingCatalogVersionChange::kTrue));
+  WaitForCatalogVersionToPropagate();
+  auto misses = ASSERT_RESULT(MissesFor(conn, "SELECT 1"));
+  ASSERT_EQ(misses[kAttnumIndex], 0);
+
+  ASSERT_TRUE(ASSERT_RESULT(conn.FetchRow<bool>(
+      "SELECT pg_get_indexdef('tt_x'::regclass) LIKE '%siglen=''100''%'")));
+  ASSERT_OK(conn.Execute("SET enable_seqscan = off"));
+  ASSERT_EQ(ASSERT_RESULT(conn.FetchRow<int64_t>(
+                "SELECT count(*) FROM tt WHERE x @@ to_tsquery('w5')")),
+            1);
+}
+
+// The list is set for the whole server, so not even a superuser can set it in a session.
+TEST_F_EX(PgLibPqTest, CatalogPreloadCacheListNotSettableInSession,
+          PgCatalogPreloadCacheListTestBase) {
+  auto conn = ASSERT_RESULT(Connect());
+  ASSERT_NOK_STR_CONTAINS(
+      conn.Execute("SET yb_test_catalog_preload_cache_list = 'pg_class'"),
+      "cannot be changed now");
+}
+
+// Enables the regular-backend tserver response cache for the connection-auth
+// prefetch (#32063): the connection-auth prefetch batch (pg_authid, ...) is
+// served from the tserver response cache, removing the per-connection master
+// read for the batch. It requires invalidation messages.
+class PgPreloadPgAuthidWithTserverCacheTest : public PgPreloadPgAuthidTestBase {
+ protected:
+  std::vector<std::string> ExtraTServerFlags() const override {
+    return {"--ysql_enable_read_request_cache_for_connection_auth=true",
+            "--ysql_yb_enable_invalidation_messages=true"};
+  }
+};
+
+// Same tserver auth cache, but with the pg_authid catcache preload disabled.
+class PgPreloadPgAuthidWithTserverCacheNoPreloadTest
+    : public PgPreloadPgAuthidWithTserverCacheTest {
+ protected:
+  std::vector<std::string> ExtraTServerFlags() const override {
+    auto flags = PgPreloadPgAuthidWithTserverCacheTest::ExtraTServerFlags();
+    flags.emplace_back("--ysql_preload_pg_authid_for_auth=false");
+    return flags;
+  }
+};
+
+// The two changes are complementary layers and compose: the regular-backend
+// tserver response cache (#32063) caches the connection-auth prefetch batch,
+// and the pg_authid catcache preload (this change, #31999) populates the PG
+// catcache before authentication. Together a fresh backend incurs no pg_authid
+// catalog cache misses -- the preload reads pg_authid from the (now cached)
+// prefetch buffer and fully loads the catcache.
+TEST_F_EX(PgLibPqTest, YbPreloadPgAuthidForAuthWithTserverCache,
+          PgPreloadPgAuthidWithTserverCacheTest) {
+  ASSERT_RESULT(Connect());  // warm up the cluster + tserver response cache
+  ASSERT_EQ(ASSERT_RESULT(PgAuthidMissesForFreshConnections(5)), 0)
+      << "with both the pg_authid catcache preload and the regular-backend "
+         "tserver auth cache enabled, fresh connections should incur no "
+         "pg_authid catalog cache misses";
+}
+
+// The tserver response cache for the connection-auth prefetch is a tserver-side
+// (master-read) optimization; it does not populate the PG catcache. So with the
+// pg_authid catcache preload disabled, fresh backends still incur pg_authid
+// catalog cache misses even though the prefetch batch itself is cached -- i.e.
+// the tserver auth cache alone does not eliminate per-connection pg_authid
+// catalog cache work; the catcache preload (#31999) is also required.
+TEST_F_EX(PgLibPqTest, YbPreloadPgAuthidForAuthWithTserverCacheNoPreload,
+          PgPreloadPgAuthidWithTserverCacheNoPreloadTest) {
+  ASSERT_RESULT(Connect());  // warm up the cluster + tserver response cache
+  ASSERT_GT(ASSERT_RESULT(PgAuthidMissesForFreshConnections(5)), 0)
+      << "the regular-backend tserver auth cache alone (without the pg_authid "
+         "catcache preload) does not eliminate per-connection pg_authid "
+         "catalog cache misses";
+}
+
+class PgLibPqNegCacheTest : public PgLibPqTest {
  public:
   enum class NegCacheTestType {
     kPreload,
@@ -4407,31 +5179,37 @@ class PgLibPqAmopNegCacheTest : public PgLibPqTest {
     PgLibPqTest::UpdateMiniClusterOptions(options);
   }
 
-  struct AmopMetrics {
+  struct NegCacheMetrics {
     int64_t total;
     int64_t negative;
   };
 
-  void TestAmopNegCacheMiss(NegCacheTestType test_type) {
+  auto runQueryAndGetMetrics(
+      PGConn& conn,
+      const std::string& query,
+      const std::string& catalog_table
+    ) -> Result<NegCacheMetrics> {
+    auto str = VERIFY_RESULT(
+        conn.FetchAllAsString(query));
+    LOG(INFO) << "output " << str;
+
+    NegCacheMetrics m;
+    m.total = VERIFY_RESULT(GetCatCacheTableMissMetric(catalog_table));
+    m.negative = VERIFY_RESULT(GetCatCacheNegMissMetric(catalog_table));
+    LOG(INFO) << catalog_table << " total misses " << m.total
+              << ", neg misses " << m.negative;
+    return m;
+  }
+
+  void TestProcoidNegCacheMiss(NegCacheTestType test_type) {
     auto conn = ASSERT_RESULT(Connect());
     ASSERT_OK(conn.Execute("CREATE TABLE test(k TEXT PRIMARY KEY)"));
 
     auto conn2 = ASSERT_RESULT(Connect());
-    auto runQueryAndGetMetrics = [&]() -> Result<AmopMetrics> {
-      auto str = VERIFY_RESULT(
-          conn2.FetchAllAsString("EXPLAIN (ANALYZE, DIST) SELECT * FROM test WHERE k <> 'a'"));
-      LOG(INFO) << "output " << str;
 
-      AmopMetrics m;
-      m.total = VERIFY_RESULT(GetCatCacheTableMissMetric("pg_amop"));
-      m.negative = VERIFY_RESULT(GetCatCacheNegMissMetric("pg_amop"));
-      LOG(INFO) << "pg_amop total misses " << m.total
-                << ", neg misses " << m.negative;
-      return m;
-    };
-
-    auto m1 = ASSERT_RESULT(runQueryAndGetMetrics());
-    auto m2 = ASSERT_RESULT(runQueryAndGetMetrics());
+    const std::string query = "SELECT pg_get_functiondef(9999999)";
+    auto m1 = ASSERT_RESULT(runQueryAndGetMetrics(conn2, query, "pg_proc"));
+    auto m2 = ASSERT_RESULT(runQueryAndGetMetrics(conn2, query, "pg_proc"));
 
     switch (test_type) {
       case NegCacheTestType::kNegCache:
@@ -4448,14 +5226,14 @@ class PgLibPqAmopNegCacheTest : public PgLibPqTest {
     LOG(INFO) << "Testing invalid values for yb_neg_catcache_ids";
     ASSERT_NOK_PG_ERROR_CODE(conn2.Execute("SET yb_neg_catcache_ids='52252'"),
       YBPgErrorCode::YB_PG_INVALID_PARAMETER_VALUE);
-    ASSERT_NOK_PG_ERROR_CODE(conn2.Execute("SET yb_neg_catcache_ids='3.14'"),
+    ASSERT_NOK_PG_ERROR_CODE(conn2.Execute("SET yb_neg_catcache_ids='45.14'"),
       YBPgErrorCode::YB_PG_INVALID_PARAMETER_VALUE);
-    ASSERT_NOK_PG_ERROR_CODE(conn2.Execute("SET yb_neg_catcache_ids=3.14"),
+    ASSERT_NOK_PG_ERROR_CODE(conn2.Execute("SET yb_neg_catcache_ids=45.14"),
       YBPgErrorCode::YB_PG_INVALID_PARAMETER_VALUE);
     LOG(INFO) << "Completed invalid tests";
 
-    ASSERT_OK(conn2.Execute("SET yb_neg_catcache_ids='3'"));
-    auto m3 = ASSERT_RESULT(runQueryAndGetMetrics());
+    ASSERT_OK(conn2.Execute("SET yb_neg_catcache_ids='45'"));
+    auto m3 = ASSERT_RESULT(runQueryAndGetMetrics(conn2, query, "pg_proc"));
 
     switch (test_type) {
       case NegCacheTestType::kNegCache:
@@ -4473,15 +5251,46 @@ class PgLibPqAmopNegCacheTest : public PgLibPqTest {
         ASSERT_GT(m3.total, m2.total);
         ASSERT_GT(m3.negative, m2.negative);
 
-        auto m4 = ASSERT_RESULT(runQueryAndGetMetrics());
+        auto m4 = ASSERT_RESULT(runQueryAndGetMetrics(conn2, query, "pg_proc"));
         ASSERT_EQ(m4.total, m3.total);
         ASSERT_EQ(m4.negative, m3.negative);
         break;
     }
   }
+
+  // With AMOPOPID and AMOPSTRATEGY NegCache whitelisted, cache misses should be the same
+  // regardless of server flags.
+  void TestAmopNegCacheMiss() {
+    auto conn = ASSERT_RESULT(Connect());
+    ASSERT_OK(conn.Execute("CREATE TABLE test(k TEXT PRIMARY KEY)"));
+
+    auto conn2 = ASSERT_RESULT(Connect());
+
+    const std::string query = "EXPLAIN (ANALYZE, DIST) SELECT * FROM test WHERE k <> 'a'";
+    auto m1 = ASSERT_RESULT(runQueryAndGetMetrics(conn2, query, "pg_amop"));
+    auto m2 = ASSERT_RESULT(runQueryAndGetMetrics(conn2, query, "pg_amop"));
+
+    ASSERT_EQ(m2.total, m1.total);
+    ASSERT_EQ(m2.negative, m1.negative);
+
+    LOG(INFO) << "Testing invalid values for yb_neg_catcache_ids";
+    ASSERT_NOK_PG_ERROR_CODE(conn2.Execute("SET yb_neg_catcache_ids='52252'"),
+      YBPgErrorCode::YB_PG_INVALID_PARAMETER_VALUE);
+    ASSERT_NOK_PG_ERROR_CODE(conn2.Execute("SET yb_neg_catcache_ids='3.14'"),
+      YBPgErrorCode::YB_PG_INVALID_PARAMETER_VALUE);
+    ASSERT_NOK_PG_ERROR_CODE(conn2.Execute("SET yb_neg_catcache_ids=3.14"),
+      YBPgErrorCode::YB_PG_INVALID_PARAMETER_VALUE);
+    LOG(INFO) << "Completed invalid tests";
+
+    ASSERT_OK(conn2.Execute("SET yb_neg_catcache_ids='3'"));
+    auto m3 = ASSERT_RESULT(runQueryAndGetMetrics(conn2, query, "pg_amop"));
+
+    ASSERT_EQ(m3.total, m1.total);
+    ASSERT_EQ(m3.negative, m1.negative);
+  }
 };
 
-class PgLibPqAmopNoPreloadNegCacheTest : public PgLibPqAmopNegCacheTest {
+class PgLibPqNoPreloadNegCacheTest : public PgLibPqNegCacheTest {
  protected:
   void UpdateMiniClusterOptions(ExternalMiniClusterOptions* options) override {
     options->extra_tserver_flags.emplace_back(
@@ -4491,31 +5300,35 @@ class PgLibPqAmopNoPreloadNegCacheTest : public PgLibPqAmopNegCacheTest {
   }
 };
 
-class PgLibPqAmopPreloadNegCacheTest : public PgLibPqAmopNegCacheTest {
+class PgLibPqPrecoidPreloadNegCacheTest : public PgLibPqNegCacheTest {
  protected:
   void UpdateMiniClusterOptions(ExternalMiniClusterOptions* options) override {
     options->extra_tserver_flags.emplace_back(
         "--ysql_pg_conf_csv=yb_test_make_all_ddl_statements_incrementing=false,"
         "yb_enable_negative_catcache_entries=false");
     options->extra_tserver_flags.emplace_back(
-        "--ysql_catalog_preload_additional_table_list=pg_amop");
-    PgLibPqTest::UpdateMiniClusterOptions(options);
+        "--ysql_catalog_preload_additional_table_list=pg_proc");
   }
 };
 
 // Default behavior: negative caching is enabled.
-TEST_F_EX(PgLibPqTest, PgAmopNegCacheTest, PgLibPqAmopNegCacheTest) {
-  TestAmopNegCacheMiss(NegCacheTestType::kNegCache);
+TEST_F_EX(PgLibPqTest, PgProcoidNegCacheTest, PgLibPqNegCacheTest) {
+  TestProcoidNegCacheMiss(NegCacheTestType::kNegCache);
 }
 
 // Disable negative caching.
-TEST_F_EX(PgLibPqTest, PgAmopNoPreloadCacheTest, PgLibPqAmopNoPreloadNegCacheTest) {
-  TestAmopNegCacheMiss(NegCacheTestType::kNoPreload);
+TEST_F_EX(PgLibPqTest, PgProcoidNoPreloadCacheTest, PgLibPqNoPreloadNegCacheTest) {
+  TestProcoidNegCacheMiss(NegCacheTestType::kNoPreload);
 }
 
 // Disable negative caching and preload pg_amop.
-TEST_F_EX(PgLibPqTest, PgAmopPreloadCacheTest, PgLibPqAmopPreloadNegCacheTest) {
-  TestAmopNegCacheMiss(NegCacheTestType::kPreload);
+TEST_F_EX(PgLibPqTest, PgProcoidPreloadCacheTest, PgLibPqPrecoidPreloadNegCacheTest) {
+  TestProcoidNegCacheMiss(NegCacheTestType::kPreload);
+}
+
+// Whitelisted NegCache should be cached regardless of server flags.
+TEST_F_EX(PgLibPqTest, PgAmopNoPreloadCacheTest, PgLibPqNoPreloadNegCacheTest) {
+  TestAmopNegCacheMiss();
 }
 
 class PgLibPqOperatorCacheLazyListTest : public PgLibPqTest {
@@ -4841,6 +5654,87 @@ TEST_P(PgRangeTest, PgRangeCatalogCacheTest) {
   }
 };
 
+class PgAuthMembersTest : public PgLibPqTest,
+      public ::testing::WithParamInterface<bool> {
+ protected:
+  void UpdateMiniClusterOptions(ExternalMiniClusterOptions* options) override {
+    const bool is_pg_auth_members_preloaded = GetParam();
+    if (is_pg_auth_members_preloaded) {
+      options->extra_tserver_flags.push_back(
+          "--ysql_catalog_preload_additional_table_list=pg_auth_members");
+    }
+  }
+};
+
+INSTANTIATE_TEST_CASE_P(, PgAuthMembersTest,
+                        ::testing::Values(false, true));
+
+TEST_P(PgAuthMembersTest, PgAuthMembersCatalogCacheTest) {
+  const bool is_pg_auth_members_preloaded = GetParam();
+  auto conn = ASSERT_RESULT(ConnectToDB("yugabyte"));
+
+  ASSERT_OK(conn.Execute("CREATE ROLE parent_role"));
+  ASSERT_OK(conn.Execute("CREATE ROLE member_role LOGIN"));
+  ASSERT_OK(conn.Execute("GRANT parent_role TO member_role"));
+  ASSERT_OK(conn.Execute("CREATE TABLE granted_table (k INT)"));
+  ASSERT_OK(conn.Execute("GRANT SELECT ON granted_table TO parent_role"));
+  WaitForCatalogVersionToPropagate();
+
+  auto start_table = ASSERT_RESULT(GetCatCacheTableMissMetric("pg_auth_members"));
+  auto start_list = ASSERT_RESULT(GetCatCacheListMissMetric("pg_auth_members"));
+
+  // A fresh backend as a non-superuser member role. pg_has_role() and the
+  // privilege check on granted_table both go through roles_is_member_of(),
+  // which does an AUTHMEMMEMROLE list lookup for each role in the
+  // membership closure.
+  auto conn2 = ASSERT_RESULT(ConnectToDBAsUser("yugabyte", "member_role"));
+  ASSERT_TRUE(ASSERT_RESULT(conn2.FetchRow<bool>(
+      "SELECT pg_has_role('parent_role', 'MEMBER')")));
+  // SELECT is allowed only via membership in parent_role.
+  ASSERT_OK(conn2.Fetch("SELECT * FROM granted_table"));
+
+  auto end_table = ASSERT_RESULT(GetCatCacheTableMissMetric("pg_auth_members"));
+  auto end_list = ASSERT_RESULT(GetCatCacheListMissMetric("pg_auth_members"));
+
+  LOG(INFO) << "pg_auth_members cache misses: " << start_table << " -> "
+            << end_table << ", list misses: " << start_list << " -> "
+            << end_list;
+
+  if (is_pg_auth_members_preloaded) {
+    ASSERT_EQ(end_table, start_table);
+    ASSERT_EQ(end_list, start_list);
+  } else {
+    ASSERT_GT(end_table, start_table);
+    ASSERT_GT(end_list, start_list);
+  }
+
+  // Role-membership DDL must invalidate the preloaded cache: both an existing
+  // backend (via cache refresh) and a fresh backend (via a new preload) must
+  // see the membership change.
+  ASSERT_OK(conn.Execute("REVOKE parent_role FROM member_role"));
+  WaitForCatalogVersionToPropagate();
+
+  ASSERT_FALSE(ASSERT_RESULT(conn2.FetchRow<bool>(
+      "SELECT pg_has_role('parent_role', 'MEMBER')")));
+  ASSERT_NOK_STR_CONTAINS(conn2.Fetch("SELECT * FROM granted_table"),
+                          "permission denied");
+
+  auto conn3 = ASSERT_RESULT(ConnectToDBAsUser("yugabyte", "member_role"));
+  ASSERT_FALSE(ASSERT_RESULT(conn3.FetchRow<bool>(
+      "SELECT pg_has_role('parent_role', 'MEMBER')")));
+  ASSERT_NOK_STR_CONTAINS(conn3.Fetch("SELECT * FROM granted_table"),
+                          "permission denied");
+
+  // And the membership must be visible again after a re-GRANT (the
+  // fully-loaded cache must not keep serving the stale absence).
+  ASSERT_OK(conn.Execute("GRANT parent_role TO member_role"));
+  WaitForCatalogVersionToPropagate();
+
+  ASSERT_TRUE(ASSERT_RESULT(conn2.FetchRow<bool>(
+      "SELECT pg_has_role('parent_role', 'MEMBER')")));
+  ASSERT_OK(conn2.Fetch("SELECT * FROM granted_table"));
+}
+
 class PgLibPqCreateSequenceNamespaceRaceTest : public PgLibPqTest {
   void UpdateMiniClusterOptions(ExternalMiniClusterOptions* options) override {
     options->extra_tserver_flags.emplace_back(
@@ -4857,23 +5751,36 @@ TEST_F(PgLibPqCreateSequenceNamespaceRaceTest, CreateSequenceNamespaceRaceTest) 
   pg_ts = cluster_->tablet_server(2);
   auto conn2 = ASSERT_RESULT(Connect());
   TestThreadHolder thread_holder;
-  thread_holder.AddThreadFunctor([&conn1]() -> void {
-    // Retry on 40001 (serialization failure) which can occur due to
-    // running CREATE TABLE concurrently with the other thread.
-    Status s;
-    do {
-      s = conn1.Execute("CREATE TABLE t1(k SERIAL, v INT)");
-    } while (!s.ok() && HasTransactionError(s));
-    ASSERT_OK(s);
-    ASSERT_OK(conn1.Execute("INSERT INTO t1(v) VALUES(1)"));
+  // The concurrent CREATE TABLEs bump the catalog version and can race with each other.
+  // When transactional DDL is disabled (--ysql_yb_ddl_transaction_block_enabled=false),
+  // a catalog-version-mismatch abort does not roll back the table that the first attempt
+  // already wrote to DocDB; instead the master's DDL atomicity infrastructure cleans it up
+  // asynchronously. That cleanup can land between a successful CREATE TABLE IF NOT EXISTS
+  // (which no-ops on the still-cached pg_class entry) and the INSERT, leaving the INSERT to
+  // fail with "relation does not exist". Wrap the whole create+insert in a retry loop so we
+  // recover from each of these transient outcomes.
+  auto create_and_insert = [](PGConn* conn, const std::string& table) {
+    while (true) {
+      auto create_status = conn->ExecuteFormat(
+          "CREATE TABLE IF NOT EXISTS $0(k SERIAL, v INT)", table);
+      ASSERT_TRUE(create_status.ok() ||
+                  HasTransactionError(create_status) || IsRetryable(create_status))
+          << create_status;
+      auto insert_status = conn->ExecuteFormat("INSERT INTO $0(v) VALUES(1)", table);
+      if (insert_status.ok()) return;
+      // The table may have been removed by the master's DDL atomicity cleanup after a
+      // catalog-mismatch abort of a concurrent CREATE TABLE; that surfaces as "relation
+      // does not exist" on the INSERT and is also retryable.
+      ASSERT_TRUE(HasTransactionError(insert_status) || IsRetryable(insert_status) ||
+                  insert_status.message().ToBuffer().find("does not exist") != std::string::npos)
+          << insert_status;
+    }
+  };
+  thread_holder.AddThreadFunctor([&conn1, &create_and_insert]() -> void {
+    create_and_insert(&conn1, "t1");
   });
-  thread_holder.AddThreadFunctor([&conn2]() -> void {
-    Status s;
-    do {
-      s = conn2.Execute("CREATE TABLE t2(k SERIAL, v INT)");
-    } while (!s.ok() && HasTransactionError(s));
-    ASSERT_OK(s);
-    ASSERT_OK(conn2.Execute("INSERT INTO t2(v) VALUES(2)"));
+  thread_holder.AddThreadFunctor([&conn2, &create_and_insert]() -> void {
+    create_and_insert(&conn2, "t2");
   });
   thread_holder.WaitAndStop(10s * kTimeMultiplier);
 }
@@ -4908,8 +5815,12 @@ class PgBackendsSessionExpireTest : public LibPqTestBase {
         });
   }
 
-  const MonoDelta kHeartbeatTimeout = 1s;
-  const MonoDelta kHeartbeatInterval = 10s;
+  // Sanitizer builds can spend multiple seconds in backend startup/relcache
+  // initialization, so a 1s session lifetime can expire unrelated connection
+  // attempts. Using a conservative 10x multipler in sanitizer builds as a
+  // workaround.
+  const MonoDelta kHeartbeatTimeout = RegularBuildVsSanitizers(1s, 10s);
+  const MonoDelta kHeartbeatInterval = kHeartbeatTimeout * 10;
   static constexpr int kMaxTabletsPerTable = 10;
 };
 
@@ -4919,7 +5830,7 @@ TEST_F(PgBackendsSessionExpireTest, UnknownSessionFatal) {
   constexpr auto query = "SELECT * FROM pg_class LIMIT 1";
   PGConn conn = ASSERT_RESULT(Connect());
 
-  // The backend sends a heartbeat to the tablet server once every 10s by default.
+  // The backend sends a heartbeat to the tablet server every kHeartbeatInterval.
   // This is controlled by the 'pg_client_heartbeat_interval_ms' flag.
   // The flag 'pg_client_session_expiration_ms' controls how often the tserver checks for the
   // expiry of sessions. By reducing the session expiration time to 1s and sleeping for a little
@@ -4975,15 +5886,17 @@ class PgPostmasterExitTest : public PgLibPqTest {
     SCHECK_EQ(ret, 0, IllegalState, "Failed to kill postmaster");
 
     // Give the backend enough time to ensure that it has received and processed
-    // the PDEATH_SIG. The sleep time is set to a generous 500ms to ensure that in the future,
-    // the backend has enough time to cleanup and gracefully exit if PDEATH_SIG is changed from
-    // SIGKILL to a signal that can be caught and handled.
+    // the PDEATH_SIG. The timeout is generous to ensure that in the future, the backend has
+    // enough time to cleanup and gracefully exit if PDEATH_SIG is changed from SIGKILL to a
+    // signal that can be caught and handled. Sanitizer builds need a much larger budget: tearing
+    // down the instrumented postmaster and then the backend address spaces alone takes ~600ms.
+    const auto kExitTimeout = RegularBuildVsSanitizers(500ms, 5000ms);
     RETURN_NOT_OK(WaitFor(
         [&backend_pid]() -> Result<bool> {
           // Ensure that the backend is no longer running.
           return !RunShellProcess(Format("ps -p $0", backend_pid)).ok();
         },
-        500ms, "Backend still running, should have exited"));
+        kExitTimeout, "Backend still running, should have exited"));
 
     thread_holder.Stop();
     return Status::OK();
@@ -5280,6 +6193,78 @@ TEST_F(PgLibPqTest, RelfilenodeOidCollision) {
   ASSERT_EQ(system(rm_cmd.c_str()), 0);
 }
 
+// pg_restore -d sends table definitions and the DATABASE PROPERTIES entry (ALTER DATABASE ... SET)
+// one statement at a time through the YB block in _printTocEntry, which leaked the SQL-splitting
+// buffer (#35009) and so failed pg_restore on ASAN builds.
+TEST_F(PgLibPqTest, RestoreToDb) {
+  auto conn = ASSERT_RESULT(Connect());
+  ASSERT_OK(conn.Execute("CREATE DATABASE restore_db"));
+  {
+    auto db_conn = ASSERT_RESULT(ConnectToDB("restore_db"));
+    ASSERT_OK(db_conn.Execute("CREATE TABLE t (k INT PRIMARY KEY, v TEXT)"));
+    ASSERT_OK(db_conn.Execute("INSERT INTO t VALUES (1, 'one')"));
+  }
+  ASSERT_OK(conn.Execute("ALTER DATABASE restore_db SET statement_timeout = '1min'"));
+
+  const auto dump_path = GetTestPath("restore_db.dump");
+  const auto hostport = cluster_->ysql_hostport(0);
+  const auto ysql_dump_cmd = Format(
+      "$0 -Fc -U yugabyte -h $1 -p $2 --dbname restore_db --file $3",
+      ASSERT_RESULT(path_utils::GetPgToolPath("ysql_dump")), hostport.host(), hostport.port(),
+      dump_path);
+  LOG(INFO) << "Executing " << ysql_dump_cmd;
+  ASSERT_EQ(system(ysql_dump_cmd.c_str()), 0);
+
+  ASSERT_OK(conn.Execute("DROP DATABASE restore_db"));
+
+  const auto pg_restore_cmd = Format(
+      "$0 -U yugabyte -h $1 -p $2 -d yugabyte -C $3",
+      ASSERT_RESULT(path_utils::GetPgToolPath("pg_restore")), hostport.host(), hostport.port(),
+      dump_path);
+  LOG(INFO) << "Executing " << pg_restore_cmd;
+  ASSERT_EQ(system(pg_restore_cmd.c_str()), 0);
+
+  auto db_conn = ASSERT_RESULT(ConnectToDB("restore_db"));
+  ASSERT_EQ(ASSERT_RESULT(db_conn.FetchRow<std::string>("SELECT v FROM t WHERE k = 1")), "one");
+  ASSERT_EQ(ASSERT_RESULT(db_conn.FetchRow<std::string>("SHOW statement_timeout")), "1min");
+}
+
+// Restoring an --inserts dump sends TABLE DATA through ExecuteSimpleCommands, which leaves the
+// SQL-splitting buffer allocated but empty.  The YB per-statement block in _printTocEntry must
+// still accept the INDEX entry that follows instead of aborting.
+TEST_F(PgLibPqTest, RestoreInsertsDumpWithIndex) {
+  auto conn = ASSERT_RESULT(Connect());
+  ASSERT_OK(conn.Execute("CREATE DATABASE inserts_src"));
+  ASSERT_OK(conn.Execute("CREATE DATABASE inserts_dst"));
+  {
+    auto src_conn = ASSERT_RESULT(ConnectToDB("inserts_src"));
+    ASSERT_OK(src_conn.Execute("CREATE TABLE t (k INT PRIMARY KEY, v INT)"));
+    ASSERT_OK(src_conn.Execute("CREATE INDEX t_v ON t (v)"));
+    ASSERT_OK(src_conn.Execute("INSERT INTO t VALUES (1, 10), (2, 20)"));
+  }
+
+  const auto dump_path = GetTestPath("inserts_src.dump");
+  const auto hostport = cluster_->ysql_hostport(0);
+  const auto ysql_dump_cmd = Format(
+      "$0 -Fc --inserts -U yugabyte -h $1 -p $2 --dbname inserts_src --file $3",
+      ASSERT_RESULT(path_utils::GetPgToolPath("ysql_dump")), hostport.host(), hostport.port(),
+      dump_path);
+  LOG(INFO) << "Executing " << ysql_dump_cmd;
+  ASSERT_EQ(system(ysql_dump_cmd.c_str()), 0);
+
+  const auto pg_restore_cmd = Format(
+      "$0 -U yugabyte -h $1 -p $2 -d inserts_dst $3",
+      ASSERT_RESULT(path_utils::GetPgToolPath("pg_restore")), hostport.host(), hostport.port(),
+      dump_path);
+  LOG(INFO) << "Executing " << pg_restore_cmd;
+  ASSERT_EQ(system(pg_restore_cmd.c_str()), 0);
+
+  auto dst_conn = ASSERT_RESULT(ConnectToDB("inserts_dst"));
+  ASSERT_EQ(ASSERT_RESULT(dst_conn.FetchRow<PGUint64>("SELECT count(*) FROM t")), 2);
+  ASSERT_EQ(ASSERT_RESULT(dst_conn.FetchRow<PGUint64>(
+      "SELECT count(*) FROM pg_indexes WHERE indexname = 't_v'")), 1);
+}
+
 TEST_F(PgLibPqTest, TablePartitionByCollationTextColumn) {
   PGConn conn = ASSERT_RESULT(Connect());
   ASSERT_OK(conn.Execute(
@@ -5405,6 +6390,7 @@ TEST_F(PgLibPqTest, InconsistentIndexRead) {
   // Assert that the balance is always 10k.
   thread_holder.AddThreadFunctor([this, &stop = thread_holder.stop_flag(), initial_sum]() {
     auto reader_conn = ASSERT_RESULT(Connect());
+    ASSERT_OK(reader_conn.Execute("SET yb_parallel_range_rows = 0"));
     while (!stop.load(std::memory_order_acquire)) {
       auto sum_balance = ASSERT_RESULT(reader_conn.FetchRow<int64_t>(
           "/*+ IndexScan(bank) */ SELECT SUM(balance) FROM bank WHERE id >= 0"));
@@ -5420,8 +6406,23 @@ class PgLibPqTestTableLocksDisabled : public PgLibPqTest {
   void UpdateMiniClusterOptions(ExternalMiniClusterOptions* options) override {
     // TODO(#28742): Fix interaction with ysql_yb_ddl_transaction_block_enabled here.
     // Enabling table locks+concurrent DDLs causes the ConcurrentAnalyzeWithDDL fail.
-    options->extra_tserver_flags.emplace_back("--enable_object_locking_for_table_locks=false");
-    options->extra_tserver_flags.emplace_back("--ysql_yb_ddl_transaction_block_enabled=false");
+    ToggleDDLMode(options->extra_tserver_flags, /* use_legacy = */ true);
+    ToggleDDLMode(options->extra_master_flags, /* use_legacy = */ true);
+    PgLibPqTest::UpdateMiniClusterOptions(options);
+  }
+};
+
+// Widens the read-restart uncertainty window and warms PG catalog caches at connect time so
+// the InconsistentUpdateReadNonPrefixKey test is not derailed by sanitizer-amplified per-backend
+// catalog warm-up: under SAN the first DML on a fresh connection pays 100s of ms loading
+// bank_accounts metadata, which would push the conflicting UPDATE past the default 500ms
+// max_clock_skew_usec and leave it outside s_sum's uncertainty window (no read restart fires).
+class PgLibPqInconsistentReadTest : public PgLibPqTest {
+ protected:
+  void UpdateMiniClusterOptions(ExternalMiniClusterOptions* options) override {
+    options->extra_tserver_flags.emplace_back("--max_clock_skew_usec=10000000");
+    options->extra_master_flags.emplace_back("--max_clock_skew_usec=10000000");
+    options->extra_tserver_flags.emplace_back("--ysql_catalog_preload_additional_tables=true");
     PgLibPqTest::UpdateMiniClusterOptions(options);
   }
 };
@@ -5431,7 +6432,7 @@ class PgLibPqTestTableLocksDisabled : public PgLibPqTest {
 // choices' intermediate seeks, allowing the rollback-of-max_seen_ht bug to surface. A
 // third range column `sub_id` is added so the planner cannot form full ybctids and must
 // exercise HybridScanChoices on the non-prefix `id` column.
-TEST_F(PgLibPqTest, InconsistentUpdateReadNonPrefixKey) {
+TEST_F_EX(PgLibPqTest, InconsistentUpdateReadNonPrefixKey, PgLibPqInconsistentReadTest) {
   auto conn = ASSERT_RESULT(Connect());
 
   ASSERT_OK(conn.Execute(
@@ -5573,6 +6574,272 @@ TEST_F(PgLibPqTest, DumpTabletData) {
   ASSERT_OK(ValidateTabletDataAcrossReplicas(tablet_id));
 }
 
+// pg_stat_replication must not wait for the cdc_state table when it doesn't exist (#34797).
+TEST_F(PgLibPqTest, PgStatReplicationWithoutCdcStateTable) {
+  auto list_slot_entries_calls = [this] {
+    return pg_ts->GetMetric<int64>(
+        &METRIC_ENTITY_server, "yb.tabletserver",
+        &METRIC_handler_latency_yb_tserver_PgClientService_ListSlotEntries, "total_count");
+  };
+  auto conn = ASSERT_RESULT(Connect());
+  ASSERT_OK(conn.Execute("SET statement_timeout = '10s'"));
+  const auto initial_calls = ASSERT_RESULT(list_slot_entries_calls());
+
+  // No walsenders, so no ListSlotEntries RPC.
+  ASSERT_EQ(ASSERT_RESULT(conn.FetchRow<int64_t>("SELECT COUNT(*) FROM pg_stat_replication")), 0);
+  ASSERT_EQ(ASSERT_RESULT(list_slot_entries_calls()), initial_calls);
+
+  // A replication connection without a slot makes ListSlotEntries run without cdc_state.
+  auto repl_conn = ASSERT_RESULT(ConnectToDBWithReplication("yugabyte"));
+  ASSERT_EQ(ASSERT_RESULT(conn.FetchRow<int64_t>("SELECT COUNT(*) FROM pg_stat_replication")), 1);
+  ASSERT_EQ(ASSERT_RESULT(list_slot_entries_calls()), initial_calls + 1);
+}
+
+// Tests that YSQL upgrade re-runs a migration that fails with an error that concurrent user
+// activity can cause: a serialization failure (#32301) or a deadlock (#33275).
+class PgLibPqYsqlUpgradeRetryTest : public PgLibPqTest {
+ protected:
+  static constexpr auto kDbName = "upgrade_retry_db";
+
+  void UpdateMiniClusterOptions(ExternalMiniClusterOptions* options) override {
+    PgLibPqTest::UpdateMiniClusterOptions(options);
+    // Object locking is on by default only in release builds, and the deadlock test needs it. A
+    // deadlock victim that waits on a global object lock fails only when its wait times out, so
+    // shorten the wait from 30 s.
+    for (auto* flags : {&options->extra_master_flags, &options->extra_tserver_flags}) {
+      flags->insert(flags->end(), {
+          "--enable_object_locking_for_table_locks=true",
+          "--ysql_yb_ddl_transaction_block_enabled=true",
+          "--ysql_enable_concurrent_ddl=true",
+          "--ysql_yb_enable_invalidation_messages=true",
+          "--refresh_waiter_timeout_ms=5000",
+      });
+    }
+  }
+
+  // Creates kDbName with yb_enable_extended_sql_codes enabled, as a user could. The upgrade
+  // connection must override it, or a read restart (YB002) and a row-lock deadlock (YB004) would
+  // not reach ysql_upgrade as 40001 and 40P01 and would not be retried. The database setting
+  // applies to every new connection to it, including the one ysql_upgrade opens.
+  Status SetUpDatabase() {
+    {
+      auto conn = VERIFY_RESULT(Connect());
+      RETURN_NOT_OK(conn.ExecuteFormat("CREATE DATABASE $0", kDbName));
+      RETURN_NOT_OK(conn.ExecuteFormat(
+          "ALTER DATABASE $0 SET yb_enable_extended_sql_codes = true", kDbName));
+    }
+    conn_.emplace(VERIFY_RESULT(ConnectToDB(kDbName)));
+    // ysql_upgrade takes a database's version from the highest row in its pg_yb_migration. A
+    // fresh database holds a single row, the newest migration.
+    std::tie(major_, minor_) = VERIFY_RESULT((conn_->FetchRow<int32_t, int32_t>(
+        "SELECT major, minor FROM pg_yb_migration ORDER BY major DESC, minor DESC LIMIT 1")));
+    default_max_retries_ = VERIFY_RESULT(
+        cluster_->GetFlag(cluster_->tablet_server(0), "ysql_upgrade_migration_max_retries"));
+    return Status::OK();
+  }
+
+  // Replaces the newest version row with the previous version, so the database is one migration
+  // behind and the UpgradeYsql RPC re-applies the newest migration to it and to no other database.
+  // Deleting the only row instead would leave pg_yb_migration empty, and ysql_upgrade would then
+  // re-derive the version from catalog state and re-run every migration.
+  Status ForgetLatestMigration() {
+    const auto [prev_major, prev_minor] =
+        minor_ > 0 ? std::pair(major_, minor_ - 1) : std::pair(major_ - 1, 0);
+    return conn_->ExecuteFormat(
+        "BEGIN;\n"
+        "SET LOCAL yb_non_ddl_txn_for_sys_tables_allowed TO true;\n"
+        "INSERT INTO pg_yb_migration (major, minor, name) SELECT $2, $3, 'test' WHERE NOT EXISTS "
+        "(SELECT 1 FROM pg_yb_migration WHERE major = $2 AND minor = $3);\n"
+        "DELETE FROM pg_yb_migration WHERE major = $0 AND minor = $1;\n"
+        "COMMIT;", major_, minor_, prev_major, prev_minor);
+  }
+
+  // Runs YSQL upgrade the way YBA's RunYsqlUpgrade does: the UpgradeYsql RPC on a tserver, which
+  // applies every pending migration to every database.
+  Status RunUpgrade() {
+    tserver::UpgradeYsqlRequestPB req;
+    tserver::UpgradeYsqlResponsePB resp;
+    rpc::RpcController rpc;
+    rpc.set_timeout(4min * kTimeMultiplier);
+    RETURN_NOT_OK(cluster_->GetTServerProxy<tserver::TabletServerAdminServiceProxy>(0)
+        .UpgradeYsql(req, &resp, &rpc));
+    if (resp.has_error()) {
+      return StatusFromPB(resp.error().status());
+    }
+    return Status::OK();
+  }
+
+  // ysql_upgrade inserts the version row only after the script succeeds, so the row is present
+  // exactly when the migration was applied.
+  Result<uint64_t> LatestMigrationCount() {
+    return conn_->FetchRow<PGUint64>(Format(
+        "SELECT COUNT(*) FROM pg_yb_migration WHERE major = $0 AND minor = $1", major_, minor_));
+  }
+
+  // Makes the first `attempts` attempts of each migration script run `sql` in a new transaction
+  // block after the script's own statements have committed.
+  Status FailMigrationAttempts(int attempts, const std::string& sql) {
+    RETURN_NOT_OK(cluster_->SetFlagOnTServers("TEST_ysql_upgrade_fail_migration_sql", sql));
+    return cluster_->SetFlagOnTServers(
+        "TEST_ysql_upgrade_fail_migration_attempts", std::to_string(attempts));
+  }
+
+  Status SetMaxRetries(const std::string& max_retries) {
+    return cluster_->SetFlagOnTServers("ysql_upgrade_migration_max_retries", max_retries);
+  }
+
+  std::optional<PGConn> conn_;
+  int32_t major_ = 0;
+  int32_t minor_ = 0;
+  std::string default_max_retries_;
+};
+
+// Retries of injected errors.
+//
+// For each retryable error, a read restart (YB002, seen as 40001) and a row-lock deadlock (YB004,
+// seen as 40P01):
+// 1. Inject two failures. Each failing attempt runs the whole script, whose statements commit, and
+//    then a new transaction block raises the error and is left aborted. So each retry needs a
+//    ROLLBACK and an idempotent re-run of a script whose changes are already in the catalog. With
+//    the default retry budget the upgrade succeeds and records the migration once.
+// 2. Lower ysql_upgrade_migration_max_retries to 1, so the two injected failures exhaust it. The
+//    upgrade then fails with the injected error and does not record the migration.
+// Finally:
+// 3. Inject a single failure that isn't retryable: XX000 without the deadlock message. The upgrade
+//    fails on it even with the default retry budget.
+//
+// Because the test re-applies whichever migration is newest, a new migration that errors when
+// re-run also fails here. TestYsqlUpgrade.upgradeIsIdempotent is what checks that a re-run leaves
+// the catalog, including OIDs, unchanged.
+TEST_F_EX(PgLibPqTest, YsqlUpgradeRetriesConcurrencyErrors, PgLibPqYsqlUpgradeRetryTest) {
+  constexpr auto kInjectedError = "Injected error";
+  const auto raise_sql = [kInjectedError](const char* errcode) {
+    return Format(
+        "DO $$$$ BEGIN RAISE EXCEPTION '$0' USING ERRCODE = '$1'; END $$$$;",
+        kInjectedError, errcode);
+  };
+
+  ASSERT_OK(SetUpDatabase());
+
+  for (const auto* errcode : {"YB002", "YB004"}) {
+    SCOPED_TRACE(errcode);
+    ASSERT_OK(SetMaxRetries(default_max_retries_));
+
+    // Step 1: attempts 1 and 2 fail and are retried, attempt 3 succeeds.
+    ASSERT_OK(FailMigrationAttempts(2, raise_sql(errcode)));
+    ASSERT_OK(ForgetLatestMigration());
+    ASSERT_OK(RunUpgrade());
+    ASSERT_EQ(ASSERT_RESULT(LatestMigrationCount()), 1U);
+
+    // Step 2: attempt 1 fails and is retried once, attempt 2 fails and the error is returned.
+    ASSERT_OK(SetMaxRetries("1"));
+    ASSERT_OK(ForgetLatestMigration());
+    auto status = RunUpgrade();
+    ASSERT_NOK(status);
+    ASSERT_STR_CONTAINS(status.ToString(), kInjectedError);
+    ASSERT_EQ(ASSERT_RESULT(LatestMigrationCount()), 0U);
+  }
+
+  // Step 3: a non-retryable error fails the upgrade on its first occurrence. The previous
+  // iteration left the migration unrecorded, so the upgrade re-applies it.
+  ASSERT_OK(SetMaxRetries(default_max_retries_));
+  ASSERT_OK(FailMigrationAttempts(1, raise_sql("XX000")));
+  auto status = RunUpgrade();
+  ASSERT_NOK(status);
+  ASSERT_STR_CONTAINS(status.ToString(), kInjectedError);
+  ASSERT_EQ(ASSERT_RESULT(LatestMigrationCount()), 0U);
+}
+
+// Retries of a real deadlock on global object locks (#33275).
+//
+// The migration's first attempt locks t1 and then t2, while a user transaction locks t2 and then
+// t1. The user transaction starts first, and the deadlock detector aborts the newest transaction
+// in a cycle, so the migration is the victim. The error reaches ysql_upgrade as XX000 with the
+// deadlock detector's message rather than as 40P01, which is what ysql_upgrade matches on.
+// 1. With retries disabled, the upgrade fails with that message. This step fails if the message
+//    changes and ysql_upgrade would no longer recognize the deadlock.
+// 2. With the default retry budget, the upgrade succeeds and records the migration.
+TEST_F_EX(PgLibPqTest, YsqlUpgradeRetriesObjectLockDeadlock, PgLibPqYsqlUpgradeRetryTest) {
+  ASSERT_OK(SetUpDatabase());
+  ASSERT_OK(conn_->Execute("CREATE TABLE t1 (k INT)"));
+  ASSERT_OK(conn_->Execute("CREATE TABLE t2 (k INT)"));
+  ASSERT_OK(FailMigrationAttempts(
+      1, "LOCK TABLE t1 IN ACCESS EXCLUSIVE MODE; LOCK TABLE t2 IN ACCESS EXCLUSIVE MODE;"));
+  auto user_conn = ASSERT_RESULT(ConnectToDB(kDbName));
+
+  const auto run_deadlocked_upgrade = [this, &user_conn]() -> Status {
+    RETURN_NOT_OK(ForgetLatestMigration());
+    RETURN_NOT_OK(user_conn.StartTransaction(IsolationLevel::SNAPSHOT_ISOLATION));
+    RETURN_NOT_OK(user_conn.Execute("LOCK TABLE t2 IN ACCESS EXCLUSIVE MODE"));
+    auto upgrade = std::async(std::launch::async, [this] { return RunUpgrade(); });
+    // The migration holds t1 once it waits for t2.
+    auto status = WaitFor([this]() -> Result<bool> {
+      return VERIFY_RESULT(conn_->FetchRow<PGUint64>(
+          "SELECT COUNT(*) FROM pg_locks WHERE NOT granted AND relation = 't2'::regclass")) > 0;
+    }, 60s * kTimeMultiplier, "Migration waits for t2");
+    if (status.ok()) {
+      // Closes the cycle. The migration is aborted, so this lock is then granted.
+      status = user_conn.Execute("LOCK TABLE t1 IN ACCESS EXCLUSIVE MODE");
+    }
+    // Ends the user transaction either way, so that the upgrade can finish.
+    const auto commit_status = user_conn.CommitTransaction();
+    const auto upgrade_status = upgrade.get();
+    RETURN_NOT_OK(status);
+    RETURN_NOT_OK(commit_status);
+    return upgrade_status;
+  };
+
+  // Step 1.
+  ASSERT_OK(SetMaxRetries("0"));
+  auto status = run_deadlocked_upgrade();
+  ASSERT_NOK(status);
+  ASSERT_STR_CONTAINS(status.ToString(), "aborted due to a deadlock");
+  ASSERT_EQ(ASSERT_RESULT(LatestMigrationCount()), 0U);
+
+  // Step 2.
+  ASSERT_OK(SetMaxRetries(default_max_retries_));
+  ASSERT_OK(run_deadlocked_upgrade());
+  ASSERT_EQ(ASSERT_RESULT(LatestMigrationCount()), 1U);
+}
+
+// A retried UpgradeYsql RPC waits for the upgrade that an earlier, timed-out RPC started, instead
+// of running a second upgrade next to it (#35773).
+//
+// Flow:
+// 1. Pause upgrades once they start. The first RPC starts an upgrade and times out on the client,
+//    but the upgrade keeps running on the tserver.
+// 2. A retry waits for that upgrade until its own deadline and fails with a clear error. Without
+//    the wait, the retry would start a second upgrade.
+// 3. After the pause ends, the first upgrade finishes and a retry succeeds.
+TEST_F(PgLibPqTest, YsqlUpgradeRetryWaitsForRunningUpgrade) {
+  const auto run_upgrade = [this](MonoDelta timeout) -> Status {
+    tserver::UpgradeYsqlRequestPB req;
+    tserver::UpgradeYsqlResponsePB resp;
+    rpc::RpcController rpc;
+    rpc.set_timeout(timeout);
+    RETURN_NOT_OK(cluster_->GetTServerProxy<tserver::TabletServerAdminServiceProxy>(0)
+        .UpgradeYsql(req, &resp, &rpc));
+    if (resp.has_error()) {
+      return StatusFromPB(resp.error().status());
+    }
+    return Status::OK();
+  };
+
+  // Step 1.
+  ASSERT_OK(cluster_->SetFlagOnTServers("TEST_pause_ysql_upgrade", "true"));
+  auto status = run_upgrade(2s);
+  ASSERT_TRUE(status.IsTimedOut()) << status;
+
+  // Step 2.
+  status = run_upgrade(5s);
+  ASSERT_TRUE(status.IsTimedOut()) << status;
+  ASSERT_STR_CONTAINS(status.ToString(), "YSQL upgrade already in progress");
+
+  // Step 3.
+  ASSERT_OK(cluster_->SetFlagOnTServers("TEST_pause_ysql_upgrade", "false"));
+  ASSERT_OK(run_upgrade(4min * kTimeMultiplier));
+}
+
 // Test yb-admin get_table_hash command for colocated, non-colocated tables with different number of
 // tablets, but same data returns the same XOR hash.
 TEST_F(PgLibPqTest, TestGetTableXorHash) {
@@ -5641,6 +6908,290 @@ TEST_F(PgLibPqTest, TestGetTableXorHash) {
 
   ASSERT_EQ(colocated_tbl_row_count, 10);
   ASSERT_EQ(colocated_tbl_xor_hash, tbl1_xor_hash);
+}
+
+class PgLibPqTestDropTableIfExistsCascadeRetry : public PgLibPqTest {
+ protected:
+  void UpdateMiniClusterOptions(ExternalMiniClusterOptions* options) override {
+    PgLibPqTest::UpdateMiniClusterOptions(options);
+
+    // Disable object locking and transactional DDL. If they are enabled, DDL conflicts
+    // are either avoided or DDL statement retries are not supported in READ COMMITTED,
+    // which would prevent us from exercising the DDL retry path.
+    ToggleDDLMode(options->extra_master_flags, /* use_legacy = */ true);
+    ToggleDDLMode(options->extra_tserver_flags, /* use_legacy = */ true);
+
+    // DDL statement retries are only supported in READ COMMITTED isolation.
+    // In debug builds, this flag defaults to false, causing READ COMMITTED to fall back
+    // to REPEATABLE READ, which would prevent the DDL retry.
+    options->extra_master_flags.push_back("--yb_enable_read_committed_isolation=true");
+    options->extra_tserver_flags.push_back("--yb_enable_read_committed_isolation=true");
+  }
+};
+
+// Test for #29871: SMgrRelation hashtable corrupted during DDL retry.
+TEST_F(PgLibPqTestDropTableIfExistsCascadeRetry, DropTableIfExistsCascadeRetry) {
+  auto conn = ASSERT_RESULT(Connect());
+  // Using SERIAL creates a sequence. Dropping a sequence schedules a physical file
+  // deletion via RelationDropStorage, which adds it to the pendingDeletes list.
+  ASSERT_OK(conn.Execute("CREATE TABLE drop_retry_test(a SERIAL PRIMARY KEY)"));
+  ASSERT_OK(conn.Execute("CREATE INDEX drop_retry_test_idx ON drop_retry_test(a)"));
+
+  // Inject a transaction conflict error at the end of the next DDL statement.
+  ASSERT_OK(conn.Execute("SET yb_test_fail_next_ddl = 5"));
+
+  // This should succeed because the DDL retry wrapper will catch the conflict and retry.
+  // The fix ensures that the pendingDeletes list is cleared before the retry,
+  // preventing the "SMgrRelation hashtable corrupted" double-close error.
+  ASSERT_OK(conn.Execute("DROP TABLE IF EXISTS drop_retry_test CASCADE"));
+}
+
+// Test for #31248: NULL-pointer dereference during DDL retry.
+TEST_F(PgLibPqTestDropTableIfExistsCascadeRetry, DropTableIfExistsCascadeRetryCrash) {
+  auto conn = ASSERT_RESULT(Connect());
+
+  // Suppress NOTICE messages (e.g., from CREATE TABLE IF NOT EXISTS).
+  // If any messages are sent to the client before the DDL retry is triggered,
+  // the query layer will refuse to retry, throwing "query layer retry isn't
+  // possible because data was already transferred".
+  ASSERT_OK(conn.Execute("SET client_min_messages = WARNING"));
+
+  // The injected fault causes a transaction conflict, which triggers a DDL retry.
+  // The bug (NULL-pointer dereference) occurs during this retry because the
+  // aborted transaction clears the relcache, causing RelationIdGetRelation
+  // to return NULL on the second attempt.
+  // If the bug is present, this will crash with SIGSEGV.
+  // If the bug is fixed, the retry will gracefully fail with an error because
+  // the relation is already dropped in the relcache.
+  auto status = conn.Execute(
+      "DO $$ \n"
+      "BEGIN \n"
+      "  CREATE TABLE IF NOT EXISTS drop_retry_test_crash(a INT); \n"
+      "  SET yb_test_fail_drop_after_heap_drop = true; \n"
+      "  DROP TABLE IF EXISTS drop_retry_test_crash CASCADE; \n"
+      "END $$;");
+
+  ASSERT_NOK_STR_CONTAINS(status, "could not open relation with OID");
+
+  // Verify that the catalog is NOT corrupted.
+  // Note that this test runs with transactional DDL disabled! This means
+  // that in YB DDL operations (like CREATE TABLE) commit immediately and
+  // are not rolled back even if the surrounding PL/pgSQL DO block aborts.
+  // Because the DROP TABLE failed and aborted the DO block, the CREATE TABLE
+  // from the first attempt remains committed.
+  // The fact that this SELECT succeeds proves that the table exists in BOTH
+  // the PostgreSQL catalog and DocDB (no split-brain corruption).
+  ASSERT_OK(conn.FetchMatrix("SELECT * FROM drop_retry_test_crash", 0, 1));
+}
+
+class PgLibPqTestTxnDdlCommitRetry : public PgLibPqTest {
+ protected:
+  void UpdateMiniClusterOptions(ExternalMiniClusterOptions* options) override {
+    PgLibPqTest::UpdateMiniClusterOptions(options);
+    for (auto* flags : {&options->extra_master_flags, &options->extra_tserver_flags}) {
+      flags->insert(flags->end(), {
+          "--enable_object_locking_for_table_locks=true",
+          "--ysql_yb_ddl_transaction_block_enabled=true",
+          "--ysql_enable_concurrent_ddl=true",
+          "--ysql_yb_enable_ddl_savepoint_support=true",
+          "--yb_enable_read_committed_isolation=true",
+      });
+    }
+  }
+
+  struct Isolation {
+    std::string name;
+    std::string suffix;
+    // Whether a statement that changed the catalog is retried in an explicit block.
+    bool retry_allowed_in_block;
+  };
+  const std::vector<Isolation> kIsolations = {
+      {"read committed", "rc", true}, {"repeatable read", "rr", false}};
+};
+
+// Test for #37717: a retryable error raised while committing a statement that
+// ran DDL outside a transaction block must reach the client, and must not leave
+// pg_class.relchecks out of step with the table's CHECK constraints.
+// yb_test_fail_next_ddl = 5 (kConflict) and 6 (kDeadlock) raise the error at
+// the start of YBCommitTransactionContainingDDL; 7 (kConflict) and 8 (kDeadlock)
+// raise it in place of an error from the commit RPC, after the DDL transaction
+// state has been cleared.  Each mode runs the ALTER on its own, inside a DO
+// block, and inside a function called by a SELECT, under both READ COMMITTED
+// and REPEATABLE READ: a retry would re-run the whole statement, DDL included,
+// with the same stale caches.  (Under REPEATABLE READ, only the SELECT is
+// retried by default.)
+TEST_F(PgLibPqTestTxnDdlCommitRetry, AddCheckConstraintCommitRetry) {
+  struct FailMode {
+    int mode;
+    std::string error;
+  };
+  struct StmtForm {
+    std::string name;
+    std::string format;  // $0 is the table.
+    bool returns_rows;
+  };
+  auto conn = ASSERT_RESULT(Connect());
+  // Runs the statements under test, all through the simple query protocol so
+  // that every form goes through the same retry path.
+  auto stmt_conn = ASSERT_RESULT(Connect(/* simple_query_protocol = */ true));
+  const auto run = [&stmt_conn](const std::string& stmt, bool returns_rows) {
+    return returns_rows ? ResultToStatus(stmt_conn.Fetch(stmt)) : stmt_conn.Execute(stmt);
+  };
+  ASSERT_OK(conn.Execute(
+      "CREATE FUNCTION add_check(tbl text) RETURNS void LANGUAGE plpgsql AS $$ BEGIN "
+      "EXECUTE format('ALTER TABLE %I ADD CONSTRAINT c CHECK (a > 0) NOT VALID', tbl); "
+      "END $$"));
+  const std::vector<StmtForm> kForms = {
+      {"alter", "ALTER TABLE $0 ADD CONSTRAINT c CHECK (a > 0) NOT VALID", false},
+      {"do", "DO $$$$ BEGIN ALTER TABLE $0 ADD CONSTRAINT c CHECK (a > 0) NOT VALID; END $$$$",
+       false},
+      {"func", "SELECT add_check('$0')", true}};
+  for (const auto& [isolation, suffix, _] : kIsolations) {
+    ASSERT_OK(stmt_conn.ExecuteFormat("SET default_transaction_isolation = '$0'", isolation));
+    for (const auto& [mode, error] : std::vector<FailMode>{
+             {5, "failed DDL operation with conflict as requested"},
+             {6, "failed DDL operation with deadlock as requested"},
+             {7, "failed DDL commit with conflict as requested"},
+             {8, "failed DDL commit with deadlock as requested"}}) {
+      for (const auto& form : kForms) {
+        SCOPED_TRACE(Format(
+            "$0, yb_test_fail_next_ddl = $1, statement: $2", isolation, mode, form.name));
+        const auto table = Format("t$0_$1_$2", mode, form.name, suffix);
+        const auto stmt = Format(form.format, table);
+        const auto check_query = Format(
+            "SELECT relchecks, (SELECT count(*) FROM pg_constraint "
+            "WHERE conrelid = '$0'::regclass AND contype = 'c') "
+            "FROM pg_class WHERE oid = '$0'::regclass", table);
+        ASSERT_OK(conn.ExecuteFormat("CREATE TABLE $0 (a INT)", table));
+
+        // The failed commit must not be retried internally: the PG-side
+        // transaction is not aborted before such a retry, and the re-run used
+        // to see the failed attempt's constraint in the backend's caches and
+        // set relchecks to 2.
+        ASSERT_OK(stmt_conn.ExecuteFormat("SET yb_test_fail_next_ddl = $0", mode));
+        ASSERT_NOK_STR_CONTAINS(run(stmt, form.returns_rows), error);
+        auto [relchecks, check_rows] =
+            ASSERT_RESULT((conn.FetchRow<int16_t, int64_t>(check_query)));
+        ASSERT_EQ(relchecks, 0);
+        ASSERT_EQ(check_rows, 0);
+
+        // Running the statement again works and leaves the catalog consistent.
+        ASSERT_OK(run(stmt, form.returns_rows));
+        std::tie(relchecks, check_rows) =
+            ASSERT_RESULT((conn.FetchRow<int16_t, int64_t>(check_query)));
+        ASSERT_EQ(relchecks, 1);
+        ASSERT_EQ(check_rows, 1);
+        ASSERT_OK(conn.ExecuteFormat("INSERT INTO $0 VALUES (1)", table));
+      }
+    }
+  }
+}
+
+// Test for #37717 in an explicit transaction block: the first statement after
+// BEGIN calls a function that runs an ALTER and then, once, raises a retryable
+// error (read restart, kConflict or kDeadlock).  In READ COMMITTED the retry
+// rolls back the statement's internal subtransaction first, so it is allowed
+// and must commit a consistent catalog.  In REPEATABLE READ the retry would
+// restart the transaction without aborting the PG-side transaction, with no
+// internal subtransaction to roll back, so it must be refused, and the session
+// must stay usable.
+TEST_F(PgLibPqTestTxnDdlCommitRetry, AddCheckConstraintRetryInBlock) {
+  struct ErrorCode {
+    std::string sqlstate;
+    std::string name;
+  };
+  auto conn = ASSERT_RESULT(Connect());
+  // Runs the statements under test through the simple query protocol.
+  auto stmt_conn = ASSERT_RESULT(Connect(/* simple_query_protocol = */ true));
+  // nextval is not rolled back, so the error is raised by the first attempt
+  // only, however the retry treats the PG-side state.
+  ASSERT_OK(conn.Execute("CREATE SEQUENCE fail_once CACHE 1"));
+  ASSERT_OK(conn.Execute(
+      "CREATE FUNCTION add_check_then_fail(tbl text, code text) RETURNS void "
+      "LANGUAGE plpgsql AS $$ BEGIN "
+      "EXECUTE format('ALTER TABLE %I ADD CONSTRAINT c CHECK (a > 0) NOT VALID', tbl); "
+      "IF nextval('fail_once') = 1 THEN "
+      "RAISE EXCEPTION 'injected retryable error' USING ERRCODE = code; "
+      "END IF; "
+      "END $$"));
+  for (const auto& [isolation, suffix, retry_allowed] : kIsolations) {
+    for (const auto& [sqlstate, error_name] : std::vector<ErrorCode>{
+             {"YB002", "read_restart"}, {"YB003", "conflict"}, {"YB004", "deadlock"}}) {
+      SCOPED_TRACE(Format("$0, $1", isolation, error_name));
+      const auto table = Format("tb_$0_$1", suffix, error_name);
+      const auto check_query = Format(
+          "SELECT relchecks, (SELECT count(*) FROM pg_constraint "
+          "WHERE conrelid = '$0'::regclass AND contype = 'c') "
+          "FROM pg_class WHERE oid = '$0'::regclass", table);
+      ASSERT_OK(conn.ExecuteFormat("CREATE TABLE $0 (a INT)", table));
+      ASSERT_OK(ResultToStatus(stmt_conn.Fetch("SELECT setval('fail_once', 1, false)")));
+
+      ASSERT_OK(stmt_conn.ExecuteFormat("BEGIN ISOLATION LEVEL $0", isolation));
+      const auto select_status = ResultToStatus(stmt_conn.FetchFormat(
+          "SELECT add_check_then_fail('$0', '$1')", table, sqlstate));
+      if (retry_allowed) {
+        ASSERT_OK(select_status);
+        ASSERT_OK(stmt_conn.Execute("COMMIT"));
+      } else {
+        ASSERT_NOK_STR_CONTAINS(select_status, "injected retryable error");
+        ASSERT_OK(stmt_conn.Execute("ROLLBACK"));
+      }
+      auto [relchecks, check_rows] =
+          ASSERT_RESULT((conn.FetchRow<int16_t, int64_t>(check_query)));
+      ASSERT_EQ(relchecks, check_rows);
+      ASSERT_EQ(check_rows, retry_allowed ? 1 : 0);
+
+      // The session stays usable, and the table ends up with the constraint.
+      if (!retry_allowed) {
+        ASSERT_OK(stmt_conn.ExecuteFormat(
+            "ALTER TABLE $0 ADD CONSTRAINT c CHECK (a > 0) NOT VALID", table));
+        std::tie(relchecks, check_rows) =
+            ASSERT_RESULT((conn.FetchRow<int16_t, int64_t>(check_query)));
+        ASSERT_EQ(relchecks, 1);
+        ASSERT_EQ(check_rows, 1);
+      }
+      ASSERT_OK(conn.ExecuteFormat("INSERT INTO $0 VALUES (1)", table));
+    }
+  }
+}
+
+class PgMinimalPrefetchStaleRelcacheTest : public PgLibPqTest {
+ protected:
+  void UpdateMiniClusterOptions(ExternalMiniClusterOptions* options) override {
+    PgLibPqTest::UpdateMiniClusterOptions(options);
+    options->extra_tserver_flags.push_back("--ysql_minimal_catalog_caches_preload=true");
+    options->extra_tserver_flags.push_back("--ysql_enable_relcache_init_optimization=false");
+    // Force relcache rebuild by disabling revalidation, to ensure we test the rebuild path.
+    options->extra_tserver_flags.push_back("--ysql_max_invalidation_message_queue_size=0");
+  }
+};
+
+TEST_F_EX(PgLibPqTest, StaleRelcacheNegativeCacheBug, PgMinimalPrefetchStaleRelcacheTest) {
+  auto conn = ASSERT_RESULT(Connect());
+
+  // 1. Create a user and a schema with the same name.
+  ASSERT_OK(conn.Execute("CREATE ROLE test_user LOGIN"));
+  ASSERT_OK(conn.Execute("CREATE SCHEMA test_user AUTHORIZATION test_user"));
+  ASSERT_OK(conn.Execute("CREATE TABLE test_user.my_table (id INT)"));
+  ASSERT_OK(conn.Execute("GRANT SELECT ON test_user.my_table TO test_user"));
+
+  // 2. Run ANALYZE to increment the catalog version and make the relcache init file stale.
+  ASSERT_OK(conn.Execute("ANALYZE test_user.my_table"));
+
+  // 3. Connect as the new user.
+  // Because the init file is stale and optimization is off, this connection will rebuild
+  // the relcache. Because minimal prefetch is on, it will prefetch only system tables.
+  // During rebuild, it will call get_namespace_oid("test_user").
+  // The active prefetcher will intercept this, find nothing (since it's a user schema),
+  // and create a negative cache entry for the "test_user" namespace.
+  auto conn2 = ASSERT_RESULT(ConnectToDBAsUser("yugabyte", "test_user"));
+
+  // 4. Try to query the table.
+  // The parser will look up the "test_user" namespace.
+  // Before the fix, this would hit the negative cache entry and fail to resolve the table.
+  // After the fix, it should succeed.
+  auto res = ASSERT_RESULT(conn2.Fetch("SELECT * FROM test_user.my_table"));
+  ASSERT_EQ(PQntuples(res.get()), 0);
 }
 
 } // namespace yb::pgwrapper

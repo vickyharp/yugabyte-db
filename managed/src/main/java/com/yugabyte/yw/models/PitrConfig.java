@@ -4,6 +4,8 @@ import static io.swagger.annotations.ApiModelProperty.AccessMode.READ_ONLY;
 import static io.swagger.annotations.ApiModelProperty.AccessMode.READ_WRITE;
 import static play.mvc.Http.Status.BAD_REQUEST;
 
+import api.v2.handlers.HandlerPagingSupport;
+import api.v2.utils.NormalizedPaginationSpec;
 import com.fasterxml.jackson.annotation.JsonBackReference;
 import com.fasterxml.jackson.annotation.JsonFormat;
 import com.fasterxml.jackson.annotation.JsonIgnore;
@@ -12,8 +14,10 @@ import com.yugabyte.yw.common.PlatformServiceException;
 import com.yugabyte.yw.common.operator.KubernetesResourceDetails;
 import com.yugabyte.yw.forms.CreatePitrConfigParams;
 import io.ebean.DB;
+import io.ebean.ExpressionList;
 import io.ebean.Finder;
 import io.ebean.Model;
+import io.ebean.PagedList;
 import io.ebean.SqlRow;
 import io.swagger.annotations.ApiModel;
 import io.swagger.annotations.ApiModelProperty;
@@ -25,6 +29,7 @@ import jakarta.persistence.Id;
 import jakarta.persistence.JoinColumn;
 import jakarta.persistence.ManyToOne;
 import jakarta.persistence.Transient;
+import java.util.Collection;
 import java.util.Date;
 import java.util.List;
 import java.util.Optional;
@@ -45,8 +50,7 @@ import org.yb.master.CatalogEntityInfo.SysSnapshotEntryPB.State;
 @EqualsAndHashCode(callSuper = false)
 public class PitrConfig extends Model {
 
-  private static final Finder<UUID, PitrConfig> find =
-      new Finder<UUID, PitrConfig>(PitrConfig.class) {};
+  private static final Finder<UUID, PitrConfig> find = new Finder<>(PitrConfig.class) {};
 
   @Id
   @ApiModelProperty(value = "PITR config UUID")
@@ -149,7 +153,67 @@ public class PitrConfig extends Model {
   }
 
   public static List<PitrConfig> getByUniverseUUID(UUID universeUUID) {
-    return find.query().where().eq("universe_uuid", universeUUID).findList();
+    return getByUniverseUUID(universeUUID, null);
+  }
+
+  /**
+   * @param scheduleUuids when non-null, only configs whose UUID is in this set are returned. An
+   *     empty collection yields an empty list (no {@code IN ()} clause).
+   */
+  public static List<PitrConfig> getByUniverseUUID(
+      UUID universeUUID, Collection<UUID> scheduleUuids) {
+    if (scheduleUuids != null && scheduleUuids.isEmpty()) {
+      return List.of();
+    }
+
+    ExpressionList<PitrConfig> query = find.query().where().eq("universe_uuid", universeUUID);
+    if (scheduleUuids != null) {
+      query = query.idIn(scheduleUuids);
+    }
+
+    return query.findList();
+  }
+
+  public static boolean existsForUniverse(UUID universeUUID) {
+    return find.query().where().eq("universe_uuid", universeUUID).exists();
+  }
+
+  public static PagedList<PitrConfig> getPagedListForUniverse(
+      UUID universeUuid, NormalizedPaginationSpec normalized) {
+    return getPagedListForUniverse(universeUuid, null, null, normalized);
+  }
+
+  public static PagedList<PitrConfig> getPagedListForUniverse(
+      UUID universeUuid, UUID drConfigUuid, NormalizedPaginationSpec normalized) {
+    return getPagedListForUniverse(universeUuid, drConfigUuid, null, normalized);
+  }
+
+  public static PagedList<PitrConfig> getPagedListForUniverse(
+      UUID universeUuid,
+      UUID drConfigUuid,
+      Collection<UUID> scheduleUuids,
+      NormalizedPaginationSpec normalized) {
+    if (scheduleUuids != null && scheduleUuids.isEmpty()) {
+      return PagedList.emptyList();
+    }
+
+    ExpressionList<PitrConfig> expr = find.query().where().eq("universe_uuid", universeUuid);
+
+    if (scheduleUuids != null) {
+      expr = expr.idIn(scheduleUuids);
+    }
+
+    if (drConfigUuid != null) {
+      expr =
+          expr.raw(
+              "exists (select 1 from xcluster_pitr xp "
+                  + "inner join xcluster_config xc on xc.uuid = xp.xcluster_uuid "
+                  + "where xp.pitr_uuid = t0.uuid and xc.dr_config_uuid = ?)",
+              drConfigUuid);
+    }
+    String order = normalized.order();
+    String orderBy = String.format("coalesce(lower(name), '') %s, uuid %s", order, order);
+    return HandlerPagingSupport.getPagedList(expr, normalized, orderBy);
   }
 
   public static Optional<PitrConfig> maybeGetByName(UUID universeUUID, String name) {
@@ -164,15 +228,6 @@ public class PitrConfig extends Model {
     this.disabled = disabled;
     this.updateTime = new Date();
     this.save();
-  }
-
-  public static boolean updateDisabledStatus(UUID configUUID, boolean disabled) {
-    PitrConfig pitrConfig = get(configUUID);
-    if (pitrConfig != null) {
-      pitrConfig.updateDisabledStatus(disabled);
-      return true;
-    }
-    return false;
   }
 
   public void updateIntermittentMinRecoverTimeInMillis(long intermittentMinRecoverTimeInMillis) {

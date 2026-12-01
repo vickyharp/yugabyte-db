@@ -16,6 +16,7 @@ import static com.yugabyte.yw.models.TaskInfo.State.Success;
 import static org.hamcrest.MatcherAssert.assertThat;
 import static org.junit.Assert.assertEquals;
 import static org.junit.Assert.assertNull;
+import static org.junit.Assert.assertTrue;
 import static org.mockito.ArgumentMatchers.any;
 import static org.mockito.ArgumentMatchers.anyBoolean;
 import static org.mockito.ArgumentMatchers.anyLong;
@@ -34,18 +35,32 @@ import com.google.common.net.HostAndPort;
 import com.yugabyte.yw.common.ApiUtils;
 import com.yugabyte.yw.common.RegexMatcher;
 import com.yugabyte.yw.common.ShellResponse;
+import com.yugabyte.yw.common.TestHelper;
 import com.yugabyte.yw.common.TestUtils;
 import com.yugabyte.yw.common.Util;
+import com.yugabyte.yw.common.certmgmt.CertConfigType;
+import com.yugabyte.yw.common.certmgmt.CertificateHelper;
+import com.yugabyte.yw.common.certmgmt.RpcClientCert.CertAndKey;
+import com.yugabyte.yw.common.certmgmt.RpcClientCertTest;
+import com.yugabyte.yw.common.config.GlobalConfKeys;
 import com.yugabyte.yw.forms.UniverseDefinitionTaskParams;
 import com.yugabyte.yw.models.AvailabilityZone;
+import com.yugabyte.yw.models.CertificateInfo;
 import com.yugabyte.yw.models.InstanceType;
 import com.yugabyte.yw.models.Region;
 import com.yugabyte.yw.models.TaskInfo;
 import com.yugabyte.yw.models.Universe;
+import com.yugabyte.yw.models.helpers.CloudInfoInterface;
 import com.yugabyte.yw.models.helpers.TaskType;
+import com.yugabyte.yw.models.helpers.provider.KubernetesInfo;
 import io.fabric8.kubernetes.api.model.Pod;
 import io.fabric8.kubernetes.api.model.PodList;
+import java.nio.file.Files;
+import java.nio.file.Paths;
+import java.time.Duration;
 import java.util.ArrayList;
+import java.util.Comparator;
+import java.util.Date;
 import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
@@ -60,12 +75,19 @@ import org.yb.CommonTypes.TableType;
 import org.yb.client.ChangeMasterClusterConfigResponse;
 import org.yb.client.IsServerReadyResponse;
 import org.yb.client.ListTabletServersResponse;
-import org.yb.client.YBClient;
+import org.yb.client.YBClientApi;
 import org.yb.client.YBTable;
 import play.libs.Json;
 
 @RunWith(MockitoJUnitRunner.class)
 public class CreateKubernetesUniverseTest extends CommissionerBaseTest {
+
+  // Verified safe to reuse the application across this class' methods (green strict-stubs + green
+  // assertions) despite the strict MockitoJUnitRunner. See reuseAppDespiteStrictMockito().
+  @Override
+  protected boolean reuseAppDespiteStrictMockito() {
+    return true;
+  }
 
   private Universe defaultUniverse;
   private Integer universeVersion = 2;
@@ -84,7 +106,7 @@ public class CreateKubernetesUniverseTest extends CommissionerBaseTest {
 
   private String universeName = "TestUniverse";
 
-  private YBClient mockClient;
+  private YBClientApi mockClient;
 
   @Before
   public void setUp() {
@@ -332,7 +354,7 @@ public class CreateKubernetesUniverseTest extends CommissionerBaseTest {
 
   private void setupCommon() {
     // Table RPCs.
-    mockClient = mock(YBClient.class);
+    mockClient = mock(YBClientApi.class);
     // WaitForTServerHeartBeats mock.
     ListTabletServersResponse mockResponse = mock(ListTabletServersResponse.class);
     when(mockResponse.getTabletServersCount()).thenReturn(3);
@@ -378,6 +400,7 @@ public class CreateKubernetesUniverseTest extends CommissionerBaseTest {
           TaskType.KubernetesCommandExecutor,
           TaskType.InstallingThirdPartySoftware,
           TaskType.WaitForServer,
+          TaskType.UpdateUniverseFields,
           TaskType.WaitForMasterLeader,
           TaskType.KubernetesCommandExecutor,
           TaskType.WaitForDuration,
@@ -386,12 +409,15 @@ public class CreateKubernetesUniverseTest extends CommissionerBaseTest {
           TaskType.WaitForServer,
           TaskType.WaitForTServerHeartBeats,
           TaskType.SwamperTargetsFileUpdate,
-          TaskType.CreateAlertDefinitions,
           TaskType.CreateTable,
           TaskType.CreateTable,
           TaskType.UpdateConsistencyCheck,
           TaskType.PodDisruptionBudgetPolicy,
-          TaskType.UniverseUpdateSucceeded);
+          TaskType.UniverseUpdateSucceeded,
+          // CreateAlertDefinitions now runs AFTER UniverseUpdateSucceeded so alert definitions
+          // are only produced for universes whose initial creation actually succeeded (the
+          // preceding subtask flips creationSucceeded=true which the alert service gates on).
+          TaskType.CreateAlertDefinitions);
 
   private static final ImmutableMap<String, String> EXPECTED_RESULT_FOR_CREATE_TABLE_TASK =
       ImmutableMap.of("tableType", "REDIS_TABLE_TYPE", "tableName", "redis");
@@ -408,6 +434,7 @@ public class CreateKubernetesUniverseTest extends CommissionerBaseTest {
         Json.toJson(ImmutableMap.of()),
         Json.toJson(ImmutableMap.of()),
         Json.toJson(ImmutableMap.of()),
+        Json.toJson(ImmutableMap.of()),
         Json.toJson(ImmutableMap.of("commandType", HELM_UPGRADE.name())),
         Json.toJson(ImmutableMap.of()),
         Json.toJson(ImmutableMap.of()),
@@ -415,8 +442,8 @@ public class CreateKubernetesUniverseTest extends CommissionerBaseTest {
         Json.toJson(ImmutableMap.of()),
         Json.toJson(ImmutableMap.of()),
         Json.toJson(ImmutableMap.of("removeFile", false)),
-        Json.toJson(ImmutableMap.of()),
         Json.toJson(EXPECTED_RESULT_FOR_CREATE_TABLE_TASK),
+        Json.toJson(ImmutableMap.of()),
         Json.toJson(ImmutableMap.of()),
         Json.toJson(ImmutableMap.of()),
         Json.toJson(ImmutableMap.of()),
@@ -450,6 +477,7 @@ public class CreateKubernetesUniverseTest extends CommissionerBaseTest {
         1,
         1,
         3,
+        1,
         1,
         parallelTasks,
         1,
@@ -534,15 +562,15 @@ public class CreateKubernetesUniverseTest extends CommissionerBaseTest {
     }
     TaskInfo taskInfo = submitTask(taskParams);
     if (newNamingStyle) {
-      verify(mockKubernetesManager, times(3)).createNamespace(config1, ns1);
+      verify(mockKubernetesManager, times(3)).createNamespace(eq(config1), eq(ns1), any());
     } else if (setNamespace) {
-      verify(mockKubernetesManager, times(0)).createNamespace(config1, ns1);
-      verify(mockKubernetesManager, times(0)).createNamespace(config2, ns2);
-      verify(mockKubernetesManager, times(1)).createNamespace(config3, ns3);
+      verify(mockKubernetesManager, times(0)).createNamespace(eq(config1), eq(ns1), any());
+      verify(mockKubernetesManager, times(0)).createNamespace(eq(config2), eq(ns2), any());
+      verify(mockKubernetesManager, times(1)).createNamespace(eq(config3), eq(ns3), any());
     } else {
-      verify(mockKubernetesManager, times(1)).createNamespace(config1, ns1);
-      verify(mockKubernetesManager, times(1)).createNamespace(config2, ns2);
-      verify(mockKubernetesManager, times(1)).createNamespace(config3, ns3);
+      verify(mockKubernetesManager, times(1)).createNamespace(eq(config1), eq(ns1), any());
+      verify(mockKubernetesManager, times(1)).createNamespace(eq(config2), eq(ns2), any());
+      verify(mockKubernetesManager, times(1)).createNamespace(eq(config3), eq(ns3), any());
     }
 
     verify(mockKubernetesManager, times(1))
@@ -680,9 +708,9 @@ public class CreateKubernetesUniverseTest extends CommissionerBaseTest {
     TaskInfo taskInfo = submitTask(taskParams);
 
     if (setNamespace) {
-      verify(mockKubernetesManager, times(0)).createNamespace(config, ns);
+      verify(mockKubernetesManager, times(0)).createNamespace(eq(config), eq(ns), any());
     } else {
-      verify(mockKubernetesManager, times(1)).createNamespace(config, ns);
+      verify(mockKubernetesManager, times(1)).createNamespace(eq(config), eq(ns), any());
     }
 
     verify(mockKubernetesManager, times(1))
@@ -715,6 +743,201 @@ public class CreateKubernetesUniverseTest extends CommissionerBaseTest {
   }
 
   @Test
+  public void testCreateKubernetesUniverseLabelsNamespaceAndPullSecret() {
+    setupUniverse(/* Create Masters */ false, /* YEDIS/REDIS enabled */ true, false);
+    setupCommon();
+    config.put("KUBECONFIG_IMAGE_PULL_SECRET_NAME", "registry");
+    config.put("KUBECONFIG_PULL_SECRET", "/path/to/pull-secret.yml");
+    kubernetesProvider.setConfigMap(config);
+    kubernetesProvider.save();
+    defaultUniverse =
+        Universe.saveDetails(
+            defaultUniverse.getUniverseUUID(),
+            u -> {
+              UniverseDefinitionTaskParams details = u.getUniverseDetails();
+              details.getPrimaryCluster().userIntent.universeOverrides =
+                  "commonLabels:\n  team: db\n";
+              u.setUniverseDetails(details);
+            },
+            false);
+
+    TaskInfo taskInfo = submitTask(new UniverseDefinitionTaskParams());
+
+    assertEquals(Success, taskInfo.getTaskState());
+    Map<String, String> labels = ImmutableMap.of("team", "db");
+    verify(mockKubernetesManager, times(1)).createNamespace(any(), eq(ns), eq(labels));
+    verify(mockKubernetesManager, times(1))
+        .applySecret(any(), eq(ns), eq("/path/to/pull-secret.yml"), eq(labels));
+  }
+
+  // A three-AZ universe with the new naming style and the AZs' overrides giving them different
+  // commonLabels.
+  private void setupUniverseMultiAZWithLabels() {
+    setupUniverseMultiAZ(
+        false /* setMasters */,
+        true /* enabledYEDIS */,
+        false /* setNamespace */,
+        true /* newNamingStyle */);
+    setupCommon();
+    defaultUniverse =
+        Universe.saveDetails(
+            defaultUniverse.getUniverseUUID(),
+            u -> {
+              UniverseDefinitionTaskParams details = u.getUniverseDetails();
+              UniverseDefinitionTaskParams.UserIntent intent =
+                  details.getPrimaryCluster().userIntent;
+              intent.universeOverrides = "commonLabels:\n  team: db\n";
+              intent.azOverrides =
+                  ImmutableMap.of(
+                      "PlacementAZ-1", "commonLabels:\n  tier: one\n",
+                      "PlacementAZ-2", "commonLabels:\n  tier: two\n  rack: r2\n",
+                      "PlacementAZ-3", "commonLabels:\n  rack: r3\n");
+              u.setUniverseDetails(details);
+            },
+            false);
+  }
+
+  private TaskInfo submitTaskWithNewNamingStyle() {
+    UniverseDefinitionTaskParams taskParams = new UniverseDefinitionTaskParams();
+    taskParams.useNewHelmNamingStyle = true;
+    return submitTask(taskParams);
+  }
+
+  @Test
+  public void testCreateKubernetesUniverseLabelsSharedNamespaceTheSameForEachAZ() {
+    setupUniverseMultiAZWithLabels();
+
+    TaskInfo taskInfo = submitTaskWithNewNamingStyle();
+
+    assertEquals(Success, taskInfo.getTaskState());
+    // The AZs share the namespace, and each AZ's subtask gives it the labels of all of them, the
+    // first AZ by code winning a conflict.
+    verify(mockKubernetesManager, times(3))
+        .createNamespace(
+            any(), eq(ns1), eq(ImmutableMap.of("team", "db", "tier", "one", "rack", "r2")));
+  }
+
+  @Test
+  public void testCreateKubernetesUniverseLabelsNamespaceOfEachKubernetesCluster() {
+    setupUniverseMultiAZWithLabels();
+    // AZ 1 is in one Kubernetes cluster, and AZs 2 and 3 in another. Each cluster has its own
+    // namespace of the same name. A legacy provider's kubeconfig would override the zones'.
+    KubernetesInfo providerInfo = CloudInfoInterface.get(kubernetesProvider);
+    providerInfo.setKubeConfig(null);
+    kubernetesProvider.save();
+    az1.updateConfig(ImmutableMap.of("KUBECONFIG", createKubeConfig("cluster-1")));
+    az1.save();
+    String kubeConfig2 = createKubeConfig("cluster-2");
+    az2.updateConfig(ImmutableMap.of("KUBECONFIG", kubeConfig2));
+    az2.save();
+    az3.updateConfig(ImmutableMap.of("KUBECONFIG", kubeConfig2));
+    az3.save();
+
+    TaskInfo taskInfo = submitTaskWithNewNamingStyle();
+
+    assertEquals(Success, taskInfo.getTaskState());
+    verify(mockKubernetesManager, times(1))
+        .createNamespace(any(), eq(ns1), eq(ImmutableMap.of("team", "db", "tier", "one")));
+    verify(mockKubernetesManager, times(2))
+        .createNamespace(
+            any(), eq(ns1), eq(ImmutableMap.of("team", "db", "tier", "two", "rack", "r2")));
+  }
+
+  // A kubeconfig whose current context is in the given cluster.
+  private static String createKubeConfig(String clusterName) {
+    return TestHelper.createTempFile(
+        String.join(
+            "\n",
+            "apiVersion: v1",
+            "kind: Config",
+            "current-context: ctx",
+            "contexts:",
+            "- name: ctx",
+            "  context:",
+            "    cluster: " + clusterName,
+            "clusters:",
+            "- name: " + clusterName,
+            "  cluster:",
+            "    server: https://192.0.2.1",
+            ""));
+  }
+
+  @Test
+  public void testCreateKubernetesUniverseCreatesYbStorageDb() {
+    setupUniverse(/* Create Masters */ false, /* YEDIS/REDIS enabled */ true, false);
+    setupCommon();
+    factory.globalRuntimeConf().setValue(GlobalConfKeys.createYbStorageDb.getKey(), "true");
+    when(mockYsqlQueryExecutor.executeQueryInNodeShell(any(), any(), any()))
+        .thenReturn(Json.newObject().put("result", "CREATE DATABASE"));
+    TaskInfo taskInfo = submitTask(new UniverseDefinitionTaskParams());
+    assertEquals(Success, taskInfo.getTaskState());
+    List<TaskType> taskTypes =
+        taskInfo.getSubTasks().stream()
+            .collect(Collectors.groupingBy(TaskInfo::getPosition))
+            .entrySet()
+            .stream()
+            .sorted(Map.Entry.comparingByKey())
+            .map(e -> e.getValue().get(0).getTaskType())
+            .collect(Collectors.toList());
+    assertEquals(
+        TaskType.CreateYbStorageDatabase,
+        taskTypes.get(taskTypes.indexOf(TaskType.UpdateConsistencyCheck) + 1));
+    verify(mockYsqlQueryExecutor, times(1)).executeQueryInNodeShell(any(), any(), any());
+  }
+
+  @Test
+  public void testCreateKubernetesUniverseWaitsForClientCert() throws Exception {
+    setupUniverse(/* Create Masters */ false, /* YEDIS/REDIS enabled */ true, false);
+    setupCommon();
+    String caCertFile =
+        TestHelper.createTempFile(
+            TestHelper.TMP_PATH + "/" + UUID.randomUUID(),
+            "ca.root.crt",
+            CertificateHelper.getAsPemString(RpcClientCertTest.ROOT_CA.getRight()));
+    UUID rootCA = UUID.randomUUID();
+    CertificateInfo.create(
+        rootCA,
+        defaultCustomer.getUuid(),
+        "cert-manager-ca",
+        new Date(),
+        new Date(),
+        "",
+        caCertFile,
+        CertConfigType.K8SCertManager);
+    defaultUniverse =
+        Universe.saveDetails(
+            defaultUniverse.getUniverseUUID(),
+            u -> {
+              UniverseDefinitionTaskParams details = u.getUniverseDetails();
+              details.rootCA = rootCA;
+              details.getPrimaryCluster().userIntent.enableNodeToNodeEncrypt = true;
+              details.getPrimaryCluster().userIntent.useNodeToNodeClientCerts = true;
+              u.setUniverseDetails(details);
+            });
+    universeVersion = defaultUniverse.getVersion();
+    CertAndKey pem = RpcClientCertTest.newCertPem(Duration.ofDays(90));
+    when(mockKubernetesManager.getSecret(any(), any(), any()))
+        .thenReturn(RpcClientCertTest.secret(pem));
+    UniverseDefinitionTaskParams taskParams = new UniverseDefinitionTaskParams();
+    taskParams.rootCA = rootCA;
+    TaskInfo taskInfo = submitTask(taskParams);
+    assertEquals(taskInfo.getErrorMessage(), Success, taskInfo.getTaskState());
+    List<TaskType> taskTypes =
+        taskInfo.getSubTasks().stream()
+            .collect(Collectors.groupingBy(TaskInfo::getPosition))
+            .entrySet()
+            .stream()
+            .sorted(Map.Entry.comparingByKey())
+            .map(e -> e.getValue().get(0).getTaskType())
+            .collect(Collectors.toList());
+    assertEquals(
+        TaskType.WaitForRpcClientCert,
+        taskTypes.get(taskTypes.indexOf(TaskType.WaitForServer) - 1));
+    assertEquals(
+        pem.cert(), Files.readString(Paths.get(CertificateHelper.getClientCertFile(rootCA))));
+  }
+
+  @Test
   public void testCreateKubernetesUniverseFailure() {
     setupUniverse(
         /* Create Masters */ true, /* YEDIS/REDIS enabled */ true, /* set namespace */ false);
@@ -738,6 +961,25 @@ public class CreateKubernetesUniverseTest extends CommissionerBaseTest {
     setupUniverse(
         /* Create Masters */ false, /* YEDIS/REDIS disabled */ false, /* set namespace */ false);
     testCreateKubernetesUniverseSubtasksWithoutYedis(1);
+  }
+
+  @Test
+  public void testCreateKubernetesUniverseWithPaAutoRegistration() {
+    setupUniverse(
+        /* Create Masters */ false, /* YEDIS/REDIS enabled */ true, /* set namespace */ false);
+    setupCommon();
+    factory.forCustomer(defaultCustomer).setValue("yb.pa.auto_registration.enabled", "true");
+    TaskInfo taskInfo = submitTask(new UniverseDefinitionTaskParams());
+    assertEquals(Success, taskInfo.getTaskState());
+
+    List<TaskType> subTaskTypes =
+        taskInfo.getSubTasks().stream()
+            .sorted(Comparator.comparingInt(TaskInfo::getPosition))
+            .map(TaskInfo::getTaskType)
+            .collect(Collectors.toList());
+    int registerIndex = subTaskTypes.indexOf(TaskType.RegisterUniverseWithPaCollector);
+    assertTrue(registerIndex >= 0);
+    assertTrue(registerIndex < subTaskTypes.indexOf(TaskType.UniverseUpdateSucceeded));
   }
 
   private void testCreateKubernetesUniverseSubtasksWithoutYedis(int tasksNum) {

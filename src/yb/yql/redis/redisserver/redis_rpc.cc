@@ -56,8 +56,7 @@ DEFINE_UNKNOWN_uint64(redis_max_read_buffer_size, 128_MB,
 DEFINE_UNKNOWN_uint64(redis_max_queued_bytes, 128_MB,
               "Max number of bytes in queued redis commands.");
 
-DEFINE_UNKNOWN_int32(
-    redis_connection_soft_limit_grace_period_sec, 60,
+DEFINE_UNKNOWN_int32(redis_connection_soft_limit_grace_period_sec, 60,
     "The duration for which the outbound data needs to exceeed the softlimit "
     "before the connection gets closed down.");
 
@@ -208,9 +207,14 @@ RedisInboundCall::~RedisInboundCall() {
   if (quit_.load(std::memory_order_acquire)) {
     rpc::ConnectionPtr conn = connection();
     rpc::Reactor* reactor = conn->reactor();
+    // The connection could be destroyed concurrently, e.g. due to a reset by peer.
     auto scheduling_status = reactor->ScheduleReactorTask(MakeFunctorReactorTask(
-        std::bind(&rpc::Reactor::DestroyConnection, reactor, conn.get(), status), conn,
-        SOURCE_LOCATION()));
+        [raw_conn = conn.get(), status](rpc::Reactor* task_reactor) {
+          rpc::ReactorThreadRoleGuard guard;
+          if (!raw_conn->shutdown_initiated()) {
+            task_reactor->DestroyConnection(raw_conn, status);
+          }
+        }, conn, SOURCE_LOCATION()));
     LOG_IF(DFATAL, !scheduling_status.ok()) << "Failed to schedule destroy";
   }
 }

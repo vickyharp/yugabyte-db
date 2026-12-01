@@ -35,6 +35,7 @@
 #include "libpq/libpq-be.h"
 #include "miscadmin.h"
 #include "optimizer/planner.h"
+#include "parser/analyze.h"
 #include "parser/scansup.h"
 #include "pg_yb_utils.h"
 #include "pgstat.h"
@@ -84,6 +85,7 @@ static ExecutorRun_hook_type prev_ExecutorRun = NULL;
 static ExecutorFinish_hook_type prev_ExecutorFinish = NULL;
 static ExecutorEnd_hook_type prev_ExecutorEnd = NULL;
 static ProcessUtility_hook_type prev_ProcessUtility = NULL;
+static post_parse_analyze_hook_type prev_post_parse_analyze_hook = NULL;
 
 YbAshTrackNestedQueries yb_ash_track_nested_queries = NULL;
 
@@ -108,6 +110,28 @@ static YbAshQueryPlanPairStack qp_pair_stack;
 static int	nested_level = 0;
 static bool pop_qp_pair_before_push = false;
 static YbcAshQueryPlanPair qp_pair_to_be_popped_before_push =
+	{YB_ASH_INVALID_QUERY_ID, YB_ASH_DEFAULT_PLAN_ID};
+
+/*
+ * Coordinate query_id tracking between exec_parse_message and the
+ * post_parse_analyze hook.  Parse cannot push the queryid at entry because
+ * the id is not yet known; the hook pushes it once JumbleQuery runs, and
+ * exec_parse_message pops it on exit using yb_ash_parse_qp_pair.
+ *
+ * Bind and Execute do not need this mechanism: their query_id is available
+ * at message entry, so a straightforward push/pop in the message handler
+ * suffices.
+ *
+ * yb_ash_in_parse_message – true while exec_parse_message is on the call
+ *   stack; guards the hook from pushing a query_id outside a Parse context.
+ * yb_ash_parse_qp_pushed  – true if the hook successfully pushed a qp_pair;
+ *   tells exec_parse_message whether to pop on exit.
+ * yb_ash_parse_qp_pair    – the qp_pair saved by the hook so that
+ *   exec_parse_message can pop it on exit.
+ */
+static bool yb_ash_in_parse_message = false;
+static bool yb_ash_parse_qp_pushed = false;
+static YbcAshQueryPlanPair yb_ash_parse_qp_pair =
 	{YB_ASH_INVALID_QUERY_ID, YB_ASH_DEFAULT_PLAN_ID};
 
 /*
@@ -149,6 +173,7 @@ static void YbAshInstallHooks(void);
 static int	yb_ash_cb_max_entries(void);
 static void YbAshSetQueryPlanPair(YbcAshQueryPlanPair qp_pair);
 static void YbAshResetQueryPlanPair(YbcAshQueryPlanPair qp_pair);
+static void YbAshFlushDeferredPop(void);
 static uint64 yb_ash_utility_query_id(const char *query, int query_len,
 									  int query_location,
 									  bool is_sensitive_stmt);
@@ -168,11 +193,13 @@ static void yb_ash_ProcessUtility(PlannedStmt *pstmt, const char *queryString,
 								  ProcessUtilityContext context, ParamListInfo params,
 								  QueryEnvironment *queryEnv, DestReceiver *dest,
 								  QueryCompletion *qc);
+static void yb_ash_post_parse_analyze(ParseState *pstate, Query *query,
+									  JumbleState *jstate);
 
-static void YbAshMaybeReplaceSample(PGPROC *proc, int num_procs, TimestampTz sample_time,
+static void YbAshMaybeReplaceSample(PGPROC *proc, const YbcWaitEventInfo *info, TimestampTz sample_time,
 									int samples_considered);
 static YbcWaitEventInfo YbGetWaitEventInfo(const PGPROC *proc);
-static void copy_pgproc_sample_fields(PGPROC *proc, int index);
+static void copy_pgproc_sample_fields(PGPROC *proc, const YbcWaitEventInfo *info, int index);
 static void copy_non_pgproc_sample_fields(TimestampTz sample_time, int index);
 static void YbAshIncrementCircularBufferIndex(void);
 static YbcAshSample *YbAshGetNextCircularBufferSlot(void);
@@ -230,6 +257,9 @@ YbAshInit(void)
 void
 YbAshInstallHooks(void)
 {
+	prev_post_parse_analyze_hook = post_parse_analyze_hook;
+	post_parse_analyze_hook = yb_ash_post_parse_analyze;
+
 	prev_ExecutorStart = ExecutorStart_hook;
 	ExecutorStart_hook = yb_ash_ExecutorStart;
 
@@ -358,7 +388,6 @@ YbAshShmemInit(void)
 		LWLockInitialize(&yb_ash->lock, LWTRANCHE_YB_ASH_CIRCULAR_BUFFER);
 		yb_ash->index = 0;
 		yb_ash->max_entries = yb_ash_cb_max_entries();
-		MemSet(yb_ash->circular_buffer, 0, yb_ash->max_entries * sizeof(YbcAshSample));
 	}
 }
 
@@ -377,6 +406,43 @@ ybAshGetQpPair(QueryDesc *queryDesc)
 	if (ShouldResolvePlanId())
 		qp_pair.plan_id = ybGetPlanId(queryDesc->plannedstmt);
 	return qp_pair;
+}
+
+/*
+ * post_parse_analyze hook. When called from exec_parse_message, pushes the
+ * just-computed query_id so post-analysis work (rewriting, plan caching)
+ * attributes correctly. The push is paired with the pop in
+ * YbAshResetQueryPlanPairForMessage at exec_parse_message exit.
+ *
+ * Skips other call sites (exec_simple_query, SPI sub-parse, nested contexts)
+ * because they manage query_id via executor/utility hooks and an unmatched
+ * push here would leak onto the stack.
+ * TODO(#31445): Extend to exec_simple_query and SPI sub-parse by
+ * detecting the call context and issuing a matched push/pop, so Parse-phase
+ * catalog reads are correctly attributed in all code paths.
+ */
+static void
+yb_ash_post_parse_analyze(ParseState *pstate, Query *query, JumbleState *jstate)
+{
+	if (prev_post_parse_analyze_hook)
+		prev_post_parse_analyze_hook(pstate, query, jstate);
+
+	if (!yb_enable_ash)
+		return;
+
+	if (!yb_ash_in_parse_message || yb_ash_parse_qp_pushed)
+		return;
+
+	if (nested_level > 0)
+		return;
+
+	if (query->queryId == YB_ASH_INVALID_QUERY_ID)
+		return;
+
+	yb_ash_parse_qp_pair =
+		(YbcAshQueryPlanPair){query->queryId, YB_ASH_DEFAULT_PLAN_ID};
+	YbAshSetQueryPlanPair(yb_ash_parse_qp_pair);
+	yb_ash_parse_qp_pushed = true;
 }
 
 static void
@@ -644,6 +710,33 @@ YbAshSetMetadata(void)
 	MyProc->yb_ash_metadata.user_id = GetUserId();
 }
 
+/*
+ * Drain a pending deferred pop. Used by YbAshUnsetMetadata and by the
+ * per-message helpers to evict a previous statement's query_id before a new
+ * extended-protocol message starts.
+ */
+static void
+YbAshFlushDeferredPop(void)
+{
+	if (!pop_qp_pair_before_push)
+		return;
+
+	YbcAshQueryPlanPair prev_qp_pair =
+		YbAshQueryPlanPairStackPop(qp_pair_to_be_popped_before_push);
+
+	pop_qp_pair_before_push = false;
+	qp_pair_to_be_popped_before_push =
+		(YbcAshQueryPlanPair){YB_ASH_INVALID_QUERY_ID,
+		YB_ASH_DEFAULT_PLAN_ID};
+
+	if (!YbAshIsInvalidQpPair(prev_qp_pair))
+	{
+		LWLockAcquire(&MyProc->yb_ash_metadata_lock, LW_EXCLUSIVE);
+		MyProc->yb_ash_metadata.qp = prev_qp_pair;
+		LWLockRelease(&MyProc->yb_ash_metadata_lock);
+	}
+}
+
 void
 YbAshUnsetMetadata(void)
 {
@@ -652,31 +745,82 @@ YbAshUnsetMetadata(void)
 	 * returns an error. Reset the stack here. We can remove this if we
 	 * make query_id atomic
 	 */
-	if (pop_qp_pair_before_push)
-	{
-		YbcAshQueryPlanPair prev_qp_pair =
-			YbAshQueryPlanPairStackPop(qp_pair_to_be_popped_before_push);
-
-		pop_qp_pair_before_push = false;
-		qp_pair_to_be_popped_before_push =
-			(YbcAshQueryPlanPair){YB_ASH_INVALID_QUERY_ID,
-			YB_ASH_DEFAULT_PLAN_ID};
-
-		if (!YbAshIsInvalidQpPair(prev_qp_pair))
-		{
-			LWLockAcquire(&MyProc->yb_ash_metadata_lock, LW_EXCLUSIVE);
-			MyProc->yb_ash_metadata.qp = prev_qp_pair;
-			LWLockRelease(&MyProc->yb_ash_metadata_lock);
-		}
-	}
+	YbAshFlushDeferredPop();
 
 	qp_pair_stack.top_index = 0;
 	qp_pair_stack.num_entries_not_pushed = 0;
 
+	/* Reset parse-message state in case an error skipped the matching reset. */
+	yb_ash_in_parse_message = false;
+	yb_ash_parse_qp_pushed = false;
+	yb_ash_parse_qp_pair =
+		(YbcAshQueryPlanPair){YB_ASH_INVALID_QUERY_ID,
+		YB_ASH_DEFAULT_PLAN_ID};
+
 	LWLockAcquire(&MyProc->yb_ash_metadata_lock, LW_EXCLUSIVE);
 	MemSet(MyProc->yb_ash_metadata.root_request_id, 0,
 		   sizeof(MyProc->yb_ash_metadata.root_request_id));
+	MyProc->yb_ash_metadata.qp.query_id = YbAshGetConstQueryId();
 	LWLockRelease(&MyProc->yb_ash_metadata_lock);
+}
+
+/*
+ * Begin handling an extended-protocol message: drain any deferred pop and
+ * push the message's query_id if known. Parse callers pass the default
+ * sentinel (YbAshGetConstQueryId()); the post_parse_analyze hook pushes
+ * the real id later. Bind/Describe/Execute pass the cached query_id.
+ */
+void
+YbAshSetQueryPlanPairForMessage(uint64 query_id)
+{
+	if (!yb_enable_ash)
+		return;
+
+	YbAshFlushDeferredPop();
+
+	if (query_id != YbAshGetConstQueryId())
+	{
+		YbcAshQueryPlanPair qp_pair = {query_id, YB_ASH_DEFAULT_PLAN_ID};
+		YbAshSetQueryPlanPair(qp_pair);
+	}
+	else
+	{
+		yb_ash_in_parse_message = true;
+		yb_ash_parse_qp_pushed = false;
+		yb_ash_parse_qp_pair =
+			(YbcAshQueryPlanPair){YB_ASH_INVALID_QUERY_ID, YB_ASH_DEFAULT_PLAN_ID};
+	}
+}
+
+/*
+ * Symmetric counterpart of YbAshSetQueryPlanPairForMessage. For Parse
+ * (query_id == YbAshGetConstQueryId()), pops whatever the
+ * post_parse_analyze hook pushed (if anything); safe to call when the hook
+ * never fired.
+ */
+void
+YbAshResetQueryPlanPairForMessage(uint64 query_id)
+{
+	if (!yb_enable_ash)
+		return;
+
+	if (query_id == YbAshGetConstQueryId())
+	{
+		yb_ash_in_parse_message = false;
+		if (yb_ash_parse_qp_pushed)
+		{
+			YbAshResetQueryPlanPair(yb_ash_parse_qp_pair);
+			yb_ash_parse_qp_pushed = false;
+			yb_ash_parse_qp_pair =
+				(YbcAshQueryPlanPair){YB_ASH_INVALID_QUERY_ID,
+				YB_ASH_DEFAULT_PLAN_ID};
+		}
+		return;
+	}
+
+	YbcAshQueryPlanPair qp_pair = {query_id, YB_ASH_DEFAULT_PLAN_ID};
+
+	YbAshResetQueryPlanPair(qp_pair);
 }
 
 /*
@@ -893,7 +1037,7 @@ YbAshIncrementCircularBufferIndex(void)
 }
 
 static void
-YbAshMaybeReplaceSample(PGPROC *proc, int num_procs, TimestampTz sample_time,
+YbAshMaybeReplaceSample(PGPROC *proc, const YbcWaitEventInfo *info, TimestampTz sample_time,
 						int samples_considered)
 {
 	int			random_index;
@@ -913,23 +1057,32 @@ YbAshMaybeReplaceSample(PGPROC *proc, int num_procs, TimestampTz sample_time,
 	if (replace_index < 0)
 		replace_index += yb_ash->max_entries;
 
-	YbAshStoreSample(proc, num_procs, sample_time, replace_index);
+	YbAshStoreSample(proc, info, sample_time, replace_index);
 }
 
 void
 YbAshMaybeIncludeSample(PGPROC *proc, int num_procs, TimestampTz sample_time,
 						int *samples_considered)
 {
+	/*
+	 * Read the wait event once: the backend may have entered an idle wait
+	 * after the caller's idle check.
+	 */
+	YbcWaitEventInfo info = YbGetWaitEventInfo(proc);
+
+	if (YbIsIdleWaitEvent(info.wait_event))
+		return;
+
 	if (++(*samples_considered) <= yb_ash_sample_size)
-		YbAshStoreSample(proc, num_procs, sample_time, yb_ash->index);
+		YbAshStoreSample(proc, &info, sample_time, yb_ash->index);
 	else
-		YbAshMaybeReplaceSample(proc, num_procs, sample_time, *samples_considered);
+		YbAshMaybeReplaceSample(proc, &info, sample_time, *samples_considered);
 }
 
 void
-YbAshStoreSample(PGPROC *proc, int num_procs, TimestampTz sample_time, int index)
+YbAshStoreSample(PGPROC *proc, const YbcWaitEventInfo *info, TimestampTz sample_time, int index)
 {
-	copy_pgproc_sample_fields(proc, index);
+	copy_pgproc_sample_fields(proc, info, index);
 	copy_non_pgproc_sample_fields(sample_time, index);
 	YbAshIncrementCircularBufferIndex();
 }
@@ -947,17 +1100,26 @@ YbGetWaitEventInfo(const PGPROC *proc)
 	for (size_t attempt = 0; attempt < 32; ++attempt)
 	{
 		const uint32 wait_event = proc->wait_event_info;
-		const uint16 rpc_code = proc->yb_rpc_code;
+		const uint32 aux = proc->yb_wait_event_aux;
 
 		if (wait_event != waiting_on_tserver_code)
 		{
 			info.wait_event = wait_event;
+
+			/* The field holds a leftover value if the wait event has no aux. */
+			if (YBCGetWaitEventAuxKind(wait_event) != YB_ASH_AUX_NONE)
+				info.aux = aux;
 			break;
 		}
 
-		if (rpc_code != 0)
+		/*
+		 * The backend may be between the aux and wait event writes. Re-reading
+		 * is best effort, there is no guarantee it has finished by the last
+		 * attempt, in which case the sample reports no aux.
+		 */
+		if (aux != 0)
 		{
-			info.rpc_code = rpc_code;
+			info.aux = aux;
 			break;
 		}
 	}
@@ -966,7 +1128,7 @@ YbGetWaitEventInfo(const PGPROC *proc)
 }
 
 static void
-copy_pgproc_sample_fields(PGPROC *proc, int index)
+copy_pgproc_sample_fields(PGPROC *proc, const YbcWaitEventInfo *info, int index)
 {
 	YbcAshSample *cb_sample = &yb_ash->circular_buffer[index];
 
@@ -974,11 +1136,11 @@ copy_pgproc_sample_fields(PGPROC *proc, int index)
 	memcpy(&cb_sample->metadata, &proc->yb_ash_metadata, sizeof(YbcAshMetadata));
 	LWLockRelease(&proc->yb_ash_metadata_lock);
 
-	YbcWaitEventInfo info = YbGetWaitEventInfo(proc);
-
-	cb_sample->encoded_wait_event_code = info.wait_event;
-	cb_sample->aux_info[0] = info.rpc_code;
-	cb_sample->aux_info[1] = '\0';
+	cb_sample->encoded_wait_event_code = info->wait_event;
+	if (info->aux != 0)
+		snprintf(cb_sample->aux_info, sizeof(cb_sample->aux_info), "%u", info->aux);
+	else
+		cb_sample->aux_info[0] = '\0';
 }
 
 /* We don't fill the sample weight here. Check YbAshFillSampleWeight */
@@ -1092,6 +1254,13 @@ GetAshIndexesFromInput(FunctionCallInfo fcinfo, int *start_idx, int *end_idx)
 							   timestamptz_to_str(start_time),
 							   timestamptz_to_str(end_time))));
 		}
+
+		/*
+		 * Every sample is after 2000-01-01, where TimestampTz is 0. Return
+		 * here, as an end_time of 0 means "not given" from here on.
+		 */
+		if (!is_end_time_null && end_time <= 0)
+			return;
 	}
 
 	/*
@@ -1258,19 +1427,21 @@ yb_active_session_history(PG_FUNCTION_ARGS)
 			nulls[j++] = true;
 		}
 
-		if (sample->aux_info[0] != '\0')
+		if (sample->aux_info[0] == '\0')
+			nulls[j++] = true;
+		else if (YBCGetWaitEventAuxKind(sample->encoded_wait_event_code) ==
+				 YB_ASH_AUX_PGGATE_RPC)
 		{
-			/*
-			 * In PG samples, the wait event aux buffer will be
-			 * [ash::PggateRPC, 0, ...], the 0-th index contains the rpc enum
-			 * value, the 1-st and subsequent indexes contains 0.
-			 */
-			values[j++] = sample->aux_info[0] != 0 && sample->aux_info[1] == 0
-				? CStringGetTextDatum(YBCGetPggateRPCName(sample->aux_info[0]))
-				: CStringGetTextDatum(sample->aux_info);
+			char	   *end;
+			unsigned long rpc = strtoul(sample->aux_info, &end, 10);
+			const char *name = *end == '\0' ? YBCGetPggateRPCName(rpc) : "";
+
+			/* Report the stored value if it does not name an RPC. */
+			values[j++] = CStringGetTextDatum(name[0] != '\0' ? name : sample->aux_info);
 		}
 		else
-			nulls[j++] = true;
+			/* A relation OID and a tablet id/table id are both reported as stored. */
+			values[j++] = CStringGetTextDatum(sample->aux_info);
 
 		values[j++] = Float4GetDatum(sample->sample_weight);
 
@@ -1403,21 +1574,29 @@ GetAshRangeIndexes(TimestampTz start_time, TimestampTz end_time,
 	TimestampTz buffer_min_time = cb[min_time_index].sample_time;
 	TimestampTz buffer_max_time = cb[max_time_index].sample_time;
 	TimestampTz buffer_first_entry_time = cb[0].sample_time;
+	TimestampTz buffer_last_entry_time = cb[max_entries - 1].sample_time;
 
 	/* Time range is not there in the buffer */
 	if ((start_time > 0 && start_time > buffer_max_time) ||
 		(end_time > 0 && end_time < buffer_min_time))
 		return;
 
+	/*
+	 * A time after the last slot but before slot 0, in the gap where the
+	 * buffer wraps, has no match in the older half. It maps to slot 0.
+	 */
+
 	/* Find the start_index, if not already set */
 	if (*start_index == -1)
 	{
 		if (start_time <= buffer_min_time)
 			*start_index = min_time_index;
-		else if (start_time < buffer_first_entry_time)
+		else if (start_time <= buffer_last_entry_time)
 			*start_index = BinarySearchAshIndex(start_time, index,
 												max_entries - 1,
 												true /* is_lower_bound */ );
+		else if (start_time < buffer_first_entry_time)
+			*start_index = 0;
 		else
 			*start_index = BinarySearchAshIndex(start_time, 0, max_time_index,
 												true /* is_lower_bound */ );
@@ -1428,9 +1607,11 @@ GetAshRangeIndexes(TimestampTz start_time, TimestampTz end_time,
 	{
 		if (end_time > buffer_max_time)
 			*end_index = max_time_index + 1;
-		else if (end_time < buffer_first_entry_time)
+		else if (end_time <= buffer_last_entry_time)
 			*end_index = BinarySearchAshIndex(end_time, index, max_entries - 1,
 											  is_end_time_exclusive);
+		else if (end_time < buffer_first_entry_time)
+			*end_index = 0;
 		else
 			*end_index = BinarySearchAshIndex(end_time, 0, max_time_index,
 											  is_end_time_exclusive);
@@ -1442,4 +1623,12 @@ GetAshRangeIndexes(TimestampTz start_time, TimestampTz end_time,
 
 	Assert(*start_index >= 0 && *start_index < max_entries);
 	Assert(*end_index >= 0 && *end_index < max_entries);
+
+	/*
+	 * Equal indexes mean either the whole wrapped buffer or no samples. With
+	 * an end time, there are none when that slot is not before end_time.
+	 */
+	if (end_time > 0 && *start_index == *end_index &&
+		cb[*start_index].sample_time >= end_time)
+		*start_index = *end_index = -1;
 }

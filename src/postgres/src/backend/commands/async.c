@@ -156,6 +156,7 @@
 
 /* YB includes */
 #include "catalog/pg_namespace_d.h"
+#include "commands/yb_cmds.h"
 #include "executor/ybModifyTable.h"
 #include "pg_yb_utils.h"
 #include "postmaster/bgworker_internals.h"
@@ -163,7 +164,10 @@
 #include "replication/slot.h"
 #include "replication/yb_decode.h"
 #include "replication/yb_virtual_wal_client.h"
-
+#include "utils/jsonb.h"
+#include "utils/numeric.h"
+#include "utils/wait_event.h"
+#include "yb/yql/pggate/util/ybc_guc.h"
 
 /*
  * Maximum size of a NOTIFY payload, including terminating NULL.  This
@@ -329,6 +333,7 @@ static SlruCtlData NotifyCtlData;
 #define NotifyCtl					(&NotifyCtlData)
 #define QUEUE_PAGESIZE				BLCKSZ
 #define QUEUE_FULL_WARN_INTERVAL	5000	/* warn at most once every 5s */
+#define YB_SIGKILL_TIMEOUT_MS		10000	/* escalate SIGTERM to SIGKILL */
 
 /*
  * Use segments 0000 through FFFF.  Each contains SLRU_PAGES_PER_SEGMENT pages
@@ -346,11 +351,15 @@ static SlruCtlData NotifyCtlData;
  */
 #define QUEUE_MAX_PAGE			(SLRU_PAGES_PER_SEGMENT * 0x10000 - 1)
 
-bool		yb_enable_listen_notify = false;
+bool		yb_enable_listen_notify = true;
 bool		yb_test_fatal_after_notifs_queue_write = false;
+bool		yb_test_notifs_poller_error_holding_queue_lock = false;
+bool		yb_test_notifs_poller_error_before_init = false;
+int			yb_test_notifs_poller_init_delay_ms = 0;
 int			yb_test_notify_queue_max_pages = 0;
 int			yb_notifications_poll_sleep_duration_nonempty_ms = 1;
 int			yb_notifications_poll_sleep_duration_empty_ms = 100;
+int			yb_notifications_poller_no_progress_timeout_ms = 300000;
 
 /*
  * listenChannels identifies the channels we are actually listening to
@@ -575,6 +584,14 @@ static FormData_pg_attribute *YbNotificationsAtts[] = {
 #define YB_NOTIFICATIONS_NATTS \
 	(sizeof(YbNotificationsAtts) / sizeof(YbNotificationsAtts[0]))
 
+/*
+ * Key in extra_options holding a notification's position within its sending
+ * transaction. Needed because CDC orders a transaction's rows by the hybrid
+ * time each tablet assigned them, so rows on different tablets of
+ * pg_yb_notifications can stream out of the order they were sent in.
+ */
+#define YB_NOTIF_SEQ_KEY "seq"
+
 static Relation pg_yb_notifications_relation = NULL;
 static Oid	pg_yb_notifications_reloid = InvalidOid;
 static Oid	pg_yb_notifications_relfilenode = InvalidOid;
@@ -586,6 +603,27 @@ static Oid	pg_yb_notifications_relfilenode = InvalidOid;
  */
 static List *ybNotifsPollerPendingEntries = NIL;
 static TransactionId ybNotifsPollerProcessingXid = InvalidTransactionId;
+
+/*
+ * Element of ybNotifsPollerPendingEntries.
+ *
+ * A whole transaction is buffered until its COMMIT, so only qe.length bytes of
+ * qe are allocated: sizeof(AsyncQueueEntry) is about 8 KB, while a typical
+ * entry is under 100 bytes.  qe must therefore stay the last field.
+ */
+typedef struct YbNotifsPollerPendingEntry
+{
+	/* sort keys, see ybNotifsPollerPendingEntryCmp */
+	char		docdb_txn_id[37];	/* empty if the row has none */
+	int32		seq;
+	AsyncQueueEntry qe;
+} YbNotifsPollerPendingEntry;
+
+/* A notifications poller's own poller_id, see YbNotifsPollerShmemData. */
+static TimestampTz ybNotifsPollerId = 0;
+
+/* Set by ybNotifsPollerInit on an error that a restart cannot fix. */
+static bool ybNotifsPollerPermanentError = false;
 
 /*
  * The 'notifications poller' process batches the notifications of a transaction
@@ -611,24 +649,34 @@ static TransactionId ybNotifsPollerProcessingXid = InvalidTransactionId;
  * Invalid, we skip all non-BEGIN entries because the listener started scanning
  * mid-transaction and must not deliver a partial transaction (doing so would
  * also break duplicate detection if the poller crashes and replays).
+ *
+ * The xids come from the replication slot's virtual WAL and are only unique
+ * within one incarnation of the slot.  Each incarnation has its own poller
+ * (YbNotifsPollerShmemData.poller_id), and a backend only scans entries from
+ * the poller it registered under, so this state is reset when the backend
+ * registers under a different poller (see Exec_ListenPreCommit).
  */
 typedef struct YbListenerQueueScanCurrentXactState
 {
 	TransactionId begin_xid;
 	int			scanned_notifs;
 	int			notifs_to_skip;
+	TimestampTz poller_id;		/* poller whose entries this state describes */
 } YbListenerQueueScanCurrentXactState;
 
 static YbListenerQueueScanCurrentXactState ybListenerQueueScanCurrentXactState =
 {
 	.begin_xid = InvalidTransactionId,
 	.scanned_notifs = 0,
-	.notifs_to_skip = 0
+	.notifs_to_skip = 0,
+	.poller_id = 0
 };
 
 /*
- * Shared memory state used to communicate the initialization status of the
- * 'notifications poller' background worker back to the process that started it.
+ * Shared memory state reporting how the node's 'notifications poller' bg
+ * worker first initialized. Every LISTEN waits on it. The poller sets SUCCESS
+ * or FAILED, and ybCleanupListenState sets FAILED if the LISTEN that started
+ * the poller ends before the poller reports. Restarts leave SUCCESS alone.
  */
 typedef enum
 {
@@ -641,6 +689,41 @@ typedef struct
 {
 	volatile YbNotifsPollerInitStatus init_status;
 	char		error_message[1024];
+	volatile bool has_runtime_error;
+
+	/*
+	 * Identifies the poller started for the node's current listeners; zero
+	 * when there are none, or once the LISTEN that started it has
+	 * unregistered before it reported. Protected by NotifyQueueLock.
+	 * The postmaster restarts a poller after a crash even if nothing tracks
+	 * it any more, so a poller whose id no longer matches exits instead of
+	 * running. A poller writes the fields above, and to the queue, only
+	 * while it holds NotifyQueueLock exclusively and its id matches.
+	 */
+	TimestampTz poller_id;
+
+	/*
+	 * Whether YbNotifsPollerBgwHandle holds a poller's handle. Protected by
+	 * NotifyQueueLock.
+	 */
+	bool		has_bgw_handle;
+
+	/*
+	 * The first listener, which started the poller. Protected by
+	 * NotifyQueueLock. If it unregisters while init_status is still
+	 * NOT_STARTED, the poller will not come up, and the LISTENs that joined
+	 * meanwhile, waiting on init_status, must fail. Not reset when it leaves:
+	 * init_status is NOT_STARTED only until the poller reports, and it is
+	 * reset to NOT_STARTED only together with this field.
+	 */
+	BackendId	starter;
+
+	/*
+	 * When the poller last acked a transaction or found nothing to read. The
+	 * poller writes it without NotifyQueueLock, as it does so on every empty
+	 * read; a stale poller's write can only delay a termination.
+	 */
+	TimestampTz last_progress_time;
 } YbNotifsPollerShmemData;
 
 /* local function prototypes */
@@ -676,29 +759,43 @@ static void ClearPendingActionsAndNotifies(void);
 
 /* YB: helper functions for NOTIFY */
 static void ybInsertPendingNotifiesToTable(void);
+static Datum ybNotificationExtraOptions(int32 seq);
 
 /* YB: helper functions for LISTEN/UNLISTEN */
 static void ybCreateNotifsReplicationSlot(void);
 static void ybStartNotifsPollerBgWorker(void);
-static void ybCleanupListenState(void);
+static void ybWaitForNotifsPollerInit(void);
+static void ybCleanupListenState(BackendId unregisteredBackend);
+static void ybStopNotifsPoller(void);
 static BackgroundWorkerHandle *ybShmemNotifsPollerBgwHandle(bool *found);
 static YbNotifsPollerShmemData *ybShmemNotifsPollerData(bool *found);
 
 /* YB: helper functions for 'notifications poller' bg worker */
+static bool ybIsStaleNotifsPoller(void);
+static void ybExitStaleNotifsPoller(const char *detail) pg_attribute_noreturn();
+static void ybNotifsPollerExitOnError(const ErrorData *edata) pg_attribute_noreturn();
+static void ybCheckNotifsStreamNotExpired(void);
+static void ybNotifsPollerRecordProgress(void);
 static void ybNotifsPollerInit(void);
 static void ybNotifsPollerLoop(void);
 static void ybNotifsPollerProcessRecord(const YbcPgRowMessage *record);
 static void ybNotifsPollerAddRecordToPendingEntries(const YbcPgRowMessage *record);
-static bool ybTerminateSlowestListener(void);
+static int32 ybTerminateSlowestListener(void);
+static int32 ybEvictSlowestListener(TimestampTz *sigtermTime);
+static bool ybIsListenerPid(int32 pid);
+static bool ybPollEviction(int32 sigtermPid, TimestampTz sigtermTime);
 static void ybNotifsPollerAddPendingEntriesToQueue(void);
+static int	ybNotifsPollerPendingEntryCmp(const ListCell *a, const ListCell *b);
 static void ybFillBeginAsyncQueueEntry(AsyncQueueEntry *qe, TransactionId xid);
 static bool ybIsAsyncQueueBeginEntry(const AsyncQueueEntry *qe);
 static void ybAsyncQueueHandleBeginEntry(const AsyncQueueEntry *qe);
-static void ybRecordToAsyncQueueEntry(const YbcPgRowMessage *record,
-									  AsyncQueueEntry *qe);
+static bool ybRecordToAsyncQueueEntry(const YbcPgRowMessage *record,
+									  AsyncQueueEntry *qe, int32 *seq);
+static void ybSignalAllListeners(void);
 
 /* YB: common helper functions */
 static void ybListenNotifyPreChecks(void);
+static void ybRejectListenInTimeTravelSession(void);
 static const char *ybNotifsReplicationSlotName(void);
 static Relation ybNotificationsRel(void);
 static Oid	ybNotificationsRelId(void);
@@ -1005,6 +1102,7 @@ void
 Async_Listen(const char *channel)
 {
 	ybListenNotifyPreChecks();
+	ybRejectListenInTimeTravelSession();
 
 	if (Trace_notify)
 		elog(DEBUG1, "Async_Listen(%s,%d)", channel, MyProcPid);
@@ -1325,6 +1423,8 @@ Exec_ListenPreCommit(void)
 	QueuePosition max;
 	BackendId	prevListener;
 
+	Assert(yb_read_time == 0);
+
 	/*
 	 * Nothing to do if we are already listening to something, nor if we
 	 * already ran this routine in this transaction.
@@ -1372,6 +1472,47 @@ Exec_ListenPreCommit(void)
 
 	bool		ybIsFirstListenerOnNode = QUEUE_FIRST_LISTENER == InvalidBackendId;
 
+	if (!ybIsFirstListenerOnNode)
+	{
+		static YbNotifsPollerShmemData *poller_data = NULL;
+
+		if (poller_data == NULL)
+		{
+			bool		found;
+
+			poller_data = ybShmemNotifsPollerData(&found);
+		}
+
+		if (poller_data->has_runtime_error)
+		{
+			LWLockRelease(NotifyQueueLock);
+			ereport(ERROR,
+					(errcode(ERRCODE_INTERNAL_ERROR),
+					 errmsg("notifications poller stopped after an error, "
+							"LISTEN is unavailable until existing "
+							"listeners terminate. Please re-try in some time"),
+					 errdetail("%s", poller_data->error_message)));
+		}
+	}
+	else
+	{
+		bool		found;
+		YbNotifsPollerShmemData *poller_data = ybShmemNotifsPollerData(&found);
+
+		/*
+		 * This listener starts a new poller, with a new id. Reset what the
+		 * previous poller left, under the lock: a stale poller checks its id
+		 * under it before writing, and LISTENs that join this one while it
+		 * creates the slot must not be refused for an earlier error.
+		 */
+		poller_data->init_status = YB_NOTIFS_POLLER_INIT_NOT_STARTED;
+		poller_data->error_message[0] = '\0';
+		poller_data->has_runtime_error = false;
+		poller_data->poller_id = GetCurrentTimestamp();
+		poller_data->last_progress_time = poller_data->poller_id;
+		poller_data->starter = MyBackendId;
+	}
+
 	for (BackendId i = QUEUE_FIRST_LISTENER; i > 0; i = QUEUE_NEXT_LISTENER(i))
 	{
 		if (QUEUE_BACKEND_DBOID(i) == MyDatabaseId)
@@ -1385,9 +1526,24 @@ Exec_ListenPreCommit(void)
 	 * YB note: In YB, the queue only contains the committed notifications.
 	 * These notifications were committed before this LISTEN, so we can safely
 	 * set max to head.
+	 *
+	 * The duplicate-txn scan state is reset here too if the poller changed;
+	 * see YbListenerQueueScanCurrentXactState.
 	 */
 	if (IsYugaByteEnabled())
+	{
+		bool		found;
+		TimestampTz poller_id = ybShmemNotifsPollerData(&found)->poller_id;
+
 		max = head;
+		if (ybListenerQueueScanCurrentXactState.poller_id != poller_id)
+		{
+			ybListenerQueueScanCurrentXactState.begin_xid = InvalidTransactionId;
+			ybListenerQueueScanCurrentXactState.scanned_notifs = 0;
+			ybListenerQueueScanCurrentXactState.notifs_to_skip = 0;
+			ybListenerQueueScanCurrentXactState.poller_id = poller_id;
+		}
+	}
 
 	QUEUE_BACKEND_POS(MyBackendId) = max;
 	QUEUE_BACKEND_PID(MyBackendId) = MyProcPid;
@@ -1417,6 +1573,13 @@ Exec_ListenPreCommit(void)
 		ybCreateNotifsReplicationSlot();
 		ybStartNotifsPollerBgWorker();
 	}
+
+	/*
+	 * YB: Wait for the poller to initialize, and fail if it does not, even
+	 * when another LISTEN is starting it. A LISTEN must not commit without a
+	 * poller to deliver its notifications.
+	 */
+	ybWaitForNotifsPollerInit();
 
 	/*
 	 * Try to move our pointer forward as far as possible.  This will skip
@@ -1456,16 +1619,8 @@ Exec_ListenCommit(const char *channel)
 	listenChannels = lappend(listenChannels, pstrdup(channel));
 	MemoryContextSwitchTo(oldcontext);
 
-	/*
-	 * If connection manager is used, mark the connection as sticky. Not doing
-	 * so can cause the listening client to miss notifications, while
-	 * non-listening clients receive spurious notifications.
-	 */
-	if (YbIsClientYsqlConnMgr())
-	{
-		elog(LOG, "Incrementing sticky object count for LISTEN %s", channel);
-		increment_sticky_object_count();
-	}
+	if (YbIsClientYsqlConnMgr() && yb_conn_mgr_listen_permanent_sticky)
+		yb_ysql_conn_mgr_sticky_listen = true;
 }
 
 /*
@@ -1578,7 +1733,7 @@ asyncQueueUnregister(void)
 	/*
 	 * YB: YB-speicific LISTEN state cleanup.
 	 */
-	ybCleanupListenState();
+	ybCleanupListenState(MyBackendId);
 
 	LWLockRelease(NotifyQueueLock);
 
@@ -1633,16 +1788,18 @@ YbCleanupListenStateForProc(PGPROC *proc)
 	/*
 	 * YB: YB-speicific LISTEN state cleanup.
 	 */
-	ybCleanupListenState();
+	ybCleanupListenState(backendId);
 
 	LWLockRelease(NotifyQueueLock);
 }
 
 /*
- * Perform YB-specific LISTEN state clean up.
+ * Perform YB-specific LISTEN state clean up after a backend has unregistered.
  *
  * If there are no listening backends left on the node, terminate the
- * 'notifications poller' bg worker and replication slot.
+ * 'notifications poller' bg worker and replication slot. If the unregistered
+ * backend started the poller, which has not yet reported, and others remain,
+ * terminate the poller and fail the LISTENs waiting for it.
  *
  * Caller must hold exclusive NotifyQueueLock.
  *
@@ -1651,37 +1808,77 @@ YbCleanupListenStateForProc(PGPROC *proc)
  * needs to be explicity called (postmaster cannot signal itself).
  */
 static void
-ybCleanupListenState(void)
+ybCleanupListenState(BackendId unregisteredBackend)
 {
-	/* Nothing to do if there are listening backends on this node.  */
-	if (QUEUE_FIRST_LISTENER != InvalidBackendId)
-		return;
-
-	bool		amPostmaster = MyProcPid == PostmasterPid;
 	bool		found;
-	YbNotifsPollerShmemData *yb_poller_data = ybShmemNotifsPollerData(&found);
+	YbNotifsPollerShmemData *poller_data = ybShmemNotifsPollerData(&found);
+	bool		noListenersRemain = QUEUE_FIRST_LISTENER == InvalidBackendId;
 
-	if (found && yb_poller_data->init_status == YB_NOTIFS_POLLER_INIT_SUCCESS)
+	/*
+	 * The unregistered backend started the poller, which has not reported
+	 * yet, so nobody will see its startup through.
+	 */
+	bool		startupAbandoned =
+		poller_data->starter == unregisteredBackend &&
+		poller_data->init_status == YB_NOTIFS_POLLER_INIT_NOT_STARTED;
+
+	if (noListenersRemain)
+	{
+		ybStopNotifsPoller();
+
+		/*
+		 * The replication slot may also not exist if startup failed
+		 * partway through, so use yb_if_exists for the slot drop.
+		 */
+		if (MyProcPid != PostmasterPid)
+			ReplicationSlotDrop(ybNotifsReplicationSlotName(),
+								 /* nowait = */ true,
+								 /* yb_force = */ true,
+								 /* yb_if_exists = */ true);
+	}
+	else if (startupAbandoned)
+	{
+		/* Fail the remaining listeners, waiting in ybWaitForNotifsPollerInit. */
+		poller_data->init_status = YB_NOTIFS_POLLER_INIT_FAILED;
+		strlcpy(poller_data->error_message,
+				"The LISTEN in another session that was starting it did not complete.",
+				sizeof(poller_data->error_message));
+
+		/*
+		 * Stop the poller now, as it may be blocked acquiring the slot. The
+		 * slot itself is dropped when the last of these listeners leaves.
+		 */
+		ybStopNotifsPoller();
+	}
+}
+
+/*
+ * Make any poller still around stale, and terminate it if its handle is in
+ * shared memory; one left over from before a postmaster restart exits when it
+ * next checks its id.
+ *
+ * Caller must hold exclusive NotifyQueueLock.
+ */
+static void
+ybStopNotifsPoller(void)
+{
+	bool		found;
+	YbNotifsPollerShmemData *poller_data = ybShmemNotifsPollerData(&found);
+
+	poller_data->poller_id = 0;
+
+	if (found && poller_data->has_bgw_handle)
 	{
 		BackgroundWorkerHandle *shm_handle =
 			ybShmemNotifsPollerBgwHandle(&found);
 
 		Assert(found);
 		TerminateBackgroundWorker(shm_handle);
-		if (amPostmaster)
+		if (MyProcPid == PostmasterPid)
 			BackgroundWorkerStateChange(false);
 		memset(shm_handle, 0, YbBackgroundWorkerHandleSize());
+		poller_data->has_bgw_handle = false;
 	}
-
-	/*
-	 * The replication slot may also not exist if startup failed
-	 * partway through, so use yb_if_exists for the slot drop.
-	 */
-	if (!amPostmaster)
-		ReplicationSlotDrop(ybNotifsReplicationSlotName(),
-							 /* nowait = */ true,
-							 /* yb_force = */ true,
-							 /* yb_if_exists = */ true);
 }
 
 /*
@@ -1853,7 +2050,12 @@ asyncQueueAddEntries(ListCell *nextNotify)
 	while (nextNotify != NULL)
 	{
 		if (IsYugaByteEnabled())
-			qe = *((AsyncQueueEntry *) lfirst(nextNotify));
+		{
+			YbNotifsPollerPendingEntry *entry = lfirst(nextNotify);
+
+			Assert(entry->qe.length <= sizeof(AsyncQueueEntry));
+			memcpy(&qe, &entry->qe, entry->qe.length);
+		}
 		else
 		{
 			Notification *n = (Notification *) lfirst(nextNotify);
@@ -2521,6 +2723,16 @@ asyncQueueProcessPageEntries(volatile QueuePosition *current,
 			}
 
 			/*
+			 * Page-filler entries must not count toward duplicate detection:
+			 * a replayed transaction is written at the queue head, so its
+			 * fillers fall at different positions than the first write's.
+			 * This must follow the BEGIN check, since markers share the
+			 * InvalidOid dboid.
+			 */
+			if (qe->dboid == InvalidOid)
+				continue;
+
+			/*
 			 * Skip if we haven't seen a BEGIN marker yet (listener started
 			 * scanning mid-transaction).
 			 */
@@ -2697,6 +2909,24 @@ ProcessIncomingNotify(bool flush)
 	/* Do nothing else if we aren't actively listening */
 	if (listenChannels == NIL)
 		return;
+
+	if (IsYugaByteEnabled())
+	{
+		static YbNotifsPollerShmemData *poller_data = NULL;
+
+		if (poller_data == NULL)
+		{
+			bool		found;
+
+			poller_data = ybShmemNotifsPollerData(&found);
+		}
+
+		if (poller_data->has_runtime_error)
+			ereport(FATAL,
+					(errcode(ERRCODE_INTERNAL_ERROR),
+					 errmsg("notifications poller encountered a fatal error"),
+					 errdetail("%s", poller_data->error_message)));
+	}
 
 	if (Trace_notify)
 		elog(DEBUG1, "ProcessIncomingNotify");
@@ -2912,6 +3142,10 @@ ClearPendingActionsAndNotifies(void)
  * to GC the tables, also perform a delete. This is fine because CDC logical
  * replication is used to stream the changes of this table (notifications) to
  * the tservers and CDC reads the records from WAL/intentsdb.
+ *
+ * The writes are transactional even outside a transaction block. A
+ * single-shard write would commit at once, so a query layer retry of the
+ * statement would deliver its notifications again.
  */
 static void
 ybInsertPendingNotifiesToTable(void)
@@ -2922,8 +3156,19 @@ ybInsertPendingNotifiesToTable(void)
 	TupleTableSlot *slot = MakeSingleTupleTableSlot(desc, &TTSOpsVirtual);
 	EState	   *estate = CreateExecutorState();
 
-	ListCell   *nextNotify = list_head(pendingNotifies->events);
+	int			num_notifs = list_length(pendingNotifies->events);
+	Datum	   *uuids = (Datum *) palloc(num_notifs * sizeof(Datum));
+	int			i = 0;
+	ListCell   *nextNotify;
+	MemoryContext oldcontext;
 
+	YBBeginOperationsBuffering();
+
+	/*
+	 * Phase 1: All INSERTs. This way writes can be buffered and flushed in
+	 * batches.
+	 */
+	nextNotify = list_head(pendingNotifies->events);
 	while (nextNotify)
 	{
 		Notification *n = (Notification *) lfirst(nextNotify);
@@ -2931,8 +3176,10 @@ ybInsertPendingNotifiesToTable(void)
 		ExecClearTuple(slot);
 		ResetPerTupleExprContext(estate);
 
+		uuids[i] = gen_random_uuid(NULL);
+
 		slot->tts_isnull[yb_notif_uuid_att.attnum - 1] = false;
-		slot->tts_values[yb_notif_uuid_att.attnum - 1] = gen_random_uuid(NULL);
+		slot->tts_values[yb_notif_uuid_att.attnum - 1] = uuids[i];
 
 		slot->tts_isnull[yb_sender_node_uuid_att.attnum - 1] = false;
 		slot->tts_values[yb_sender_node_uuid_att.attnum - 1] =
@@ -2951,20 +3198,53 @@ ybInsertPendingNotifiesToTable(void)
 		slot->tts_values[yb_data_att.attnum - 1] = CStringGetDatum(cstring_to_text_with_len(n->data,
 																							n->channel_len + n->payload_len + 2));
 
-		slot->tts_isnull[yb_extra_options_att.attnum - 1] = true;
+		slot->tts_isnull[yb_extra_options_att.attnum - 1] = false;
+		/*
+		 * The per-tuple context is reset every row; pggate copies the datum
+		 * when the insert binds it.
+		 */
+		oldcontext = MemoryContextSwitchTo(GetPerTupleMemoryContext(estate));
+		slot->tts_values[yb_extra_options_att.attnum - 1] =
+			ybNotificationExtraOptions(i);
+		MemoryContextSwitchTo(oldcontext);
 		ExecStoreVirtualTuple(slot);
 
-		YbcPgTransactionSetting txn_setting = (IsTransactionBlock() ?
-											   YB_TRANSACTIONAL :
-											   YB_SINGLE_SHARD_TRANSACTION);
-
 		YBCExecuteInsertForDb(dboid, rel, slot, ONCONFLICT_NONE, NULL,
-							  txn_setting);
-		YBCExecuteDelete(rel, slot, NIL, false /* target_tuple_fetched */ ,
-						 txn_setting, false /* changingPart */ , estate);
+							  YB_TRANSACTIONAL);
+		i++;
 		nextNotify = lnext(pendingNotifies->events, nextNotify);
 	}
 
+	/*
+	 * Phase 2: All DELETEs. Only notif_uuid (the PK) is needed for ybctid
+	 * computation.
+	 */
+	for (i = 0; i < num_notifs; i++)
+	{
+		ExecClearTuple(slot);
+		ResetPerTupleExprContext(estate);
+
+		slot->tts_isnull[yb_notif_uuid_att.attnum - 1] = false;
+		slot->tts_values[yb_notif_uuid_att.attnum - 1] = uuids[i];
+		ExecStoreVirtualTuple(slot);
+
+		TABLETUPLE_YBCTID(slot) = YBCComputeYBTupleIdFromSlot(rel, slot);
+
+		/*
+		 * Buffering of DELETE requires target_tuple_fetched to be true, even
+		 * though no tuple is fetched.
+		 *
+		 * This hack will not be required if we can relax DELETE's buffering
+		 * requirement along the lines of UPDATE's (GHI #31856).
+		 */
+		YBCExecuteDelete(rel, slot, NIL, true /* target_tuple_fetched */ ,
+						 YB_TRANSACTIONAL, false /* changingPart */ ,
+						 false /* persist_missing_row */ , estate);
+	}
+
+	YBEndOperationsBuffering();
+
+	pfree(uuids);
 	FreeExecutorState(estate);
 	ExecDropSingleTupleTableSlot(slot);
 }
@@ -2988,10 +3268,10 @@ ybCreateNotifsReplicationSlot(void)
 						 /* yb_force = */ true, /* yb_if_exists = */ true);
 
 	YbReplicationSlotCreateForDB(slotname, /* two_phase = */ false,
-								  /* yb_plugin_name = */ "",
-								 CRS_NOEXPORT_SNAPSHOT,
+								 YB_OUTPUT_PLUGIN, CRS_NOEXPORT_SNAPSHOT,
 								 &yb_consistent_snapshot_time, CRS_SEQUENCE,
-								 YB_CRS_TRANSACTION, YbSystemDbOid());
+								 YB_CRS_TRANSACTION, YbSystemDbOid(),
+								 NULL /* yb_publication_name */ );
 }
 
 /*
@@ -3003,15 +3283,9 @@ ybStartNotifsPollerBgWorker(void)
 {
 	BackgroundWorker worker;
 	BackgroundWorkerHandle *local_handle;
-	BgwHandleStatus status;
-	pid_t		pid;
+	BackgroundWorkerHandle *shm_handle;
 	bool		found;
-
-	/* Reset init status before starting the worker. */
 	YbNotifsPollerShmemData *poller_data = ybShmemNotifsPollerData(&found);
-
-	poller_data->init_status = YB_NOTIFS_POLLER_INIT_NOT_STARTED;
-	poller_data->error_message[0] = '\0';
 
 	memset(&worker, 0, sizeof(worker));
 	sprintf(worker.bgw_name, "notifications poller");
@@ -3022,53 +3296,148 @@ ybStartNotifsPollerBgWorker(void)
 	worker.bgw_restart_time = 1;	/* restart after a crash */
 	sprintf(worker.bgw_library_name, "postgres");
 	sprintf(worker.bgw_function_name, "YbNotifsPollerMain");
-	worker.bgw_main_arg = (Datum) 0;
+	worker.bgw_main_arg = Int64GetDatum(poller_data->poller_id);
 	worker.bgw_notify_pid = getpid();
 
-	RegisterDynamicBackgroundWorker(&worker, &local_handle);
-
-	status = WaitForBackgroundWorkerStartup(local_handle, &pid);
-	if (status != BGWH_STARTED)
+	if (!RegisterDynamicBackgroundWorker(&worker, &local_handle))
 		ereport(ERROR,
 				(errcode(ERRCODE_INSUFFICIENT_RESOURCES),
-				 errmsg("could not start background process"),
-				 errhint("More details may be available in the server log.")));
+				 errmsg("could not register background process"),
+				 errhint("You may need to increase max_worker_processes.")));
 
 	/*
-	 * Wait for the bg worker to complete initialization. The worker signals
-	 * success or failure via shared memory before entering its main loop.
+	 * Publish the handle right away, so that ybCleanupListenState terminates
+	 * the worker however this LISTEN fails from here on. A handle names the
+	 * registration, so it is valid before the worker starts and across its
+	 * restarts.
 	 */
-	for (;;)
+	shm_handle = ybShmemNotifsPollerBgwHandle(&found);
+	LWLockAcquire(NotifyQueueLock, LW_EXCLUSIVE);
+	memcpy(shm_handle, local_handle, YbBackgroundWorkerHandleSize());
+	poller_data->has_bgw_handle = true;
+	LWLockRelease(NotifyQueueLock);
+
+	/*
+	 * Don't wait for the worker to start here: ybWaitForNotifsPollerInit,
+	 * called next, already waits for that, and also reports a worker that
+	 * exits before it initializes with a clearer error.
+	 */
+	pfree(local_handle);
+}
+
+/*
+ * Has the node's notifications poller exited since this backend last saw it
+ * running? *seen_pid is the pid it was last seen running with, or 0. An
+ * exited worker shows as stopped until it is restarted, and with a new pid
+ * after that.
+ */
+static bool
+ybNotifsPollerExited(YbNotifsPollerShmemData *poller_data, pid_t *seen_pid)
+{
+	static BackgroundWorkerHandle *shm_handle = NULL;
+	BgwHandleStatus status = BGWH_NOT_YET_STARTED;
+	pid_t		pid = 0;
+
+	if (shm_handle == NULL)
 	{
-		YbNotifsPollerInitStatus init_status = poller_data->init_status;
+		bool		found;
 
-		if (init_status == YB_NOTIFS_POLLER_INIT_SUCCESS)
-			break;
-
-		if (init_status == YB_NOTIFS_POLLER_INIT_FAILED)
-		{
-			TerminateBackgroundWorker(local_handle);
-			pfree(local_handle);
-			ereport(ERROR,
-					(errcode(ERRCODE_INTERNAL_ERROR),
-					 errmsg("notifications poller background worker "
-							"failed to initialize"),
-					 (poller_data->error_message[0] ?
-					  errdetail("%s", poller_data->error_message) : 0)));
-		}
-
-		CHECK_FOR_INTERRUPTS();
-		pg_usleep(10000L);
+		shm_handle = ybShmemNotifsPollerBgwHandle(&found);
 	}
 
 	/*
-	 * Copy handle to shared memory only after successful initialization, so
-	 * asyncQueueUnregister always sees a handle for a fully initialized worker.
+	 * No handle: the LISTEN starting the poller has not registered it yet,
+	 * or the poller was stopped, which happens only after init_status is set
+	 * to FAILED or once no listeners remain.
 	 */
-	BackgroundWorkerHandle *shm_handle = ybShmemNotifsPollerBgwHandle(&found);
+	LWLockAcquire(NotifyQueueLock, LW_SHARED);
+	if (poller_data->has_bgw_handle)
+		status = GetBackgroundWorkerPid(shm_handle, &pid);
+	LWLockRelease(NotifyQueueLock);
 
-	memcpy(shm_handle, local_handle, YbBackgroundWorkerHandleSize());
-	pfree(local_handle);
+	switch (status)
+	{
+		case BGWH_NOT_YET_STARTED:
+			return false;
+		case BGWH_STARTED:
+			if (*seen_pid == 0)
+				*seen_pid = pid;
+			return pid != *seen_pid;
+		default:
+			return true;
+	}
+}
+
+/*
+ * Wait for the node's notifications poller to initialize. Fail if init_status
+ * is set to FAILED, by the poller or by ybCleanupListenState when the LISTEN
+ * that started the poller unregisters, or if the poller exits with init_status
+ * still unset. A failed poller is restarted until the last listener
+ * unregisters, which on a first startup is right away, as every listener fails
+ * here. Later failures go through ybNotifsPollerExitOnError instead.
+ */
+static void
+ybWaitForNotifsPollerInit(void)
+{
+	static YbNotifsPollerShmemData *poller_data = NULL;
+	char		error_message[sizeof(poller_data->error_message)];
+	pid_t		poller_pid = 0;
+
+	if (poller_data == NULL)
+	{
+		bool		found;
+
+		poller_data = ybShmemNotifsPollerData(&found);
+	}
+
+	for (;;)
+	{
+		/*
+		 * Check for an exit before reading init_status, so that a status the
+		 * poller set just before exiting is not missed.
+		 */
+		bool		exited = ybNotifsPollerExited(poller_data, &poller_pid);
+		YbNotifsPollerInitStatus init_status = poller_data->init_status;
+
+		if (init_status == YB_NOTIFS_POLLER_INIT_SUCCESS)
+			return;
+
+		if (init_status == YB_NOTIFS_POLLER_INIT_FAILED)
+		{
+			/* FAILED and error_message are set under the lock. */
+			LWLockAcquire(NotifyQueueLock, LW_SHARED);
+			strlcpy(error_message, poller_data->error_message,
+					sizeof(error_message));
+			LWLockRelease(NotifyQueueLock);
+			break;
+		}
+
+		if (exited)
+		{
+			strlcpy(error_message,
+					"The notifications poller exited before it initialized.",
+					sizeof(error_message));
+			break;
+		}
+
+		/*
+		 * Poll: the poller can exit without reporting, and cleanup may run in
+		 * the postmaster, so nothing reliably wakes this backend. Tests look
+		 * for this wait event to tell that a LISTEN has joined.
+		 */
+		(void) WaitLatch(MyLatch, WL_LATCH_SET | WL_TIMEOUT | WL_EXIT_ON_PM_DEATH,
+						 10L, WAIT_EVENT_BGWORKER_STARTUP);
+		ResetLatch(MyLatch);
+		CHECK_FOR_INTERRUPTS();
+	}
+
+	ereport(ERROR,
+			(errcode(ERRCODE_INTERNAL_ERROR),
+			 errmsg("notifications poller background worker "
+					"failed to initialize"),
+			 (error_message[0] ? errdetail("%s", error_message) : 0),
+			 errhint("Retry the LISTEN. If it keeps failing, check the "
+					 "server log.")));
 }
 
 static BackgroundWorkerHandle *
@@ -3090,11 +3459,33 @@ YbNotifsPollerMain(Datum main_arg)
 {
 	/* Set up signal handlers */
 	pqsignal(SIGHUP, SignalHandlerForConfigReload);
-	pqsignal(SIGINT, SignalHandlerForShutdownRequest);
+
+	/*
+	 * Ignore SIGINT (e.g. pg_cancel_backend()). The poller has no query to
+	 * cancel, and it can't skip the transaction it is processing without
+	 * losing notifications. Exiting with code 0 would make the postmaster
+	 * unregister it, silently stopping delivery on the node. Like the
+	 * bgwriter and walreceiver, which also ignore SIGINT, it is stopped with
+	 * SIGTERM.
+	 */
+	pqsignal(SIGINT, SIG_IGN);
 	pqsignal(SIGTERM, die);
 	/* SIGQUIT handler was already set up by InitPostmasterChild */
 
 	BackgroundWorkerUnblockSignals();
+
+	ybNotifsPollerId = DatumGetInt64(main_arg);
+	LWLockAcquire(NotifyQueueLock, LW_SHARED);
+	if (ybIsStaleNotifsPoller())
+		ybExitStaleNotifsPoller(NULL);
+	LWLockRelease(NotifyQueueLock);
+
+	/*
+	 * Test-only: exit before reporting an init status. The postmaster restarts
+	 * the poller.
+	 */
+	if (yb_test_notifs_poller_error_before_init)
+		elog(ERROR, "notifications poller failing before it initializes, for testing");
 
 	BackgroundWorkerInitializeConnection(YbSystemDbName, NULL, 0);
 
@@ -3109,6 +3500,153 @@ ybNotifsPublications()
 	return list_make1(PgYbNotificationsPublicationName);
 }
 
+/*
+ * Is this poller no longer the one for the node's current listeners? That is
+ * the case once the listeners it was started for are gone (it is terminated
+ * through its handle then, but may run on for a while), and for one left over
+ * from before a postmaster restart (restartable bg workers survive it, shared
+ * memory does not).
+ *
+ * Caller must hold NotifyQueueLock. To write shared state, a poller holds it
+ * exclusively from this check to the write, so it cannot go stale in between.
+ */
+static bool
+ybIsStaleNotifsPoller(void)
+{
+	static YbNotifsPollerShmemData *poller_data = NULL;
+
+	if (poller_data == NULL)
+	{
+		bool		found;
+
+		poller_data = ybShmemNotifsPollerData(&found);
+	}
+
+	Assert(LWLockHeldByMe(NotifyQueueLock));
+	return poller_data->poller_id != ybNotifsPollerId;
+}
+
+/*
+ * Exit a stale poller. Caller holds NotifyQueueLock, which this releases.
+ */
+static void
+ybExitStaleNotifsPoller(const char *detail)
+{
+	LWLockRelease(NotifyQueueLock);
+	ereport(LOG,
+			(errmsg("notifications poller exiting: it is not the poller "
+					"of the current listeners on this node"),
+			 (detail ? errdetail("%s", detail) : 0)));
+	/* Exit code 0 unregisters the worker, so it is not restarted. */
+	proc_exit(0);
+}
+
+/*
+ * The read that hits stream expiry fails with only a message, so it is
+ * retried; this check on the restart makes it permanent.
+ */
+static void
+ybCheckNotifsStreamNotExpired(void)
+{
+	YbcReplicationSlotDescriptor *slot;
+
+	YBCGetReplicationSlot(ybNotifsReplicationSlotName(), &slot,
+						  /* if_exists */ false);
+	if (slot->expired)
+	{
+		ybNotifsPollerPermanentError = true;
+		ereport(ERROR,
+				(errcode(ERRCODE_OBJECT_NOT_IN_PREREQUISITE_STATE),
+				 errmsg("replication slot \"%s\" for notifications has expired",
+						ybNotifsReplicationSlotName()),
+				 errdetail("It was not read for cdc_intent_retention_ms.")));
+	}
+}
+
+/*
+ * Counting an empty read as progress assumes that a restarted poller reads the
+ * transaction it failed on before any empty read; otherwise it would never
+ * terminate. testPollerErrorHoldingQueueLock checks this.
+ */
+static void
+ybNotifsPollerRecordProgress(void)
+{
+	static YbNotifsPollerShmemData *poller_data = NULL;
+
+	if (poller_data == NULL)
+	{
+		bool		found;
+
+		poller_data = ybShmemNotifsPollerData(&found);
+	}
+	poller_data->last_progress_time = GetCurrentTimestamp();
+}
+
+/*
+ * Exit to be restarted from the slot's restart LSN. Terminate the listeners
+ * instead on a permanent error, or if the poller has made no progress for
+ * yb_notifications_poller_no_progress_timeout_ms.
+ *
+ * Caller holds NotifyQueueLock exclusively and has checked that the poller
+ * isn't stale; this releases the lock.
+ */
+static void
+ybNotifsPollerExitOnError(const ErrorData *edata)
+{
+	bool		found;
+	YbNotifsPollerShmemData *poller_data = ybShmemNotifsPollerData(&found);
+	TimestampTz now = GetCurrentTimestamp();
+	char		message[sizeof(poller_data->error_message)];
+	int			len;
+	bool		timed_out;
+	bool		permanently_terminate;
+
+	if (edata->detail)
+		len = snprintf(message, sizeof(message), "%s: %s", edata->message,
+					   edata->detail);
+	else
+		len = strlcpy(message, edata->message, sizeof(message));
+
+	timed_out = TimestampDifferenceExceeds(poller_data->last_progress_time, now,
+										   yb_notifications_poller_no_progress_timeout_ms);
+	permanently_terminate = ybNotifsPollerPermanentError || timed_out;
+	if (!permanently_terminate)
+	{
+		LWLockRelease(NotifyQueueLock);
+		ereport(WARNING,
+				(errmsg("notifications poller restarting after an error"),
+				 errdetail("%s", message)));
+		proc_exit(1);
+	}
+
+	if (timed_out)
+	{
+		char		suffix[128];
+		int			suffix_len;
+
+		suffix_len = snprintf(suffix, sizeof(suffix),
+							  " (no progress for "
+							  "yb_notifications_poller_no_progress_timeout_ms"
+							  " = %d ms)",
+							  yb_notifications_poller_no_progress_timeout_ms);
+		/* If both don't fit, cut the error rather than the reason. */
+		len = Min(len, (int) sizeof(message) - 1 - suffix_len);
+		strlcpy(message + len, suffix, sizeof(message) - len);
+	}
+	strlcpy(poller_data->error_message, message,
+			sizeof(poller_data->error_message));
+	poller_data->has_runtime_error = true;
+	LWLockRelease(NotifyQueueLock);
+
+	ereport(WARNING,
+			(errmsg("notifications poller stopped after an error, "
+					"terminating all listening backends in this node"),
+			 errdetail("%s", message)));
+
+	ybSignalAllListeners();
+	proc_exit(0);
+}
+
 static void
 ybNotifsPollerInit(void)
 {
@@ -3117,20 +3655,37 @@ ybNotifsPollerInit(void)
 	List	   *publications = NIL;
 	MemoryContext caller_context = CurrentMemoryContext;
 
+	/* Test-only: leave time for the LISTEN that started this poller to fail. */
+	for (int i = 0; i < yb_test_notifs_poller_init_delay_ms / 100; i++)
+	{
+		CHECK_FOR_INTERRUPTS();
+		pg_usleep(100000L);
+	}
+
 	PG_TRY();
 	{
 		if (!yb_enable_replication_commands ||
 			!yb_enable_replication_slot_consumption)
+		{
+			ybNotifsPollerPermanentError = true;
 			ereport(ERROR,
 					(errcode(ERRCODE_INVALID_PARAMETER_VALUE),
 					 errmsg("unable to poll notifications"),
 					 errdetail("For LISTEN/NOTIFY, yb_enable_replication_commands "
 							   "and yb_enable_replication_slot_consumption must be "
 							   "true.")));
+		}
 
 		CheckSlotRequirements();
 		Assert(!MyReplicationSlot);
-		ReplicationSlotAcquire(ybNotifsReplicationSlotName(), /* nowait = */ true);
+		/*
+		 * It is possible that there was a previous instance of poller process
+		 * which got crashed but its advisory lock on the slot still exists. The
+		 * lock cleanup can take upto pg_client_session_expiration_ms. Wait for
+		 * that by setting nowait arg as false.
+		 */
+		ReplicationSlotAcquire(ybNotifsReplicationSlotName(), /* nowait = */ false);
+		ybCheckNotifsStreamNotExpired();
 		publications = ybNotifsPublications();
 
 		YBCInitVirtualWal(publications);
@@ -3140,17 +3695,43 @@ ybNotifsPollerInit(void)
 	{
 		MemoryContext error_context = MemoryContextSwitchTo(caller_context);
 		ErrorData  *edata = CopyErrorData();
+		bool		is_restart;
+
+		LWLockAcquire(NotifyQueueLock, LW_EXCLUSIVE);
+		if (ybIsStaleNotifsPoller())
+		{
+			FlushErrorState();
+			ybExitStaleNotifsPoller(edata->message);
+		}
+
+		is_restart = poller_data->init_status == YB_NOTIFS_POLLER_INIT_SUCCESS;
+
+		/*
+		 * On a restart, don't set init_status to FAILED: new LISTENs would
+		 * fail, but existing listeners would stay connected and get no
+		 * notifications or error. Retry like a runtime error.
+		 */
+		if (is_restart)
+		{
+			FlushErrorState();
+			ybNotifsPollerExitOnError(edata);
+		}
 
 		strlcpy(poller_data->error_message, edata->message,
 				sizeof(poller_data->error_message));
 		poller_data->init_status = YB_NOTIFS_POLLER_INIT_FAILED;
+		LWLockRelease(NotifyQueueLock);
 		FreeErrorData(edata);
 		MemoryContextSwitchTo(error_context);
 		PG_RE_THROW();
 	}
 	PG_END_TRY();
 
+	LWLockAcquire(NotifyQueueLock, LW_EXCLUSIVE);
+	if (ybIsStaleNotifsPoller())
+		ybExitStaleNotifsPoller(NULL);
 	poller_data->init_status = YB_NOTIFS_POLLER_INIT_SUCCESS;
+	LWLockRelease(NotifyQueueLock);
 }
 
 /*
@@ -3176,9 +3757,6 @@ ybNotifsPollerLoop()
 			ProcessConfigFile(PGC_SIGHUP);
 		}
 
-		if (ShutdownRequestPending)
-			proc_exit(0);
-
 		/*
 		 * YBCReadRecord sleeps using yb_walsender_poll_sleep_duration_*_ms.
 		 * Override them with notifications poller specific values after a
@@ -3189,9 +3767,47 @@ ybNotifsPollerLoop()
 		yb_walsender_poll_sleep_duration_empty_ms =
 			yb_notifications_poll_sleep_duration_empty_ms;
 
-		record = YBCReadRecord(publications);
-		if (record)
-			ybNotifsPollerProcessRecord(record);
+		PG_TRY();
+		{
+			record = YBCReadRecord(publications);
+			/*
+			 * Count an empty read as progress only between transactions. If a
+			 * transaction fails on every replay, empty reads in its middle
+			 * would keep resetting the no-progress timeout.
+			 */
+			if (record)
+				ybNotifsPollerProcessRecord(record);
+			else if (ybNotifsPollerProcessingXid == InvalidTransactionId)
+				ybNotifsPollerRecordProgress();
+		}
+		PG_CATCH();
+		{
+			ErrorData  *edata;
+
+			MemoryContextSwitchTo(TopMemoryContext);
+			edata = CopyErrorData();
+			FlushErrorState();
+
+			/*
+			 * The error may have been raised with NotifyQueueLock (and
+			 * NotifySLRULock) held, e.g. by an SLRU I/O failure while adding
+			 * entries to the queue. LWLocks are not re-entrant: acquiring
+			 * NotifyQueueLock below would wait on ourselves forever, and every
+			 * LISTEN on the node behind us.
+			 */
+			LWLockReleaseAll();
+
+			/*
+			 * A stale poller, say one whose slot was dropped under it, must
+			 * not report its error: the listeners it would terminate belong
+			 * to the poller that replaced it.
+			 */
+			LWLockAcquire(NotifyQueueLock, LW_EXCLUSIVE);
+			if (ybIsStaleNotifsPoller())
+				ybExitStaleNotifsPoller(edata->message);
+			ybNotifsPollerExitOnError(edata);
+		}
+		PG_END_TRY();
 	}
 
 	pg_unreachable();
@@ -3230,6 +3846,8 @@ ybNotifsPollerProcessRecord(const YbcPgRowMessage *record)
 			break;
 
 		case YB_PG_ROW_MESSAGE_ACTION_COMMIT:
+			list_sort(ybNotifsPollerPendingEntries,
+					  ybNotifsPollerPendingEntryCmp);
 			ybNotifsPollerAddPendingEntriesToQueue();
 			if (yb_test_fatal_after_notifs_queue_write)
 				ereport(FATAL,
@@ -3237,6 +3855,7 @@ ybNotifsPollerProcessRecord(const YbcPgRowMessage *record)
 						 errmsg("test-only: notifications poller simulated crash "
 								"before CDC ack")));
 			YBCCalculatePersistAndGetRestartLSN(record->lsn);
+			ybNotifsPollerRecordProgress();
 			ybNotifsPollerPendingEntries = NIL;
 			ybNotifsPollerProcessingXid = InvalidTransactionId;
 			AbortCurrentTransaction();
@@ -3256,12 +3875,60 @@ ybNotifsPollerProcessRecord(const YbcPgRowMessage *record)
 static void
 ybNotifsPollerAddRecordToPendingEntries(const YbcPgRowMessage *record)
 {
-	MemoryContext oldcontext = MemoryContextSwitchTo(CurTransactionContext);
-	AsyncQueueEntry *qe = palloc0(sizeof(AsyncQueueEntry));
+	AsyncQueueEntry qe;
+	int32		seq;
+	MemoryContext oldcontext;
+	YbNotifsPollerPendingEntry *entry;
 
-	ybRecordToAsyncQueueEntry(record, qe);
-	ybNotifsPollerPendingEntries = lappend(ybNotifsPollerPendingEntries, qe);
+	if (!ybRecordToAsyncQueueEntry(record, &qe, &seq))
+		return;
+
+	oldcontext = MemoryContextSwitchTo(CurTransactionContext);
+	entry = palloc0(offsetof(YbNotifsPollerPendingEntry, qe) + qe.length);
+	memcpy(&entry->qe, &qe, qe.length);
+	entry->seq = seq;
+	if (record->action == YB_PG_ROW_MESSAGE_ACTION_INSERT &&
+		record->has_docdb_txn_id)
+		strlcpy(entry->docdb_txn_id, record->docdb_txn_id,
+				sizeof(entry->docdb_txn_id));
+	/* A row from an older writer has no seq: keep its arrival position. */
+	if (record->action == YB_PG_ROW_MESSAGE_ACTION_INSERT && entry->seq < 0)
+		entry->seq = list_length(ybNotifsPollerPendingEntries);
+	ybNotifsPollerPendingEntries = lappend(ybNotifsPollerPendingEntries, entry);
 	MemoryContextSwitchTo(oldcontext);
+}
+
+/*
+ * Orders a transaction's pending entries as the sending backends issued them,
+ * see YB_NOTIF_SEQ_KEY. The BEGIN entry has no DocDB transaction id and seq -1,
+ * and so stays first.
+ *
+ * The virtual WAL streams DocDB transactions that commit at the same hybrid
+ * time as one transaction, each one's rows together and ordered by DocDB
+ * transaction id. Each sender numbers its notifications from 0, so sort by
+ * that id first to keep each sender's notifications together and in the
+ * virtual WAL's order.
+ *
+ * All rows of one sender carry a seq, or (older writer) none do and the
+ * arrival positions keep the order.
+ *
+ * The order is deterministic, so a transaction replayed after a poller crash
+ * is queued in the same order, as the listeners' duplicate-skipping requires.
+ */
+static int
+ybNotifsPollerPendingEntryCmp(const ListCell *a, const ListCell *b)
+{
+	const YbNotifsPollerPendingEntry *ea = lfirst(a);
+	const YbNotifsPollerPendingEntry *eb = lfirst(b);
+	int			cmp = strcmp(ea->docdb_txn_id, eb->docdb_txn_id);
+
+	if (cmp != 0)
+		return cmp;
+	if (ea->seq < eb->seq)
+		return -1;
+	if (ea->seq > eb->seq)
+		return 1;
+	return 0;
 }
 
 static void
@@ -3314,40 +3981,27 @@ ybAsyncQueueHandleBeginEntry(const AsyncQueueEntry *qe)
 
 	ybListenerQueueScanCurrentXactState.begin_xid = qe->xid;
 	ybListenerQueueScanCurrentXactState.scanned_notifs = 0;
+	ybListenerQueueScanCurrentXactState.notifs_to_skip = 0;
 }
 
 /*
  * Find the slowest listener (the one furthest behind in the queue) and
  * terminate it so the queue tail can advance.
  *
- * Only terminate if some other listener has fully caught up (position ==
- * QUEUE_HEAD). If every listener still has scanning to do, killing the
- * slowest one would not help the others and would just disrupt a session
- * unnecessarily. This also naturally prevents termination when there is only a
- * single listener.
+ * Caller must hold NotifyQueueLock in EXCLUSIVE mode.
  *
- * Returns true if SIGTERM was sent, false otherwise.
- *
- * Caller must hold NotifyQueueLock in at least SHARED mode.
+ * Returns the PID that was signaled, or InvalidPid if no slow listener found.
  */
-static bool
+static int32
 ybTerminateSlowestListener(void)
 {
 	QueuePosition minPos = QUEUE_HEAD;
 	int32		minPid = InvalidPid;
-	bool		hasCaughtUpListener = false;
 
 	for (BackendId i = QUEUE_FIRST_LISTENER; i > 0; i = QUEUE_NEXT_LISTENER(i))
 	{
 		Assert(QUEUE_BACKEND_PID(i) != InvalidPid);
 
-		if (QUEUE_POS_EQUAL(QUEUE_BACKEND_POS(i), QUEUE_HEAD))
-		{
-			hasCaughtUpListener = true;
-			continue;
-		}
-
-		/* This listener is behind; track the furthest-behind one. */
 		QueuePosition newMin = QUEUE_POS_MIN(minPos, QUEUE_BACKEND_POS(i));
 
 		if (!QUEUE_POS_EQUAL(newMin, minPos))
@@ -3357,14 +4011,88 @@ ybTerminateSlowestListener(void)
 		}
 	}
 
-	if (minPid == InvalidPid || !hasCaughtUpListener)
-		return false;
+	if (minPid == InvalidPid)
+		return InvalidPid;
 
 	elog(WARNING,
 		 "NOTIFY queue is full, terminating slowest listener (PID %d)",
 		 minPid);
 	kill(minPid, SIGTERM);
-	return true;
+	return minPid;
+}
+
+/*
+ * Signal listening backends to catch up and, if the queue is still full,
+ * SIGTERM the slowest listener.
+ *
+ * Called with NotifyQueueLock not held.
+ * Returns the PID that was sent SIGTERM, or InvalidPid.
+ */
+static int32
+ybEvictSlowestListener(TimestampTz *sigtermTime)
+{
+	int32		pid = InvalidPid;
+
+	SignalBackends();
+	CHECK_FOR_INTERRUPTS();
+	pg_usleep(500000L);
+	asyncQueueAdvanceTail();
+
+	LWLockAcquire(NotifyQueueLock, LW_EXCLUSIVE);
+	if (asyncQueueIsFull())
+	{
+		pid = ybTerminateSlowestListener();
+		if (pid != InvalidPid)
+			*sigtermTime = GetCurrentTimestamp();
+	}
+	LWLockRelease(NotifyQueueLock);
+	return pid;
+}
+
+/* Must be called with NotifyQueueLock in EXCLUSIVE mode. */
+static bool
+ybIsListenerPid(int32 pid)
+{
+	for (BackendId i = QUEUE_FIRST_LISTENER; i > 0; i = QUEUE_NEXT_LISTENER(i))
+	{
+		if (QUEUE_BACKEND_PID(i) == pid)
+			return true;
+	}
+	return false;
+}
+
+/*
+ * Poll whether a previously SIGTERM'd listener has exited. If the target is
+ * no longer a listener, returns true. If the SIGKILL timeout has elapsed and
+ * the target is still a listener, escalates to SIGKILL and returns true.
+ * Otherwise returns false (caller should retry).
+ */
+static bool
+ybPollEviction(int32 sigtermPid, TimestampTz sigtermTime)
+{
+	bool		terminated = false;
+
+	CHECK_FOR_INTERRUPTS();
+	pg_usleep(500000L);
+	asyncQueueAdvanceTail();
+
+	LWLockAcquire(NotifyQueueLock, LW_EXCLUSIVE);
+	if (!ybIsListenerPid(sigtermPid))
+	{
+		terminated = true;
+	}
+	else if (TimestampDifferenceExceeds(sigtermTime, GetCurrentTimestamp(),
+										YB_SIGKILL_TIMEOUT_MS))
+	{
+		elog(WARNING,
+			 "NOTIFY queue is full, SIGTERM did not terminate "
+			 "PID %d within %d ms, escalating to SIGKILL",
+			 sigtermPid, YB_SIGKILL_TIMEOUT_MS);
+		kill(sigtermPid, SIGKILL);
+		terminated = true;
+	}
+	LWLockRelease(NotifyQueueLock);
+	return terminated;
 }
 
 /*
@@ -3375,38 +4103,39 @@ static void
 ybNotifsPollerAddPendingEntriesToQueue(void)
 {
 	ListCell   *nextQueueEntry = list_head(ybNotifsPollerPendingEntries);
-	bool		sigtermSent = false;
+	int32		sigtermPid = InvalidPid;
+	TimestampTz sigtermTime = 0;
 
 	while (nextQueueEntry != NULL)
 	{
 		CHECK_FOR_INTERRUPTS();
 
 		LWLockAcquire(NotifyQueueLock, LW_EXCLUSIVE);
+
+		/*
+		 * A stale poller must not add to the queue: the current listeners
+		 * have a poller of their own.
+		 */
+		if (ybIsStaleNotifsPoller())
+			ybExitStaleNotifsPoller(NULL);
+
+		if (yb_test_notifs_poller_error_holding_queue_lock)
+			ereport(ERROR,
+					(errcode(ERRCODE_INTERNAL_ERROR),
+					 errmsg("test-only: notifications poller error while "
+							"holding NotifyQueueLock")));
+
 		if (asyncQueueIsFull())
 		{
-			/*
-			 * After sending SIGTERM, suppress further signals until the queue
-			 * drains.
-			 */
-			if (!sigtermSent)
-				sigtermSent = ybTerminateSlowestListener();
 			LWLockRelease(NotifyQueueLock);
-
-			/*
-			 * The queue can become full in the middle of writing notifications
-			 * of a transaction. Signal the backends so the fast listeners, if
-			 * any, can read till the end of the queue and the slowest listener
-			 * can be terminated in the next call to
-			 * ybTerminateSlowestListener().
-			 */
-			if (!sigtermSent)
-				SignalBackends();
-			CHECK_FOR_INTERRUPTS();
-			pg_usleep(sigtermSent ? 500000L : 10000L);
-			asyncQueueAdvanceTail();
+			if (sigtermPid == InvalidPid)
+				sigtermPid = ybEvictSlowestListener(&sigtermTime);
+			else if (ybPollEviction(sigtermPid, sigtermTime))
+				sigtermPid = InvalidPid;
 			continue;
 		}
-		sigtermSent = false;
+
+		sigtermPid = InvalidPid;
 		nextQueueEntry = asyncQueueAddEntries(nextQueueEntry);
 		LWLockRelease(NotifyQueueLock);
 	}
@@ -3423,16 +4152,19 @@ ybNotifsPollerAddPendingEntriesToQueue(void)
 
 /*
  * Fill the AsyncQueueEntry at *qe using the record received from the
- * replication slot.
+ * replication slot.  Returns false, leaving *qe unfilled, for a row whose data
+ * is not a NUL-terminated channel followed by a NUL-terminated payload.
  */
-static void
+static bool
 ybRecordToAsyncQueueEntry(const YbcPgRowMessage *record,
-						  AsyncQueueEntry *qe)
+						  AsyncQueueEntry *qe, int32 *seq)
 {
+	*seq = -1;
+
 	if (record->action == YB_PG_ROW_MESSAGE_ACTION_BEGIN)
 	{
 		ybFillBeginAsyncQueueEntry(qe, (TransactionId) record->xid);
-		return;
+		return true;
 	}
 
 	HeapTuple	tuple = YBGetHeapTuplesForRecord(record);
@@ -3457,7 +4189,26 @@ ybRecordToAsyncQueueEntry(const YbcPgRowMessage *record,
 	const void *data = DatumGetPointer(data_datum);
 	size_t		datalen = VARSIZE_ANY_EXHDR(data);
 
-	memcpy(qe->data, VARDATA_ANY(data), datalen);
+	const char *bytes = VARDATA_ANY(data);
+
+	/*
+	 * The table also takes plain SQL writes.  Listeners read the channel and
+	 * payload with strlen, so both must end inside the entry.
+	 */
+	if (datalen < 2 || datalen > NAMEDATALEN + NOTIFY_PAYLOAD_MAX_LENGTH ||
+		bytes[datalen - 1] != '\0' ||
+		memchr(bytes, '\0', datalen - 1) == NULL)
+	{
+		ereport(WARNING,
+				(errmsg("notifications poller skipped a malformed row of "
+						"pg_yb_notifications (xid %u, data length %zu)",
+						(TransactionId) record->xid, datalen)));
+		pfree(desc);
+		pfree(tuple);
+		return false;
+	}
+
+	memcpy(qe->data, bytes, datalen);
 
 	/*
 	 * Both AsyncQueueEntryEmptySize and datalen count the two null terminators
@@ -3468,8 +4219,191 @@ ybRecordToAsyncQueueEntry(const YbcPgRowMessage *record,
 	entryLength = QUEUEALIGN(entryLength);
 	qe->length = entryLength;
 
+	Datum		extra_options = heap_getattr(tuple, yb_extra_options_att.attnum,
+											 desc, &isnull);
+
+	/*
+	 * The table also takes plain SQL writes, so don't trust the value's shape:
+	 * an ERROR here would terminate every listener on the node. A value that
+	 * isn't an object with a non-negative int32 seq falls back to arrival
+	 * order; a fractional seq is rounded.
+	 */
+	if (!isnull)
+	{
+		Jsonb	   *jb = DatumGetJsonbP(extra_options);
+		JsonbValue	v;
+		bool		error = false;
+		int32		val;
+
+		if (JsonContainerIsObject(&jb->root) &&
+			getKeyJsonValueFromContainer(&jb->root, YB_NOTIF_SEQ_KEY,
+										 strlen(YB_NOTIF_SEQ_KEY), &v) &&
+			v.type == jbvNumeric)
+		{
+			val = numeric_int4_opt_error(v.val.numeric, &error);
+			if (!error && val >= 0)
+				*seq = val;
+		}
+	}
+
 	pfree(desc);
 	pfree(tuple);
+	return true;
+}
+
+/* Build the extra_options value of a pg_yb_notifications row. */
+static Datum
+ybNotificationExtraOptions(int32 seq)
+{
+	JsonbParseState *state = NULL;
+	JsonbValue	key;
+	JsonbValue	val;
+	JsonbValue *res;
+
+	key.type = jbvString;
+	key.val.string.val = (char *) YB_NOTIF_SEQ_KEY;
+	key.val.string.len = strlen(YB_NOTIF_SEQ_KEY);
+	val.type = jbvNumeric;
+	val.val.numeric = int64_to_numeric(seq);
+
+	pushJsonbValue(&state, WJB_BEGIN_OBJECT, NULL);
+	pushJsonbValue(&state, WJB_KEY, &key);
+	pushJsonbValue(&state, WJB_VALUE, &val);
+	res = pushJsonbValue(&state, WJB_END_OBJECT, NULL);
+
+	return JsonbPGetDatum(JsonbValueToJsonb(res));
+}
+
+/*
+ * Signal all listening backends unconditionally via PROCSIG_NOTIFY_INTERRUPT.
+ *
+ * Unlike SignalBackends(), this does not skip caught-up listeners.
+ */
+static void
+ybSignalAllListeners(void)
+{
+	int32	   *pids;
+	BackendId  *ids;
+	int			count;
+
+	pids = (int32 *) palloc(MaxBackends * sizeof(int32));
+	ids = (BackendId *) palloc(MaxBackends * sizeof(BackendId));
+	count = 0;
+
+	LWLockAcquire(NotifyQueueLock, LW_SHARED);
+	for (BackendId i = QUEUE_FIRST_LISTENER; i > 0; i = QUEUE_NEXT_LISTENER(i))
+	{
+		int32		pid = QUEUE_BACKEND_PID(i);
+
+		Assert(pid != InvalidPid);
+		pids[count] = pid;
+		ids[count] = i;
+		count++;
+	}
+	LWLockRelease(NotifyQueueLock);
+
+	for (int i = 0; i < count; i++)
+	{
+		if (SendProcSignal(pids[i], PROCSIG_NOTIFY_INTERRUPT, ids[i]) < 0)
+			elog(DEBUG3, "could not signal backend with PID %d: %m", pids[i]);
+	}
+
+	pfree(pids);
+	pfree(ids);
+}
+
+/*
+ * SET LOCAL yb_read_time TO 0 within a transaction temporarily hides a
+ * non-zero session value, letting LISTEN succeed here.  After COMMIT the
+ * session value is restored, leaving the session in an inconsistent state
+ * (LISTEN active with non-zero yb_read_time). This edge case is not blocked.
+ */
+static void
+ybRejectListenInTimeTravelSession(void)
+{
+	if (yb_read_time != 0)
+		ereport(ERROR,
+				(errcode(ERRCODE_READ_ONLY_SQL_TRANSACTION),
+				 errmsg("LISTEN is not allowed in a time travel session "
+						"(yb_read_time is set to nonzero)")));
+}
+
+static bool
+YbHasPendingListenAction(void)
+{
+	ActionList *alist;
+
+	for (alist = pendingActions; alist != NULL; alist = alist->upper)
+	{
+		ListCell   *lc;
+
+		foreach(lc, alist->actions)
+		{
+			ListenAction *act = (ListenAction *) lfirst(lc);
+
+			if (act->action == LISTEN_LISTEN)
+				return true;
+		}
+	}
+	return false;
+}
+
+bool
+YbHasActiveOrPendingListen(void)
+{
+	return listenChannels != NIL || YbHasPendingListenAction();
+}
+
+/*
+ * Mark of pending notifications, including those in open subtransactions.
+ * READ COMMITTED merges the previous statement's notifications into the top
+ * level when the next statement starts, so the mark must include them to
+ * prevent rollback from dropping them.
+ */
+int
+YbPendingNotifiesMark(void)
+{
+	int			mark = 0;
+
+	for (NotificationList *notifies = pendingNotifies; notifies != NULL;
+		 notifies = notifies->upper)
+		mark += list_length(notifies->events);
+	return mark;
+}
+
+/*
+ * Drop the top-level pending notifications queued after mark. The query layer
+ * calls this when it retries a statement: the attempt it discards may have
+ * queued notifications that the retry queues again.
+ */
+void
+YbRollbackPendingNotifiesTo(int mark)
+{
+	NotificationList **notifies = &pendingNotifies;
+
+	while (*notifies != NULL && (*notifies)->nestingLevel > 1)
+		notifies = &(*notifies)->upper;
+	if (*notifies == NULL || list_length((*notifies)->events) <= mark)
+		return;
+
+	if (mark == 0)
+	{
+		*notifies = NULL;
+		return;
+	}
+
+	(*notifies)->events = list_truncate((*notifies)->events, mark);
+	if ((*notifies)->hashtab != NULL)
+	{
+		hash_destroy((*notifies)->hashtab);
+		(*notifies)->hashtab = NULL;
+	}
+}
+
+bool
+YbIsListening(void)
+{
+	return listenChannels != NIL;
 }
 
 static void
@@ -3511,7 +4445,7 @@ ybNotifsReplicationSlotName(void)
 
 	hex_encode(uuid, UUID_LEN, hex_uuid);
 	hex_uuid[2 * UUID_LEN] = '\0';
-	return psprintf("yb_notifications_%s", hex_uuid);
+	return psprintf("%s%s", YbNotificationsSlotPrefix, hex_uuid);
 }
 
 /*

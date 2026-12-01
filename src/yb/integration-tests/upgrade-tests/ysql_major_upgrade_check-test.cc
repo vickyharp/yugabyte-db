@@ -14,6 +14,11 @@
 #include <regex>
 
 #include "yb/integration-tests/upgrade-tests/ysql_major_upgrade_test_base.h"
+#include "yb/util/env.h"
+#include "yb/util/faststring.h"
+#include "yb/util/logging_test_util.h"
+#include "yb/util/path_util.h"
+#include "yb/util/subprocess.h"
 #include "yb/yql/pgwrapper/libpq_utils.h"
 
 namespace yb {
@@ -401,4 +406,799 @@ TEST_F(YsqlMajorUpgradeCheckTest, YbPrefixRoles) {
   // Verify that validation now succeeds
   ASSERT_OK(ValidateUpgradeCompatibility());
 }
+
+TEST_F(YsqlMajorUpgradeCheckTest, StaleFunctionAclGrantors) {
+  auto conn = ASSERT_RESULT(cluster_->ConnectToDB());
+
+  auto phase1_single_function = [this, &conn]() {
+    // Phase 1: single function with stale grantor after ALTER FUNCTION OWNER TO.
+    ASSERT_OK(conn.Execute("CREATE ROLE test_role1"));
+    ASSERT_OK(conn.Execute("CREATE ROLE test_role2"));
+    ASSERT_OK(conn.Execute("GRANT CREATE ON SCHEMA public TO test_role1"));
+
+    ASSERT_OK(conn.Execute("SET SESSION AUTHORIZATION test_role1"));
+    ASSERT_OK(conn.Execute(
+        "CREATE FUNCTION public.test_func1(text) RETURNS bool "
+        "AS 'SELECT true' LANGUAGE sql"));
+    ASSERT_OK(conn.Execute("GRANT EXECUTE ON FUNCTION public.test_func1(text) TO PUBLIC"));
+    ASSERT_OK(conn.Execute("GRANT EXECUTE ON FUNCTION public.test_func1(text) TO test_role2"));
+    ASSERT_OK(conn.Execute("RESET SESSION AUTHORIZATION"));
+    ASSERT_OK(conn.Execute("ALTER FUNCTION public.test_func1(text) OWNER TO test_role2"));
+
+    // Verify pg_upgrade suggests the full repair script for the function.
+    ASSERT_OK(ValidateUpgradeCompatibilityFailure(std::vector<std::string>{
+        // test_func1(text)
+        "ALTER FUNCTION \"public\".\"test_func1\"(text) OWNER TO \"test_role1\";",
+        "REVOKE ALL ON FUNCTION \"public\".\"test_func1\"(text) FROM PUBLIC;",
+        "REVOKE ALL ON FUNCTION \"public\".\"test_func1\"(text) FROM \"test_role1\";",
+        "REVOKE ALL ON FUNCTION \"public\".\"test_func1\"(text) FROM \"test_role2\";",
+        "ALTER FUNCTION \"public\".\"test_func1\"(text) OWNER TO \"test_role2\";",
+        "GRANT EXECUTE ON FUNCTION \"public\".\"test_func1\"(text) TO PUBLIC;",
+        "GRANT EXECUTE ON FUNCTION \"public\".\"test_func1\"(text) TO \"test_role1\";",
+        "GRANT EXECUTE ON FUNCTION \"public\".\"test_func1\"(text) TO \"test_role2\";",
+    }));
+
+    // Mitigate the function and confirm check passes.
+    ASSERT_OK(conn.Execute("ALTER FUNCTION public.test_func1(text) OWNER TO test_role1"));
+    ASSERT_OK(conn.Execute("REVOKE ALL ON FUNCTION public.test_func1(text) FROM PUBLIC"));
+    ASSERT_OK(conn.Execute("REVOKE ALL ON FUNCTION public.test_func1(text) FROM test_role1"));
+    ASSERT_OK(conn.Execute("REVOKE ALL ON FUNCTION public.test_func1(text) FROM test_role2"));
+    ASSERT_OK(conn.Execute("ALTER FUNCTION public.test_func1(text) OWNER TO test_role2"));
+    ASSERT_OK(conn.Execute("GRANT EXECUTE ON FUNCTION public.test_func1(text) TO PUBLIC"));
+    ASSERT_OK(conn.Execute("GRANT EXECUTE ON FUNCTION public.test_func1(text) TO test_role1"));
+    ASSERT_OK(conn.Execute("GRANT EXECUTE ON FUNCTION public.test_func1(text) TO test_role2"));
+    ASSERT_OK(ValidateUpgradeCompatibility());
+  };
+
+  auto phase2_overloaded_functions = [this, &conn]() {
+    // Phase 2: overloaded functions with stale grantor after ALTER FUNCTION OWNER TO.
+    ASSERT_OK(conn.Execute("CREATE ROLE test_role3"));
+    ASSERT_OK(conn.Execute("CREATE ROLE test_role4"));
+    ASSERT_OK(conn.Execute("GRANT CREATE ON SCHEMA public TO test_role3"));
+
+    ASSERT_OK(conn.Execute("SET SESSION AUTHORIZATION test_role3"));
+    ASSERT_OK(conn.Execute(
+        "CREATE FUNCTION public.test_func2(text) RETURNS bool "
+        "AS 'SELECT true' LANGUAGE sql"));
+    ASSERT_OK(conn.Execute(
+        "CREATE FUNCTION public.test_func2(int) RETURNS bool "
+        "AS 'SELECT true' LANGUAGE sql"));
+    ASSERT_OK(conn.Execute("GRANT EXECUTE ON FUNCTION public.test_func2(text) TO PUBLIC"));
+    ASSERT_OK(conn.Execute("GRANT EXECUTE ON FUNCTION public.test_func2(int) TO test_role4"));
+    ASSERT_OK(conn.Execute("RESET SESSION AUTHORIZATION"));
+    ASSERT_OK(conn.Execute("ALTER FUNCTION public.test_func2(text) OWNER TO test_role4"));
+    ASSERT_OK(conn.Execute("ALTER FUNCTION public.test_func2(int) OWNER TO test_role4"));
+
+    // Verify pg_upgrade suggests per-signature repair scripts for each overload.
+    ASSERT_OK(ValidateUpgradeCompatibilityFailure(std::vector<std::string>{
+        // test_func2(integer)
+        "ALTER FUNCTION \"public\".\"test_func2\"(integer) OWNER TO \"test_role3\";",
+        "REVOKE ALL ON FUNCTION \"public\".\"test_func2\"(integer) FROM PUBLIC;",
+        "REVOKE ALL ON FUNCTION \"public\".\"test_func2\"(integer) FROM \"test_role3\";",
+        "REVOKE ALL ON FUNCTION \"public\".\"test_func2\"(integer) FROM \"test_role4\";",
+        "ALTER FUNCTION \"public\".\"test_func2\"(integer) OWNER TO \"test_role4\";",
+        "GRANT EXECUTE ON FUNCTION \"public\".\"test_func2\"(integer) TO PUBLIC;",
+        "GRANT EXECUTE ON FUNCTION \"public\".\"test_func2\"(integer) TO \"test_role3\";",
+
+        // test_func2(text)
+        "ALTER FUNCTION \"public\".\"test_func2\"(text) OWNER TO \"test_role3\";",
+        "REVOKE ALL ON FUNCTION \"public\".\"test_func2\"(text) FROM PUBLIC;",
+        "REVOKE ALL ON FUNCTION \"public\".\"test_func2\"(text) FROM \"test_role3\";",
+        "ALTER FUNCTION \"public\".\"test_func2\"(text) OWNER TO \"test_role4\";",
+        "GRANT EXECUTE ON FUNCTION \"public\".\"test_func2\"(text) TO PUBLIC;",
+        "GRANT EXECUTE ON FUNCTION \"public\".\"test_func2\"(text) TO \"test_role3\";",
+    }));
+
+    // Mitigate both overloads and confirm check passes.
+    ASSERT_OK(conn.Execute("ALTER FUNCTION public.test_func2(integer) OWNER TO test_role3"));
+    ASSERT_OK(conn.Execute("REVOKE ALL ON FUNCTION public.test_func2(integer) FROM PUBLIC"));
+    ASSERT_OK(conn.Execute("REVOKE ALL ON FUNCTION public.test_func2(integer) FROM test_role3"));
+    ASSERT_OK(conn.Execute("REVOKE ALL ON FUNCTION public.test_func2(integer) FROM test_role4"));
+    ASSERT_OK(conn.Execute("ALTER FUNCTION public.test_func2(integer) OWNER TO test_role4"));
+    ASSERT_OK(conn.Execute("GRANT EXECUTE ON FUNCTION public.test_func2(integer) TO PUBLIC"));
+    ASSERT_OK(conn.Execute("GRANT EXECUTE ON FUNCTION public.test_func2(integer) TO test_role3"));
+
+    ASSERT_OK(conn.Execute("ALTER FUNCTION public.test_func2(text) OWNER TO test_role3"));
+    ASSERT_OK(conn.Execute("REVOKE ALL ON FUNCTION public.test_func2(text) FROM PUBLIC"));
+    ASSERT_OK(conn.Execute("REVOKE ALL ON FUNCTION public.test_func2(text) FROM test_role3"));
+    ASSERT_OK(conn.Execute("ALTER FUNCTION public.test_func2(text) OWNER TO test_role4"));
+    ASSERT_OK(conn.Execute("GRANT EXECUTE ON FUNCTION public.test_func2(text) TO PUBLIC"));
+    ASSERT_OK(conn.Execute("GRANT EXECUTE ON FUNCTION public.test_func2(text) TO test_role3"));
+    ASSERT_OK(ValidateUpgradeCompatibility());
+  };
+
+  auto phase3_custom_schema = [this, &conn]() {
+    // Phase 3: stale function in a custom schema.
+    ASSERT_OK(conn.Execute("CREATE SCHEMA test_schema"));
+    ASSERT_OK(conn.Execute("CREATE ROLE test_role5"));
+    ASSERT_OK(conn.Execute("CREATE ROLE test_role6"));
+    ASSERT_OK(conn.Execute("GRANT USAGE, CREATE ON SCHEMA test_schema TO test_role5"));
+
+    ASSERT_OK(conn.Execute("SET SESSION AUTHORIZATION test_role5"));
+    ASSERT_OK(conn.Execute(
+        "CREATE FUNCTION test_schema.test_func3(text) RETURNS bool "
+        "AS 'SELECT true' LANGUAGE sql"));
+    ASSERT_OK(conn.Execute("GRANT EXECUTE ON FUNCTION test_schema.test_func3(text) TO PUBLIC"));
+    ASSERT_OK(conn.Execute(
+        "GRANT EXECUTE ON FUNCTION test_schema.test_func3(text) TO test_role6"));
+    ASSERT_OK(conn.Execute("RESET SESSION AUTHORIZATION"));
+    ASSERT_OK(conn.Execute(
+        "ALTER FUNCTION test_schema.test_func3(text) OWNER TO test_role6"));
+
+    // Verify pg_upgrade suggests the full repair script with schema quoting.
+    ASSERT_OK(ValidateUpgradeCompatibilityFailure(std::vector<std::string>{
+        // test_func3(text) in test_schema
+        "ALTER FUNCTION \"test_schema\".\"test_func3\"(text) OWNER TO \"test_role5\";",
+        "REVOKE ALL ON FUNCTION \"test_schema\".\"test_func3\"(text) FROM PUBLIC;",
+        "REVOKE ALL ON FUNCTION \"test_schema\".\"test_func3\"(text) FROM \"test_role5\";",
+        "REVOKE ALL ON FUNCTION \"test_schema\".\"test_func3\"(text) FROM \"test_role6\";",
+        "ALTER FUNCTION \"test_schema\".\"test_func3\"(text) OWNER TO \"test_role6\";",
+        "GRANT EXECUTE ON FUNCTION \"test_schema\".\"test_func3\"(text) TO PUBLIC;",
+        "GRANT EXECUTE ON FUNCTION \"test_schema\".\"test_func3\"(text) TO \"test_role5\";",
+        "GRANT EXECUTE ON FUNCTION \"test_schema\".\"test_func3\"(text) TO \"test_role6\";",
+    }));
+
+    // Mitigate the function and confirm check passes.
+    ASSERT_OK(conn.Execute("ALTER FUNCTION test_schema.test_func3(text) OWNER TO test_role5"));
+    ASSERT_OK(conn.Execute("REVOKE ALL ON FUNCTION test_schema.test_func3(text) FROM PUBLIC"));
+    ASSERT_OK(conn.Execute("REVOKE ALL ON FUNCTION test_schema.test_func3(text) FROM test_role5"));
+    ASSERT_OK(conn.Execute("REVOKE ALL ON FUNCTION test_schema.test_func3(text) FROM test_role6"));
+    ASSERT_OK(conn.Execute("ALTER FUNCTION test_schema.test_func3(text) OWNER TO test_role6"));
+    ASSERT_OK(conn.Execute("GRANT EXECUTE ON FUNCTION test_schema.test_func3(text) TO PUBLIC"));
+    ASSERT_OK(conn.Execute("GRANT EXECUTE ON FUNCTION test_schema.test_func3(text) TO test_role5"));
+    ASSERT_OK(conn.Execute("GRANT EXECUTE ON FUNCTION test_schema.test_func3(text) TO test_role6"));
+    ASSERT_OK(ValidateUpgradeCompatibility());
+
+    ASSERT_OK(conn.Execute("DROP FUNCTION test_schema.test_func3(text)"));
+    ASSERT_OK(conn.Execute("REVOKE USAGE, CREATE ON SCHEMA test_schema FROM test_role5"));
+    ASSERT_OK(conn.Execute("DROP SCHEMA test_schema"));
+  };
+
+  auto phase4_multiple_databases = [this, &conn]() {
+    // Phase 4: stale functions in two databases sharing the same roles.
+    constexpr const char* kTestDb1 = "test_db1";
+    constexpr const char* kTestDb2 = "test_db2";
+
+    ASSERT_OK(conn.Execute("CREATE DATABASE test_db1"));
+    ASSERT_OK(conn.Execute("CREATE DATABASE test_db2"));
+    ASSERT_OK(conn.Execute("CREATE ROLE test_role7"));
+    ASSERT_OK(conn.Execute("CREATE ROLE test_role8"));
+
+    auto setup_stale_function = [](pgwrapper::PGConn& conn_db) {
+      ASSERT_OK(conn_db.Execute("GRANT CREATE ON SCHEMA public TO test_role7"));
+      ASSERT_OK(conn_db.Execute("SET SESSION AUTHORIZATION test_role7"));
+      ASSERT_OK(conn_db.Execute(
+          "CREATE FUNCTION public.test_func4(text) RETURNS bool "
+          "AS 'SELECT true' LANGUAGE sql"));
+      ASSERT_OK(conn_db.Execute("GRANT EXECUTE ON FUNCTION public.test_func4(text) TO PUBLIC"));
+      ASSERT_OK(conn_db.Execute("GRANT EXECUTE ON FUNCTION public.test_func4(text) TO test_role8"));
+      ASSERT_OK(conn_db.Execute("RESET SESSION AUTHORIZATION"));
+      ASSERT_OK(conn_db.Execute("ALTER FUNCTION public.test_func4(text) OWNER TO test_role8"));
+    };
+
+    auto conn_db1 = ASSERT_RESULT(cluster_->ConnectToDB(kTestDb1));
+    setup_stale_function(conn_db1);
+
+    auto conn_db2 = ASSERT_RESULT(cluster_->ConnectToDB(kTestDb2));
+    setup_stale_function(conn_db2);
+
+    // Verify pg_upgrade suggests the full repair script in each database.
+    ASSERT_OK(ValidateUpgradeCompatibilityFailure(std::vector<std::string>{
+        // test_db1
+        "In database: test_db1",
+        "ALTER FUNCTION \"public\".\"test_func4\"(text) OWNER TO \"test_role7\";",
+        "REVOKE ALL ON FUNCTION \"public\".\"test_func4\"(text) FROM PUBLIC;",
+        "REVOKE ALL ON FUNCTION \"public\".\"test_func4\"(text) FROM \"test_role7\";",
+        "REVOKE ALL ON FUNCTION \"public\".\"test_func4\"(text) FROM \"test_role8\";",
+        "ALTER FUNCTION \"public\".\"test_func4\"(text) OWNER TO \"test_role8\";",
+        "GRANT EXECUTE ON FUNCTION \"public\".\"test_func4\"(text) TO PUBLIC;",
+        "GRANT EXECUTE ON FUNCTION \"public\".\"test_func4\"(text) TO \"test_role7\";",
+        "GRANT EXECUTE ON FUNCTION \"public\".\"test_func4\"(text) TO \"test_role8\";",
+
+        // test_db2
+        "In database: test_db2",
+        "ALTER FUNCTION \"public\".\"test_func4\"(text) OWNER TO \"test_role7\";",
+        "REVOKE ALL ON FUNCTION \"public\".\"test_func4\"(text) FROM PUBLIC;",
+        "REVOKE ALL ON FUNCTION \"public\".\"test_func4\"(text) FROM \"test_role7\";",
+        "REVOKE ALL ON FUNCTION \"public\".\"test_func4\"(text) FROM \"test_role8\";",
+        "ALTER FUNCTION \"public\".\"test_func4\"(text) OWNER TO \"test_role8\";",
+        "GRANT EXECUTE ON FUNCTION \"public\".\"test_func4\"(text) TO PUBLIC;",
+        "GRANT EXECUTE ON FUNCTION \"public\".\"test_func4\"(text) TO \"test_role7\";",
+        "GRANT EXECUTE ON FUNCTION \"public\".\"test_func4\"(text) TO \"test_role8\";",
+    }));
+
+    auto mitigate_stale_function = [](pgwrapper::PGConn& conn_db) {
+      ASSERT_OK(conn_db.Execute("ALTER FUNCTION public.test_func4(text) OWNER TO test_role7"));
+      ASSERT_OK(conn_db.Execute("REVOKE ALL ON FUNCTION public.test_func4(text) FROM PUBLIC"));
+      ASSERT_OK(conn_db.Execute("REVOKE ALL ON FUNCTION public.test_func4(text) FROM test_role7"));
+      ASSERT_OK(conn_db.Execute("REVOKE ALL ON FUNCTION public.test_func4(text) FROM test_role8"));
+      ASSERT_OK(conn_db.Execute("ALTER FUNCTION public.test_func4(text) OWNER TO test_role8"));
+      ASSERT_OK(conn_db.Execute("GRANT EXECUTE ON FUNCTION public.test_func4(text) TO PUBLIC"));
+      ASSERT_OK(conn_db.Execute("GRANT EXECUTE ON FUNCTION public.test_func4(text) TO test_role7"));
+      ASSERT_OK(conn_db.Execute("GRANT EXECUTE ON FUNCTION public.test_func4(text) TO test_role8"));
+    };
+
+    mitigate_stale_function(conn_db1);
+    mitigate_stale_function(conn_db2);
+    ASSERT_OK(ValidateUpgradeCompatibility());
+
+    ASSERT_OK(conn_db1.Execute("DROP FUNCTION public.test_func4(text)"));
+    ASSERT_OK(conn_db2.Execute("DROP FUNCTION public.test_func4(text)"));
+  };
+
+  auto cleanup = [&conn]() {
+    ASSERT_OK(conn.Execute("DROP FUNCTION public.test_func1(text), "
+      "public.test_func2(text), public.test_func2(int)"));
+    ASSERT_OK(conn.Execute("DROP DATABASE test_db1"));
+    ASSERT_OK(conn.Execute("DROP DATABASE test_db2"));
+    ASSERT_OK(conn.Execute("REVOKE CREATE ON SCHEMA public FROM test_role1"));
+    ASSERT_OK(conn.Execute("REVOKE CREATE ON SCHEMA public FROM test_role3"));
+    ASSERT_OK(conn.Execute("DROP ROLE test_role1, test_role2, test_role3, test_role4"));
+    ASSERT_OK(conn.Execute("DROP ROLE test_role5, test_role6"));
+    ASSERT_OK(conn.Execute("DROP ROLE test_role7, test_role8"));
+  };
+
+  ASSERT_NO_FATALS(phase1_single_function());
+  ASSERT_NO_FATALS(phase2_overloaded_functions());
+  ASSERT_NO_FATALS(phase3_custom_schema());
+  ASSERT_NO_FATALS(phase4_multiple_databases());
+
+  // Cleanup functions, schema grants, roles, and the extra databases.
+  ASSERT_NO_FATALS(cleanup());
+}
+
+// The mitigation the check prints, verbatim.
+const std::string kFunctionMitigationSql =
+    "    WITH idents AS (\n"
+    "  SELECT p.oid AS oid,\n"
+    "         p.proname || '(' ||\n"
+    "         coalesce(string_agg(t.typname::text, ', ' ORDER BY a.ord), '') || ')' AS obj\n"
+    "  FROM pg_proc p\n  LEFT JOIN LATERAL unnest(p.proargtypes) WITH ORDINALITY AS a(typid, ord)"
+    " ON true\n  LEFT JOIN pg_type t ON t.oid = a.typid\n"
+    "  WHERE p.pronamespace = 'pg_catalog'::regnamespace\n"
+    "  GROUP BY p.oid, p.proname)\n"
+    "    UPDATE pg_proc SET proacl = (\n"
+    "      SELECT initprivs FROM pg_init_privs pip\n"
+    "      WHERE pip.objoid = pg_proc.oid\n"
+    "        AND pip.classoid = 'pg_proc'::regclass\n"
+    "        AND pip.objsubid = 0)\n"
+    "    WHERE pg_proc.oid IN (SELECT oid FROM idents WHERE obj = ANY('{\"abstime(timestamptz)\","
+    "\"abstime(timestamp)\","
+    "\"abstimeeq(abstime, abstime)\","
+    "\"abstimege(abstime, abstime)\","
+    "\"abstimegt(abstime, abstime)\","
+    "\"abstimein(cstring)\","
+    "\"abstimele(abstime, abstime)\","
+    "\"abstimelt(abstime, abstime)\","
+    "\"abstimene(abstime, abstime)\","
+    "\"abstimeout(abstime)\","
+    "\"abstimerecv(internal)\","
+    "\"abstimesend(abstime)\","
+    "\"btabstimecmp(abstime, abstime)\","
+    "\"btreltimecmp(reltime, reltime)\","
+    "\"bttintervalcmp(tinterval, tinterval)\","
+    "\"date(abstime)\",\"date_part(text, abstime)\","
+    "\"date_part(text, reltime)\","
+    "\"interval(reltime)\","
+    "\"intinterval(abstime, tinterval)\","
+    "\"isfinite(abstime)\","
+    "\"max(abstime)\",\"min(abstime)\","
+    "\"mktinterval(abstime, abstime)\","
+    "\"reltime(interval)\","
+    "\"reltimeeq(reltime, reltime)\","
+    "\"reltimege(reltime, reltime)\","
+    "\"reltimegt(reltime, reltime)\","
+    "\"reltimein(cstring)\","
+    "\"reltimele(reltime, reltime)\","
+    "\"reltimelt(reltime, reltime)\","
+    "\"reltimene(reltime, reltime)\","
+    "\"reltimeout(reltime)\","
+    "\"reltimerecv(internal)\","
+    "\"reltimesend(reltime)\","
+    "\"time(abstime)\",\"timemi(abstime, reltime)\","
+    "\"timenow()\",\"timepl(abstime, reltime)\","
+    "\"timestamp(abstime)\","
+    "\"timestamptz(abstime)\","
+    "\"tinterval(abstime, abstime)\","
+    "\"tintervalct(tinterval, tinterval)\","
+    "\"tintervalend(tinterval)\","
+    "\"tintervaleq(tinterval, tinterval)\","
+    "\"tintervalge(tinterval, tinterval)\","
+    "\"tintervalgt(tinterval, tinterval)\","
+    "\"tintervalin(cstring)\","
+    "\"tintervalle(tinterval, tinterval)\","
+    "\"tintervalleneq(tinterval, reltime)\","
+    "\"tintervallenge(tinterval, reltime)\","
+    "\"tintervallengt(tinterval, reltime)\","
+    "\"tintervallenle(tinterval, reltime)\","
+    "\"tintervallenlt(tinterval, reltime)\","
+    "\"tintervallenne(tinterval, reltime)\","
+    "\"tintervallt(tinterval, tinterval)\","
+    "\"tintervalne(tinterval, tinterval)\","
+    "\"tintervalout(tinterval)\","
+    "\"tintervalov(tinterval, tinterval)\","
+    "\"tintervalrecv(internal)\","
+    "\"tintervalrel(tinterval)\","
+    "\"tintervalsame(tinterval, tinterval)\","
+    "\"tintervalsend(tinterval)\","
+    "\"tintervalstart(tinterval)\","
+    "\"opaque_in(cstring)\","
+    "\"opaque_out(opaque)\","
+    "\"shell_out(opaque)\","
+    "\"smgreq(smgr, smgr)\","
+    "\"smgrin(cstring)\",\"smgrne(smgr, smgr)\","
+    "\"smgrout(smgr)\",\"interval_transform(internal)\","
+    "\"numeric_fac(int8)\","
+    "\"numeric_transform(internal)\","
+    "\"time_transform(internal)\","
+    "\"timestamp_izone_transform(internal)\","
+    "\"timestamp_transform(internal)\","
+    "\"timestamp_zone_transform(internal)\","
+    "\"varbit_transform(internal)\","
+    "\"varchar_transform(internal)\","
+    "\"array_append(anyarray, anyelement)\","
+    "\"array_cat(anyarray, anyarray)\","
+    "\"array_position(anyarray, anyelement)\","
+    "\"array_position(anyarray, anyelement, int4)\","
+    "\"array_positions(anyarray, anyelement)\","
+    "\"array_prepend(anyelement, anyarray)\","
+    "\"array_remove(anyarray, anyelement)\","
+    "\"array_replace(anyarray, anyelement, anyelement)\","
+    "\"lag(anyelement, int4, anyelement)\","
+    "\"lead(anyelement, int4, anyelement)\","
+    "\"width_bucket(anyelement, anyarray)\","
+    "\"pg_backup_start_time()\","
+    "\"pg_is_in_backup()\","
+    "\"pg_start_backup(text, bool, bool)\","
+    "\"pg_stop_backup()\","
+    "\"pg_stop_backup(bool, bool)\","
+    "\"close_lb(line, box)\","
+    "\"close_sl(lseg, line)\","
+    "\"dist_lb(line, box)\","
+    "\"path_center(path)\","
+    "\"point(path)\",\"get_bit(bytea, int4)\","
+    "\"pg_create_logical_replication_slot(name, name, bool, name)\","
+    "\"pg_create_logical_replication_slot(name, name, bool)\","
+    "\"pg_terminate_backend(int4)\","
+    "\"set_bit(bytea, int4, int4)\","
+    "\"yb_active_session_history()\","
+    "\"binary_upgrade_set_next_toast_pg_type_oid(oid)\","
+    "\"currtid(oid, tid)\","
+    "\"yb_index_check(oid)\"}'::text[]))\n"
+    "  AND NOT EXISTS (\n      SELECT 1 FROM pg_depend d\n"
+    "      WHERE d.classid = 'pg_proc'::regclass\n"
+    "        AND d.objid = pg_proc.oid\n"
+    "        AND d.objsubid = 0\n"
+    "        AND d.deptype = 'e')\n"
+    "  AND proacl IS DISTINCT FROM (\n"
+    "      SELECT initprivs FROM pg_init_privs pip\n"
+    "      WHERE pip.objoid = pg_proc.oid\n"
+    "        AND pip.classoid = 'pg_proc'::regclass\n"
+    "        AND pip.objsubid = 0)\n"
+    "    ;\n";
+
+const std::string kRelationMitigationSql =
+    "    UPDATE pg_class SET relacl = (\n"
+    "      SELECT initprivs FROM pg_init_privs pip\n"
+    "      WHERE pip.objoid = pg_class.oid\n"
+    "        AND pip.classoid = 'pg_class'::regclass\n"
+    "        AND pip.objsubid = 0)\n"
+    "    WHERE relnamespace = 'pg_catalog'::regnamespace\n"
+    "      AND relname = ANY('{\"pg_pltemplate\","
+    "\"pg_pltemplate_name_index\","
+    "\"yb_int_pg_stats_v11\"}'::text[])\n"
+    "  AND NOT EXISTS (\n      SELECT 1 FROM pg_depend d\n"
+    "      WHERE d.classid = 'pg_class'::regclass\n"
+    "        AND d.objid = pg_class.oid\n"
+    "        AND d.objsubid = 0\n"
+    "        AND d.deptype = 'e')\n"
+    "  AND relacl IS DISTINCT FROM (\n"
+    "      SELECT initprivs FROM pg_init_privs pip\n"
+    "      WHERE pip.objoid = pg_class.oid\n"
+    "        AND pip.classoid = 'pg_class'::regclass\n"
+    "        AND pip.objsubid = 0)\n"
+    "    ;\n";
+
+const std::string kTypeMitigationSql =
+    "    UPDATE pg_type SET typacl = (\n"
+    "      SELECT initprivs FROM pg_init_privs pip\n"
+    "      WHERE pip.objoid = pg_type.oid\n"
+    "        AND pip.classoid = 'pg_type'::regclass\n"
+    "        AND pip.objsubid = 0)\n"
+    "    WHERE typnamespace = 'pg_catalog'::regnamespace\n"
+    "      AND typname = ANY('{\"_abstime\","
+    "\"_reltime\",\"_tinterval\","
+    "\"abstime\",\"opaque\","
+    "\"pg_pltemplate\",\"reltime\","
+    "\"smgr\",\"tinterval\","
+    "\"yb_int_pg_stats_v11\"}'::text[])\n"
+    "  AND NOT EXISTS (\n      SELECT 1 FROM pg_depend d\n"
+    "      WHERE d.classid = 'pg_type'::regclass\n"
+    "        AND d.objid = pg_type.oid\n"
+    "        AND d.objsubid = 0\n"
+    "        AND d.deptype = 'e')\n"
+    "  AND typacl IS DISTINCT FROM (\n"
+    "      SELECT initprivs FROM pg_init_privs pip\n"
+    "      WHERE pip.objoid = pg_type.oid\n"
+    "        AND pip.classoid = 'pg_type'::regclass\n"
+    "        AND pip.objsubid = 0)\n"
+    "    ;\n";
+
+const std::string kColumnMitigationSql =
+    "    UPDATE pg_attribute a SET attacl = (\n"
+    "      SELECT initprivs FROM pg_init_privs pip\n"
+    "      WHERE pip.objoid = a.attrelid\n"
+    "        AND pip.classoid = 'pg_class'::regclass\n"
+    "        AND pip.objsubid = a.attnum)\n"
+    "    WHERE a.attrelid IN (\n"
+    "          SELECT c.oid FROM pg_class c\n"
+    "          WHERE c.relnamespace = 'pg_catalog'::regnamespace)\n"
+    "      AND a.attnum > 0 AND NOT a.attisdropped\n"
+    "      AND (SELECT c.relname FROM pg_class c WHERE c.oid = a.attrelid)\n"
+    "          || '.' || a.attname = ANY('{\"pg_attrdef.adsrc\","
+    "\"pg_class.relhasoids\","
+    "\"pg_constraint.consrc\","
+    "\"pg_database.datlastsysoid\","
+    "\"pg_pltemplate.tmplacl\","
+    "\"pg_pltemplate.tmpldbacreate\","
+    "\"pg_pltemplate.tmplhandler\","
+    "\"pg_pltemplate.tmplinline\","
+    "\"pg_pltemplate.tmpllibrary\","
+    "\"pg_pltemplate.tmplname\","
+    "\"pg_pltemplate.tmpltrusted\","
+    "\"pg_pltemplate.tmplvalidator\","
+    "\"pg_pltemplate_name_index.tmplname\","
+    "\"pg_proc.protransform\","
+    "\"pg_stat_activity.rss_mem_bytes\","
+    "\"pg_stat_ssl.clientdn\","
+    "\"pg_stat_ssl.compression\","
+    "\"pg_stat_wal_receiver.received_lsn\","
+    "\"pg_statistic_ext.stxdependencies\","
+    "\"pg_statistic_ext.stxndistinct\","
+    "\"yb_int_pg_stats_v11.attname\","
+    "\"yb_int_pg_stats_v11.avg_width\","
+    "\"yb_int_pg_stats_v11.correlation\","
+    "\"yb_int_pg_stats_v11.elem_count_histogram\","
+    "\"yb_int_pg_stats_v11.histogram_bounds\","
+    "\"yb_int_pg_stats_v11.inherited\","
+    "\"yb_int_pg_stats_v11.most_common_elem_freqs\","
+    "\"yb_int_pg_stats_v11.most_common_elems\","
+    "\"yb_int_pg_stats_v11.most_common_freqs\","
+    "\"yb_int_pg_stats_v11.most_common_vals\","
+    "\"yb_int_pg_stats_v11.n_distinct\","
+    "\"yb_int_pg_stats_v11.null_frac\","
+    "\"yb_int_pg_stats_v11.range_bounds_histogram\","
+    "\"yb_int_pg_stats_v11.range_empty_frac\","
+    "\"yb_int_pg_stats_v11.range_length_histogram\","
+    "\"yb_int_pg_stats_v11.schemaname\","
+    "\"yb_int_pg_stats_v11.tablename\"}'::text[])\n"
+    "  AND NOT EXISTS (\n      SELECT 1 FROM pg_depend d\n"
+    "      WHERE d.classid = 'pg_class'::regclass\n"
+    "        AND d.objid = a.attrelid\n"
+    "        AND d.objsubid = 0\n"
+    "        AND d.deptype = 'e')\n"
+    "  AND a.attacl IS DISTINCT FROM (\n"
+    "      SELECT initprivs FROM pg_init_privs pip\n"
+    "      WHERE pip.objoid = a.attrelid\n"
+    "        AND pip.classoid = 'pg_class'::regclass\n"
+    "        AND pip.objsubid = a.attnum)\n"
+    "    ;\n";
+
+// Reconnects because the write bypasses catalog cache invalidation.
+Status ResetAcls(
+    ExternalMiniCluster* cluster, pgwrapper::PGConn* conn, const std::string& sql,
+    const std::string& db_name = "yugabyte") {
+  RETURN_NOT_OK(conn->Execute("SET search_path = pg_catalog"));
+  RETURN_NOT_OK(conn->Execute("SET yb_non_ddl_txn_for_sys_tables_allowed TO on"));
+  RETURN_NOT_OK(conn->Execute(sql));
+  RETURN_NOT_OK(conn->Execute("RESET yb_non_ddl_txn_for_sys_tables_allowed"));
+  RETURN_NOT_OK(conn->Execute("RESET search_path"));
+  *conn = VERIFY_RESULT(cluster->ConnectToDB(db_name));
+  return Status::OK();
+}
+
+TEST_F(YsqlMajorUpgradeCheckTest, RemovedCatalogAclsFunctions) {
+  auto conn = ASSERT_RESULT(cluster_->ConnectToDB());
+  ASSERT_OK(conn.Execute("CREATE ROLE test_role1"));
+
+  const std::vector<std::string> expected_function_failure = {
+      "Your installation contains modified ACL entries on pg_catalog",
+      "In database: yugabyte",
+      // Removed outright.
+      "Function: pg_catalog.abstimein(cstring)",
+      "Function: pg_catalog.tintervalin(cstring)",
+      "Function: pg_catalog.numeric_fac(int8)",
+      "Function: pg_catalog.pg_is_in_backup()",
+      "Function: pg_catalog.close_lb(line, box)",
+      "Function: pg_catalog.currtid(oid, tid)",
+      // Name survives, arguments do not.
+      "Function: pg_catalog.array_append(anyarray, anyelement)",
+      "Function: pg_catalog.lag(anyelement, int4, anyelement)",
+      "Function: pg_catalog.pg_terminate_backend(int4)",
+      "Function: pg_catalog.get_bit(bytea, int4)",
+      // Removed overload of a name that keeps other overloads.
+      "Function: pg_catalog.date(abstime)",
+      // Input arguments changed on an identity that also carries OUT columns.
+      "Function: pg_catalog.pg_create_logical_replication_slot(",
+      "Function: pg_catalog.yb_active_session_history(",
+      "    UPDATE pg_proc SET proacl = (",
+  };
+
+  // Sub-test 1: GRANT EXECUTE on every pg_catalog function to a named role. Every function drifts,
+  // so a regression to proname matching would additionally report the surviving overloads below.
+  auto function_grant = [this, &conn, &expected_function_failure]() -> Status {
+    RETURN_NOT_OK(
+        conn.Execute("GRANT EXECUTE ON ALL FUNCTIONS IN SCHEMA pg_catalog TO test_role1"));
+
+    StringWaiterLogSink surviving_date("Function: pg_catalog.date(timestamptz)");
+    StringWaiterLogSink surviving_point("Function: pg_catalog.point(box)");
+
+    RETURN_NOT_OK(ValidateUpgradeCompatibilityFailure(expected_function_failure));
+
+    SCHECK(
+        !surviving_date.IsEventOccurred(), IllegalState,
+        "date(timestamp with time zone) survives PG15 and must not be reported");
+    SCHECK(
+        !surviving_point.IsEventOccurred(), IllegalState,
+        "point(box) survives PG15 and must not be reported");
+
+    RETURN_NOT_OK(ResetAcls(cluster_.get(), &conn, kFunctionMitigationSql));
+    return ValidateUpgradeCompatibility();
+  };
+
+  // Sub-test 2: the same drift from the other direction, over the same objects.
+  auto function_revoke = [this, &conn, &expected_function_failure]() -> Status {
+    RETURN_NOT_OK(conn.Execute("REVOKE ALL ON ALL FUNCTIONS IN SCHEMA pg_catalog FROM PUBLIC"));
+
+    RETURN_NOT_OK(ValidateUpgradeCompatibilityFailure(expected_function_failure));
+
+    RETURN_NOT_OK(ResetAcls(cluster_.get(), &conn, kFunctionMitigationSql));
+    return ValidateUpgradeCompatibility();
+  };
+
+  // Sub-test 3: a grant on one removed overload only.
+  auto single_overload_grant = [this, &conn]() -> Status {
+    RETURN_NOT_OK(conn.Execute(
+        "GRANT EXECUTE ON FUNCTION pg_catalog.array_append(anyarray, anyelement) TO test_role1"));
+
+    RETURN_NOT_OK(ValidateUpgradeCompatibilityFailure(
+        std::vector<std::string>{
+            "Function: pg_catalog.array_append(anyarray, anyelement)",
+            "    UPDATE pg_proc SET proacl = ("}));
+
+    // A function that survives unchanged must not trip the check at all.
+    RETURN_NOT_OK(ResetAcls(cluster_.get(), &conn, kFunctionMitigationSql));
+    RETURN_NOT_OK(conn.Execute("GRANT EXECUTE ON FUNCTION pg_catalog.abs(integer) TO test_role1"));
+    RETURN_NOT_OK(ValidateUpgradeCompatibility());
+
+    RETURN_NOT_OK(ResetAcls(cluster_.get(), &conn, kFunctionMitigationSql));
+    return ValidateUpgradeCompatibility();
+  };
+
+  // Sub-test 4: an empty ACL array is drift too, and no GRANT or REVOKE can produce one.
+  auto empty_acl = [this, &conn]() -> Status {
+    RETURN_NOT_OK(conn.Execute("SET yb_non_ddl_txn_for_sys_tables_allowed TO on"));
+    RETURN_NOT_OK(conn.Execute(
+        "UPDATE pg_proc SET proacl = '{}'::aclitem[] "
+        "WHERE proname = 'abstimein' AND pronamespace = 'pg_catalog'::regnamespace"));
+    RETURN_NOT_OK(conn.Execute("RESET yb_non_ddl_txn_for_sys_tables_allowed"));
+
+    RETURN_NOT_OK(ValidateUpgradeCompatibilityFailure(
+        std::vector<std::string>{
+            "Function: pg_catalog.abstimein(cstring)",
+            "    UPDATE pg_proc SET proacl = ("}));
+
+    RETURN_NOT_OK(ResetAcls(cluster_.get(), &conn, kFunctionMitigationSql));
+    return ValidateUpgradeCompatibility();
+  };
+
+  ASSERT_OK(function_grant());
+  ASSERT_OK(function_revoke());
+  ASSERT_OK(single_overload_grant());
+  ASSERT_OK(empty_acl());
+}
+
+TEST_F(YsqlMajorUpgradeCheckTest, RemovedCatalogAclsRelations) {
+  auto conn = ASSERT_RESULT(cluster_->ConnectToDB());
+  ASSERT_OK(conn.Execute("CREATE ROLE test_role1"));
+
+  const std::vector<std::string> expected_relation_failure = {
+      "Relation: pg_catalog.pg_pltemplate",
+      "Relation: pg_catalog.yb_int_pg_stats_v11",
+      "    UPDATE pg_class SET relacl = (",
+  };
+
+  // Sub-test 1: GRANT SELECT ON ALL TABLES is the shape the customer hit.
+  auto relation_grant = [this, &conn, &expected_relation_failure]() -> Status {
+    RETURN_NOT_OK(conn.Execute("GRANT SELECT ON ALL TABLES IN SCHEMA pg_catalog TO test_role1"));
+
+    RETURN_NOT_OK(ValidateUpgradeCompatibilityFailure(expected_relation_failure));
+
+    RETURN_NOT_OK(ResetAcls(cluster_.get(), &conn, kRelationMitigationSql));
+    return ValidateUpgradeCompatibility();
+  };
+
+  // Sub-test 2: the same drift from the other direction. ALL TABLES covers the view too.
+  auto relation_revoke = [this, &conn, &expected_relation_failure]() -> Status {
+    RETURN_NOT_OK(conn.Execute("REVOKE SELECT ON ALL TABLES IN SCHEMA pg_catalog FROM PUBLIC"));
+
+    RETURN_NOT_OK(ValidateUpgradeCompatibilityFailure(expected_relation_failure));
+
+    RETURN_NOT_OK(ResetAcls(cluster_.get(), &conn, kRelationMitigationSql));
+    return ValidateUpgradeCompatibility();
+  };
+
+  ASSERT_OK(relation_grant());
+  ASSERT_OK(relation_revoke());
+}
+
+TEST_F(YsqlMajorUpgradeCheckTest, RemovedCatalogAclsTypes) {
+  auto conn = ASSERT_RESULT(cluster_->ConnectToDB());
+  ASSERT_OK(conn.Execute("CREATE ROLE test_role1"));
+
+  const std::vector<std::string> expected_type_failure = {
+      "Type: pg_catalog.abstime",
+      "    UPDATE pg_type SET typacl = (",
+  };
+
+  // Sub-test 1: abstime went away in PG12.
+  auto type_grant = [this, &conn, &expected_type_failure]() -> Status {
+    RETURN_NOT_OK(conn.Execute("GRANT USAGE ON TYPE pg_catalog.abstime TO test_role1"));
+
+    RETURN_NOT_OK(ValidateUpgradeCompatibilityFailure(expected_type_failure));
+
+    RETURN_NOT_OK(ResetAcls(cluster_.get(), &conn, kTypeMitigationSql));
+    return ValidateUpgradeCompatibility();
+  };
+
+  // Sub-test 2: typacl is NULL out of initdb. REVOKE materializes it, which is drift too.
+  auto type_revoke = [this, &conn, &expected_type_failure]() -> Status {
+    RETURN_NOT_OK(conn.Execute("REVOKE USAGE ON TYPE pg_catalog.abstime FROM PUBLIC"));
+
+    RETURN_NOT_OK(ValidateUpgradeCompatibilityFailure(expected_type_failure));
+
+    RETURN_NOT_OK(ResetAcls(cluster_.get(), &conn, kTypeMitigationSql));
+    return ValidateUpgradeCompatibility();
+  };
+
+  ASSERT_OK(type_grant());
+  ASSERT_OK(type_revoke());
+}
+
+TEST_F(YsqlMajorUpgradeCheckTest, RemovedCatalogAclsColumns) {
+  auto conn = ASSERT_RESULT(cluster_->ConnectToDB());
+  ASSERT_OK(conn.Execute("CREATE ROLE test_role1"));
+
+  // One dropped catalog column, one dropped view column. A REVOKE would be a no-op.
+  ASSERT_OK(conn.Execute("GRANT SELECT (adsrc) ON pg_catalog.pg_attrdef TO test_role1"));
+  ASSERT_OK(conn.Execute("GRANT SELECT (clientdn) ON pg_catalog.pg_stat_ssl TO test_role1"));
+
+  ASSERT_OK(ValidateUpgradeCompatibilityFailure(
+      std::vector<std::string>{
+          "Column: pg_catalog.pg_attrdef.adsrc", "Column: pg_catalog.pg_stat_ssl.clientdn",
+          "    UPDATE pg_attribute a SET attacl = ("}));
+
+  ASSERT_OK(ResetAcls(cluster_.get(), &conn, kColumnMitigationSql));
+  ASSERT_OK(ValidateUpgradeCompatibility());
+}
+
+TEST_F(YsqlMajorUpgradeCheckTest, RemovedCatalogAclsMultipleDatabases) {
+  auto conn_yugabyte = ASSERT_RESULT(cluster_->ConnectToDB("yugabyte"));
+  auto conn_postgres = ASSERT_RESULT(cluster_->ConnectToDB("postgres"));
+  ASSERT_OK(conn_yugabyte.Execute("CREATE ROLE test_role1"));
+
+  // One class broken in each of two databases.
+  ASSERT_OK(
+      conn_yugabyte.Execute("GRANT EXECUTE ON ALL FUNCTIONS IN SCHEMA pg_catalog TO test_role1"));
+  ASSERT_OK(conn_postgres.Execute("GRANT USAGE ON TYPE pg_catalog.abstime TO test_role1"));
+
+  ASSERT_OK(ValidateUpgradeCompatibilityFailure(
+      std::vector<std::string>{
+          "In database: yugabyte", "In database: postgres",
+          "Function: pg_catalog.abstimein(cstring)", "    UPDATE pg_proc SET proacl = (",
+          "Type: pg_catalog.abstime", "    UPDATE pg_type SET typacl = ("}));
+
+  ASSERT_OK(ResetAcls(cluster_.get(), &conn_yugabyte, kFunctionMitigationSql));
+  ASSERT_OK(ResetAcls(cluster_.get(), &conn_postgres, kTypeMitigationSql, "postgres"));
+  ASSERT_OK(ValidateUpgradeCompatibility());
+}
+
+TEST_F(YsqlMajorUpgradeCheckTest, CollectSchemaDump) {
+  const auto pg_data_dir =
+      JoinPathSegments(cluster_->tablet_server(0)->GetDataDirs().front(), "../../pg_data");
+  const auto output_root = JoinPathSegments(pg_data_dir, "pg_upgrade_output.d");
+  const auto dump_dir = JoinPathSegments(output_root, "schema_dump");
+  const std::vector<std::string> dump_args = {"--yb-collect-schema-dump"};
+
+  // pg_upgrade --check connects to tserver 0, so run the setup DDL through the same node.
+  auto conn = ASSERT_RESULT(cluster_->ConnectToDB("yugabyte", /*tserver_index=*/0));
+  ASSERT_OK(conn.Execute("CREATE TABLE schema_dump_test (id int PRIMARY KEY, val text)"));
+  ASSERT_OK(conn.Execute("CREATE ROLE schema_dump_role"));
+
+  // The dump outlives a run, so clear it first or a stale one satisfies the assertions.
+  auto reset = [&]() -> Status {
+    if (Env::Default()->FileExists(output_root)) {
+      RETURN_NOT_OK(Env::Default()->DeleteRecursively(output_root));
+    }
+    return Status::OK();
+  };
+
+  auto dump_contains = [](const std::string& path, const std::string& substr) -> Status {
+    faststring contents;
+    RETURN_NOT_OK(ReadFileToString(Env::Default(), path, &contents));
+    SCHECK_FORMAT(
+        contents.ToString().find(substr) != std::string::npos, NotFound,
+        "$0 does not contain '$1'", path, substr);
+    return Status::OK();
+  };
+
+  auto check_dump = [&]() -> Status {
+    RETURN_NOT_OK(
+        dump_contains(JoinPathSegments(dump_dir, "globals_dump.sql"), "schema_dump_role"));
+
+    const auto databases_file = JoinPathSegments(dump_dir, "all_databases_dump.sql");
+    RETURN_NOT_OK(dump_contains(databases_file, "schema_dump_test"));
+    // The dump only predicts pg_upgrade's restore if it pins OIDs the same way.
+    return dump_contains(databases_file, "binary_upgrade_set_next_heap_pg_class_oid");
+  };
+
+  auto collected_when_checks_pass = [&]() -> Status {
+    RETURN_NOT_OK(reset());
+    RETURN_NOT_OK(ValidateUpgradeCompatibilityWithArgs(dump_args));
+    RETURN_NOT_OK(check_dump());
+
+    // Collecting a dump must not change how the per-run log directories are retained.
+    auto entries = VERIFY_RESULT(Env::Default()->GetChildren(output_root, ExcludeDots::kTrue));
+    SCHECK_EQ(
+        entries.size(), 1, IllegalState, "Expected the passing check to leave only the dump");
+    return Status::OK();
+  };
+
+  // The dump is collected even when a check fails, which is when it is most wanted.
+  auto collected_when_a_check_fails = [&]() -> Status {
+    RETURN_NOT_OK(reset());
+    // A reg* column fails check_for_reg_data_type_usage, which defers to the check verdict.
+    RETURN_NOT_OK(conn.Execute("CREATE TABLE reg_check (a int, b regproc)"));
+
+    auto status = ValidateUpgradeCompatibilityWithArgs(dump_args);
+    SCHECK(!status.ok(), IllegalState, "Expected pg_upgrade --check to fail");
+    RETURN_NOT_OK(check_dump());
+
+    return conn.Execute("DROP TABLE reg_check");
+  };
+
+  // Nothing is dumped without the flag.
+  auto not_collected_without_the_flag = [&]() -> Status {
+    RETURN_NOT_OK(reset());
+    RETURN_NOT_OK(ValidateUpgradeCompatibility());
+    SCHECK(
+        !Env::Default()->FileExists(dump_dir), IllegalState,
+        "Expected no schema dump without --yb-collect-schema-dump");
+    return Status::OK();
+  };
+
+  // Outside --check the flag is rejected rather than quietly ignored.
+  auto rejected_without_check = [&]() -> Status {
+    const auto tserver = cluster_->tablet_server(0);
+    const std::vector<std::string> args = {
+        GetPgToolPath("pg_upgrade"),
+        "--old-datadir", pg_data_dir,
+        "--old-host", tserver->bind_host(),
+        "--old-port", AsString(tserver->pgsql_rpc_port()),
+        "--username", "yugabyte",
+        "--yb-collect-schema-dump"};
+
+    StringWaiterLogSink log_waiter("--yb-collect-schema-dump can only be used with --check");
+    auto status = Subprocess::Call(args, /*log_stdout_and_stderr=*/true);
+    SCHECK(!status.ok(), IllegalState, "Expected pg_upgrade to reject the flag");
+    SCHECK(log_waiter.IsEventOccurred(), IllegalState, "Expected the --check requirement error");
+    return Status::OK();
+  };
+
+  ASSERT_OK(collected_when_checks_pass());
+  ASSERT_OK(collected_when_a_check_fails());
+  ASSERT_OK(not_collected_without_the_flag());
+  ASSERT_OK(rejected_without_check());
+}
+
 }  // namespace yb

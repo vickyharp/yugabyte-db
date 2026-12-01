@@ -114,19 +114,40 @@ Because all existing passwords must be changed, you can manage the migration of 
 
 If you follow this approach, you can enhance security, track and migrate passwords, and then remove the much weaker MD5 rules after all passwords have been updated.
 
+To check which passwords remain to be migrated, run the following query as a superuser (for example, the `yugabyte` user; only superusers can read from `pg_authid`):
+
+```sql
+SELECT
+  rolname,
+  CASE
+    WHEN rolpassword LIKE 'SCRAM-SHA-256%' THEN 'scram'
+    WHEN rolpassword LIKE 'md5%' THEN 'md5'
+    ELSE 'none/other'
+  END AS password_type,
+  rolvaliduntil
+FROM pg_authid
+WHERE rolcanlogin
+ORDER BY password_type, rolname;
+```
+
+For any role where `password_type` is `md5`, use [ALTER ROLE](../../../api/ysql/the-sql-language/statements/dcl_alter_role/) or the ysqlsh [\password](../../../api/ysqlsh-meta-commands/#password-username) meta-command to set a new password. The password is re-encrypted using SCRAM-SHA-256.
+
 ## Resetting user password
 
 In PostgreSQL, if the administrator password is lost or changed to an unknown value, you can change the `pg_hba.conf` file to allow administrator access without a password. This is a static file that is used to control client authentication. To reset the password for the `postgres` user, you change the parameters in the configuration file, restart the database, and then log in as `postgres` without a password, and reset the password.
 
-The same is also true for YugabyteDB, although the implementation is slightly different. YugabyteDB has a `ysql_hba.conf` file similar to PostgreSQL. However, unlike PostgreSQL, the contents of the file are dynamically generated using the [--ysql_hba_conf_csv](../../../reference/configuration/yb-tserver/#ysql-hba-conf-csv) flag at yb-tserver startup.
+The same is also true for YugabyteDB, although the implementation is slightly different. YugabyteDB has a `ysql_hba.conf` file similar to PostgreSQL. The file is generated from the [--ysql_hba_conf_csv](../../../reference/configuration/yb-tserver/#ysql-hba-conf-csv) flag. You can update the flag while the cluster is running, and the change takes effect without restarting YB-TServer.
 
-To change the `ysql_hba.conf` file to allow administrator access without a password, you restart the yb-tserver with the following `--ysql_hba_conf_csv` configuration flag:
+To allow the `yugabyte` user to connect without a password, use [yb-ts-cli set_flag](../../../admin/yb-ts-cli/#set-flag) to set the following value on every YB-TServer while it is running:
 
 ```sh
---ysql_hba_conf_csv=host all yugabyte 0.0.0.0/0 trust,host all all 0.0.0.0/0 md5,host all yugabyte ::0/0 trust,host all all ::0/0 md5
+./bin/yb-ts-cli --server_address=<tserver-host>:9100 set_flag ysql_hba_conf_csv \
+  "host all yugabyte 0.0.0.0/0 trust,host all all 0.0.0.0/0 md5,host all yugabyte ::0/0 trust,host all all ::0/0 md5"
 ```
 
-After restarting the yb-tserver, password authentication is enforced for all users except the `yugabyte` user. Now you can connect without a password:
+Do not save this value in the YB-TServer configuration file or in YugabyteDB Anywhere. This rule is temporary, and a runtime-only change is reverted automatically when the server restarts.
+
+Password authentication is then enforced for all users except the `yugabyte` user. Connect without a password:
 
 ```sh
 $ ./bin/ysqlsh
@@ -138,4 +159,4 @@ And update the password of the user to new desired password:
 ALTER ROLE yugabyte WITH PASSWORD 'new-password';
 ```
 
-Roll back the configuration and restart the yb-tserver to enable password authentication for the `yugabyte` user again.
+Use `yb-ts-cli set_flag` to return `ysql_hba_conf_csv` to its previous value on every YB-TServer. Because the configuration file was not changed, you don't need to save anything. Password authentication then applies to the `yugabyte` user again, without a restart.

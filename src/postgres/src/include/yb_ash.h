@@ -73,7 +73,7 @@ extern bool YbAshShouldIgnoreWaitEvent(uint32 wait_event_info);
 extern void YbAshMaybeIncludeSample(PGPROC *proc, int num_procs,
 									TimestampTz sample_time,
 									int *samples_considered);
-extern void YbAshStoreSample(PGPROC *proc, int num_procs,
+extern void YbAshStoreSample(PGPROC *proc, const YbcWaitEventInfo *info,
 							 TimestampTz sample_time,
 							 int index);
 extern void YbAshFillSampleWeight(int samples_considered);
@@ -84,6 +84,13 @@ extern bool yb_ash_circular_buffer_size_check_hook(int *newval,
 
 extern void YbAshSetMetadata(void);
 extern void YbAshUnsetMetadata(void);
+
+/*
+ * Per extended-protocol message helpers wrapping Parse/Bind/Execute
+ * so a previous statement's query_id does not leak into the next message
+ */
+extern void YbAshSetQueryPlanPairForMessage(uint64 query_id);
+extern void YbAshResetQueryPlanPairForMessage(uint64 query_id);
 
 extern void YbAshSetOneTimeMetadata(void);
 extern void YbAshSetMetadataForBgworkers(void);

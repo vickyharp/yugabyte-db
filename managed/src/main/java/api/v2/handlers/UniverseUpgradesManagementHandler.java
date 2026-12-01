@@ -19,6 +19,8 @@ import api.v2.mappers.UniverseSoftwareUpgradeStartMapper;
 import api.v2.mappers.UniverseSystemdUpgradeMapper;
 import api.v2.mappers.UniverseThirdPartySoftwareUpgradeMapper;
 import api.v2.mappers.UniverseTlsToggleParamsMapper;
+import api.v2.mappers.UniverseUpdateProxyConfigParamsMapper;
+import api.v2.mappers.UniverseVMImageUpgradeMapper;
 import api.v2.models.ConfigureMetricsExportSpec;
 import api.v2.models.ExportTelemetryConfigSpec;
 import api.v2.models.UniverseCertRotateSpec;
@@ -37,15 +39,17 @@ import api.v2.models.UniverseSoftwareUpgradePrecheckResp;
 import api.v2.models.UniverseSoftwareUpgradeStart;
 import api.v2.models.UniverseSystemdEnableStart;
 import api.v2.models.UniverseThirdPartySoftwareUpgradeStart;
+import api.v2.models.UniverseUpdateProxyConfig;
+import api.v2.models.UniverseVMImageUpgradeSpec;
 import api.v2.models.YBATask;
 import api.v2.utils.ApiControllerUtils;
 import com.fasterxml.jackson.core.JsonProcessingException;
 import com.google.inject.Inject;
 import com.google.inject.Singleton;
-import com.yugabyte.yw.commissioner.Commissioner;
 import com.yugabyte.yw.common.PlatformServiceException;
-import com.yugabyte.yw.common.SoftwareUpgradeHelper;
 import com.yugabyte.yw.common.Util;
+import com.yugabyte.yw.common.audit.AuditService;
+import com.yugabyte.yw.common.audit.otel.OtelCollectorUtil;
 import com.yugabyte.yw.common.config.GlobalConfKeys;
 import com.yugabyte.yw.common.config.RuntimeConfGetter;
 import com.yugabyte.yw.common.export.ExportTelemetryConfigMapper;
@@ -57,6 +61,7 @@ import com.yugabyte.yw.forms.FinalizeUpgradeParams;
 import com.yugabyte.yw.forms.GFlagsUpgradeParams;
 import com.yugabyte.yw.forms.KubernetesOverridesUpgradeParams;
 import com.yugabyte.yw.forms.MetricsExportConfigParams;
+import com.yugabyte.yw.forms.ProxyConfigUpdateParams;
 import com.yugabyte.yw.forms.QueryLogConfigParams;
 import com.yugabyte.yw.forms.ResizeNodeParams;
 import com.yugabyte.yw.forms.RestartTaskParams;
@@ -66,8 +71,8 @@ import com.yugabyte.yw.forms.SystemdUpgradeParams;
 import com.yugabyte.yw.forms.ThirdpartySoftwareUpgradeParams;
 import com.yugabyte.yw.forms.TlsToggleParams;
 import com.yugabyte.yw.forms.UniverseDefinitionTaskParams;
-import com.yugabyte.yw.forms.UniverseDefinitionTaskParams.UserIntent;
 import com.yugabyte.yw.forms.UpgradeTaskParams;
+import com.yugabyte.yw.forms.VMImageUpgradeParams;
 import com.yugabyte.yw.models.Customer;
 import com.yugabyte.yw.models.Release;
 import com.yugabyte.yw.models.TelemetryProvider;
@@ -85,27 +90,36 @@ import java.util.Set;
 import java.util.UUID;
 import java.util.stream.Collectors;
 import lombok.extern.slf4j.Slf4j;
-import org.apache.commons.collections4.CollectionUtils;
 import play.mvc.Http.Request;
 
 @Singleton
 @Slf4j
 public class UniverseUpgradesManagementHandler extends ApiControllerUtils {
-  @Inject public UpgradeUniverseHandler v1Handler;
-  @Inject public Commissioner commissioner;
-  @Inject private RuntimeConfGetter confGetter;
-  @Inject private TelemetryProviderService telemetryProviderService;
-  @Inject private SoftwareUpgradeHelper softwareUpgradeHelper;
+  private final UpgradeUniverseHandler v1Handler;
+  private final RuntimeConfGetter confGetter;
+  private final TelemetryProviderService telemetryProviderService;
+
+  @Inject
+  public UniverseUpgradesManagementHandler(
+      AuditService auditService,
+      UpgradeUniverseHandler v1Handler,
+      RuntimeConfGetter confGetter,
+      TelemetryProviderService telemetryProviderService) {
+    super(auditService);
+    this.v1Handler = v1Handler;
+    this.confGetter = confGetter;
+    this.telemetryProviderService = telemetryProviderService;
+  }
 
   public YBATask editGFlags(
       Request request, UUID cUUID, UUID uniUUID, UniverseEditGFlags editGFlags)
       throws JsonProcessingException {
-    log.info("Starting v2 edit GFlags with {}", editGFlags);
+    log.info("Starting v2 edit GFlags with {}", prettyPrint(editGFlags));
 
     // get universe from db
-    Customer customer = Customer.getOrBadRequest(cUUID);
+    Customer customer = Customer.getOrNotFound(cUUID);
     Universe universe = Universe.getOrBadRequest(uniUUID, customer);
-    GFlagsUpgradeParams v1Params = null;
+    GFlagsUpgradeParams v1Params;
     if (Util.isKubernetesBasedUniverse(universe)) {
       v1Params =
           UniverseDefinitionTaskParamsMapper.INSTANCE.toKubernetesGFlagsUpgradeParams(
@@ -129,7 +143,7 @@ public class UniverseUpgradesManagementHandler extends ApiControllerUtils {
   public YBATask startSoftwareUpgrade(
       Request request, UUID cUUID, UUID uniUUID, UniverseSoftwareUpgradeStart upgradeStart)
       throws JsonProcessingException {
-    Customer customer = Customer.getOrBadRequest(cUUID);
+    Customer customer = Customer.getOrNotFound(cUUID);
     Universe universe = Universe.getOrBadRequest(uniUUID, customer);
 
     SoftwareUpgradeParams v1Params =
@@ -139,7 +153,7 @@ public class UniverseUpgradesManagementHandler extends ApiControllerUtils {
     UniverseSoftwareUpgradeStartMapper.INSTANCE.copyToV1SoftwareUpgradeParams(
         upgradeStart, v1Params);
 
-    UUID taskUuid = null;
+    UUID taskUuid;
     if (upgradeStart.getAllowRollback()) {
       taskUuid = v1Handler.upgradeDBVersion(v1Params, customer, universe);
     } else {
@@ -155,7 +169,7 @@ public class UniverseUpgradesManagementHandler extends ApiControllerUtils {
   public YBATask finalizeSoftwareUpgrade(
       Request request, UUID cUUID, UUID uniUUID, UniverseSoftwareUpgradeFinalize upgradeStart)
       throws JsonProcessingException {
-    Customer customer = Customer.getOrBadRequest(cUUID);
+    Customer customer = Customer.getOrNotFound(cUUID);
     Universe universe = Universe.getOrBadRequest(uniUUID, customer);
 
     FinalizeUpgradeParams v1Params =
@@ -173,14 +187,12 @@ public class UniverseUpgradesManagementHandler extends ApiControllerUtils {
 
   public UniverseSoftwareUpgradeFinalizeInfo getSoftwareUpgradeFinalizeInfo(
       UUID cUUID, UUID uniUUID) {
-    Customer customer = Customer.getOrBadRequest(cUUID);
+    Customer customer = Customer.getOrNotFound(cUUID);
     Universe.getOrBadRequest(uniUUID, customer);
 
     FinalizeUpgradeInfoResponse v1Resp = v1Handler.finalizeUpgradeInfo(cUUID, uniUUID);
-    UniverseSoftwareUpgradeFinalizeInfo info =
-        UniverseSoftwareFinalizeRespMapper.INSTANCE.toV2UniverseSoftwareFinalizeInfo(v1Resp);
 
-    return info;
+    return UniverseSoftwareFinalizeRespMapper.INSTANCE.toV2UniverseSoftwareFinalizeInfo(v1Resp);
   }
 
   public YBATask startThirdPartySoftwareUpgrade(
@@ -189,7 +201,7 @@ public class UniverseUpgradesManagementHandler extends ApiControllerUtils {
       UUID uniUUID,
       UniverseThirdPartySoftwareUpgradeStart upgradeStart)
       throws JsonProcessingException {
-    Customer customer = Customer.getOrBadRequest(cUUID);
+    Customer customer = Customer.getOrNotFound(cUUID);
     Universe universe = Universe.getOrBadRequest(uniUUID, customer);
 
     ThirdpartySoftwareUpgradeParams v1Params =
@@ -209,7 +221,7 @@ public class UniverseUpgradesManagementHandler extends ApiControllerUtils {
 
   public YBATask rollbackSoftwareUpgrade(
       Request request, UUID cUUID, UUID uniUUID, UniverseRollbackUpgradeReq req) throws Exception {
-    Customer customer = Customer.getOrBadRequest(cUUID);
+    Customer customer = Customer.getOrNotFound(cUUID);
     Universe universe = Universe.getOrBadRequest(uniUUID, customer);
 
     RollbackUpgradeParams v1Params =
@@ -226,11 +238,10 @@ public class UniverseUpgradesManagementHandler extends ApiControllerUtils {
 
   public YBATask resumeCanarySoftwareUpgrade(
       UUID cUUID, UUID uniUUID, UniverseResumeCanaryUpgrade req) {
-    Customer customer = Customer.getOrBadRequest(cUUID);
+    Customer customer = Customer.getOrNotFound(cUUID);
     Universe universe = Universe.getOrBadRequest(uniUUID, customer);
     UUID taskUuid = v1Handler.resumeCanarySoftwareUpgrade(cUUID, uniUUID, req.getTaskUuid());
-    YBATask ybaTask = new YBATask().taskUuid(taskUuid).resourceUuid(universe.getUniverseUUID());
-    return ybaTask;
+    return new YBATask().taskUuid(taskUuid).resourceUuid(universe.getUniverseUUID());
   }
 
   public UniverseSoftwareUpgradePrecheckResp precheckSoftwareUpgrade(
@@ -248,9 +259,9 @@ public class UniverseUpgradesManagementHandler extends ApiControllerUtils {
   public YBATask restartUniverse(
       Request request, UUID cUUID, UUID uniUUID, UniverseRestart uniRestart)
       throws JsonProcessingException {
-    Customer customer = Customer.getOrBadRequest(cUUID);
+    Customer customer = Customer.getOrNotFound(cUUID);
     Universe universe = Universe.getOrBadRequest(uniUUID, customer);
-    UUID taskUuid = null;
+    UUID taskUuid;
     if (uniRestart == null) {
       uniRestart = new UniverseRestart();
     }
@@ -283,7 +294,7 @@ public class UniverseUpgradesManagementHandler extends ApiControllerUtils {
   public YBATask systemdEnable(
       Request request, UUID cUUID, UUID uniUUID, UniverseSystemdEnableStart systemd)
       throws JsonProcessingException {
-    Customer customer = Customer.getOrBadRequest(cUUID);
+    Customer customer = Customer.getOrNotFound(cUUID);
     Universe universe = Universe.getOrBadRequest(uniUUID, customer);
 
     if (universe.getUniverseDetails().getPrimaryCluster().userIntent.useSystemd) {
@@ -305,7 +316,7 @@ public class UniverseUpgradesManagementHandler extends ApiControllerUtils {
       Request request, UUID cUUID, UUID uniUUID, UniverseEditEncryptionInTransit spec)
       throws JsonProcessingException {
 
-    Customer customer = Customer.getOrBadRequest(cUUID);
+    Customer customer = Customer.getOrNotFound(cUUID);
     Universe universe = Universe.getOrBadRequest(uniUUID, customer);
 
     TlsToggleParams v1Params =
@@ -322,7 +333,7 @@ public class UniverseUpgradesManagementHandler extends ApiControllerUtils {
   public YBATask certRotate(Request request, UUID cUUID, UUID uniUUID, UniverseCertRotateSpec spec)
       throws JsonProcessingException {
 
-    Customer customer = Customer.getOrBadRequest(cUUID);
+    Customer customer = Customer.getOrNotFound(cUUID);
     Universe universe = Universe.getOrBadRequest(uniUUID, customer);
 
     CertsRotateParams v1Params =
@@ -339,7 +350,7 @@ public class UniverseUpgradesManagementHandler extends ApiControllerUtils {
   public YBATask editKubernetesOverrides(
       Request request, UUID cUUID, UUID uniUUID, UniverseEditKubernetesOverrides spec)
       throws JsonProcessingException {
-    Customer customer = Customer.getOrBadRequest(cUUID);
+    Customer customer = Customer.getOrNotFound(cUUID);
     Universe universe = Universe.getOrBadRequest(uniUUID, customer);
 
     KubernetesOverridesUpgradeParams v1Params =
@@ -357,7 +368,7 @@ public class UniverseUpgradesManagementHandler extends ApiControllerUtils {
 
   public YBATask configureQueryLogging(
       Request request, UUID cUUID, UUID uniUUID, UniverseQueryLogsExport req) throws Exception {
-    Customer customer = Customer.getOrBadRequest(cUUID);
+    Customer customer = Customer.getOrNotFound(cUUID);
     Universe universe = Universe.getOrBadRequest(uniUUID, customer);
     log.info("Configure query log for universe with v2 spec: {}", prettyPrint(req));
 
@@ -376,11 +387,15 @@ public class UniverseUpgradesManagementHandler extends ApiControllerUtils {
   public YBATask configureMetricsExport(
       Request request, UUID cUUID, UUID uniUUID, ConfigureMetricsExportSpec req) throws Exception {
     telemetryProviderService.throwExceptionIfMetricsExportRuntimeFlagDisabled();
-    Customer customer = Customer.getOrBadRequest(cUUID);
+    Customer customer = Customer.getOrNotFound(cUUID);
     Universe universe = Universe.getOrBadRequest(uniUUID, customer);
     UniverseDefinitionTaskParams universeDetails = universe.getUniverseDetails();
-    UserIntent userIntent = universeDetails.getPrimaryCluster().userIntent;
     log.info("Configure metrics export for universe with v2 spec: {}", prettyPrint(req));
+
+    // Current telemetry config from the export_telemetry_config table (source of truth), falling
+    // back to the synced userIntent copies. Used both to detect a no-op and to preserve the audit,
+    // query and master-log configs that this metrics-only request must not clobber.
+    TelemetryConfig currentTelemetryConfig = OtelCollectorUtil.getCurrentTelemetryConfig(universe);
 
     MetricsExportConfigParams v1Params =
         UniverseDefinitionTaskParamsMapper.INSTANCE.toMetricsExportConfigParams(
@@ -391,7 +406,9 @@ public class UniverseUpgradesManagementHandler extends ApiControllerUtils {
 
     // Verify if the metrics export payload is same as existing metrics export config.
     if (v1Params.getMetricsExportConfig() != null
-        && v1Params.getMetricsExportConfig().equals(userIntent.metricsExportConfig)) {
+        && v1Params
+            .getMetricsExportConfig()
+            .equals(currentTelemetryConfig.getMetricsExportConfig())) {
       String errorMessage =
           String.format(
               "Metrics export config is same as existing config on universe '%s'.",
@@ -400,28 +417,7 @@ public class UniverseUpgradesManagementHandler extends ApiControllerUtils {
       throw new PlatformServiceException(BAD_REQUEST, errorMessage);
     }
 
-    // Block k8s universes from configuring metrics export for now.
-    if (Util.isKubernetesBasedUniverse(universe)) {
-      String errorMessage = "Metrics export is not supported for kubernetes based universes.";
-      log.error(errorMessage);
-      throw new PlatformServiceException(BAD_REQUEST, errorMessage);
-    }
-
-    // Verify if exporter config is set to export active.
-    if (v1Params.getMetricsExportConfig().isExportActive()) {
-      // If exporter config is set to export active, verify if any exporter is configured.
-      if (CollectionUtils.isEmpty(
-          v1Params.getMetricsExportConfig().getUniverseMetricsExporterConfig())) {
-        String errorMessage =
-            String.format(
-                "Metrics export config is set to export active, but no exporter configured on"
-                    + " universe '%s'.",
-                universe.getUniverseUUID());
-        log.error(errorMessage);
-        throw new PlatformServiceException(BAD_REQUEST, errorMessage);
-      }
-
-      // If exporter config is set to export active, verify if given exporter uuid(s) are empty.
+    if (OtelCollectorUtil.isMetricsExportEnabledInUniverse(v1Params.getMetricsExportConfig())) {
       for (UniverseMetricsExporterConfig exporterConfig :
           v1Params.getMetricsExportConfig().getUniverseMetricsExporterConfig()) {
         UUID exporterUUID = exporterConfig.getExporterUuid();
@@ -469,13 +465,13 @@ public class UniverseUpgradesManagementHandler extends ApiControllerUtils {
     v1Params.verifyParams(universe, true);
 
     ExportTelemetryConfigParams exportParams =
-        v1Handler.buildExportTelemetryConfigParamsFromUniverse(universe);
-    // Override the metrics export config in the export params with the requested config.
-    exportParams.setTelemetryConfig(
-        TelemetryConfig.of(
-            exportParams.getAuditLogConfig(),
-            exportParams.getQueryLogConfig(),
-            v1Params.getMetricsExportConfig()));
+        UniverseDefinitionTaskParamsMapper.INSTANCE.toExportTelemetryConfigParams(
+            universeDetails, request);
+    // Start from the universe's current telemetry config (the ExportTelemetryConfig table is the
+    // single source of truth) and override only the metrics section being changed here, preserving
+    // the audit/query/master-log sections.
+    currentTelemetryConfig.setMetricsExportConfig(v1Params.getMetricsExportConfig());
+    exportParams.setTelemetryConfig(currentTelemetryConfig);
     exportParams.upgradeOption = v1Params.upgradeOption;
     UUID taskUUID = v1Handler.submitExportTelemetryConfigs(exportParams, customer, universe);
     log.info(
@@ -497,7 +493,7 @@ public class UniverseUpgradesManagementHandler extends ApiControllerUtils {
         "Configure export telemetry configs for universe with v2 spec: {}", prettyPrint(reqBody));
 
     // Verify if the request body is valid.
-    Customer customer = Customer.getOrBadRequest(cUUID);
+    Customer customer = Customer.getOrNotFound(cUUID);
     Universe universe = Universe.getOrBadRequest(uniUUID, customer);
     if (reqBody == null || reqBody.getTelemetryConfig() == null) {
       throw new PlatformServiceException(
@@ -508,9 +504,20 @@ public class UniverseUpgradesManagementHandler extends ApiControllerUtils {
     // Fill the params from universe details first and then override with the requested config.
     api.v2.models.TelemetryConfig telemetryConfig = reqBody.getTelemetryConfig();
     ExportTelemetryConfigParams params =
-        v1Handler.buildExportTelemetryConfigParamsFromUniverse(universe);
+        UniverseDefinitionTaskParamsMapper.INSTANCE.toExportTelemetryConfigParams(
+            universe.getUniverseDetails(), request);
     ExportTelemetryConfigMapper.fillParams(telemetryConfig, params);
     ExportTelemetryConfigMapper.applyUpgradeOptions(reqBody.getUpgradeOptions(), params);
+
+    TelemetryConfig currentTelemetryConfig = OtelCollectorUtil.getCurrentTelemetryConfig(universe);
+    if (TelemetryConfig.diff(params.getTelemetryConfig(), currentTelemetryConfig).isEmpty()) {
+      throw new PlatformServiceException(
+          BAD_REQUEST,
+          String.format(
+              "Telemetry export config is same as existing config on universe '%s'. No changes to"
+                  + " apply.",
+              universe.getUniverseUUID()));
+    }
 
     // Verify if the exporter credentials are consistent on the universe.
     Set<UUID> auditUuids = extractAuditLogExporterUuids(params);
@@ -525,7 +532,6 @@ public class UniverseUpgradesManagementHandler extends ApiControllerUtils {
               + "'.");
     }
 
-    // Submit the task to configure the export telemetry configs.
     UUID taskUUID = v1Handler.submitExportTelemetryConfigs(params, customer, universe);
     log.info(
         "Submitted ConfigureExportTelemetryConfig for {} : {}, task uuid = {}.",
@@ -533,6 +539,22 @@ public class UniverseUpgradesManagementHandler extends ApiControllerUtils {
         universe.getName(),
         taskUUID);
     return new YBATask().resourceUuid(uniUUID).taskUuid(taskUUID);
+  }
+
+  /**
+   * Returns the currently configured telemetry export configs for the universe from the
+   * ExportTelemetryConfig table (the documented source of truth). Each sub-config is null when that
+   * export is disabled. Returns an empty TelemetryConfig (all null) if no row exists for this
+   * universe.
+   */
+  public api.v2.models.TelemetryConfig getExportTelemetryConfig(UUID cUUID, UUID uniUUID) {
+    Customer customer = Customer.getOrNotFound(cUUID);
+    Universe.getOrBadRequest(uniUUID, customer);
+    TelemetryConfig stored = OtelCollectorUtil.getPersistedTelemetryConfig(uniUUID);
+    if (stored == null) {
+      return new api.v2.models.TelemetryConfig();
+    }
+    return ExportTelemetryConfigMapper.toGenerated(stored);
   }
 
   private Set<UUID> extractAuditLogExporterUuids(ExportTelemetryConfigParams params) {
@@ -564,7 +586,7 @@ public class UniverseUpgradesManagementHandler extends ApiControllerUtils {
 
   public YBATask resizeNodes(Request request, UUID cUUID, UUID uniUUID, UniverseResizeNodes spec)
       throws JsonProcessingException {
-    Customer customer = Customer.getOrBadRequest(cUUID);
+    Customer customer = Customer.getOrNotFound(cUUID);
     Universe universe = Universe.getOrBadRequest(uniUUID, customer);
 
     ResizeNodeParams v1Params =
@@ -576,5 +598,46 @@ public class UniverseUpgradesManagementHandler extends ApiControllerUtils {
     YBATask ybaTask = new YBATask().taskUuid(taskUUID).resourceUuid(uniUUID);
     log.info("Started resize node upgrade task {}", mapper.writeValueAsString(ybaTask));
     return ybaTask;
+  }
+
+  public YBATask updateProxyConfig(
+      Request request, UUID cUUID, UUID uniUUID, UniverseUpdateProxyConfig spec)
+      throws JsonProcessingException {
+    log.info("Starting v2 update proxy config with {}", spec);
+    Customer customer = Customer.getOrNotFound(cUUID);
+    Universe universe = Universe.getOrNotFound(uniUUID, cUUID);
+
+    ProxyConfigUpdateParams v1Params =
+        UniverseDefinitionTaskParamsMapper.INSTANCE.toProxyConfigUpdateParams(
+            universe.getUniverseDetails(), request);
+    UniverseUpdateProxyConfigParamsMapper.INSTANCE.copyToV1ProxyConfigUpdateParams(spec, v1Params);
+
+    UUID taskUUID = v1Handler.updateProxyConfig(v1Params, customer, universe);
+    YBATask ybaTask = new YBATask().taskUuid(taskUUID).resourceUuid(uniUUID);
+    log.info("Started update proxy config task {}", mapper.writeValueAsString(ybaTask));
+    return ybaTask;
+  }
+
+  public YBATask vmImageUpgrade(
+      Request request, UUID cUUID, UUID uniUUID, UniverseVMImageUpgradeSpec vmImageUpgradeSpec)
+      throws JsonProcessingException {
+    log.info("Starting v2 upgrade VM Image with {}", vmImageUpgradeSpec);
+
+    // get universe from db
+    Customer customer = Customer.getOrNotFound(cUUID);
+    Universe universe = Universe.getOrBadRequest(uniUUID, customer);
+    VMImageUpgradeParams v1Params =
+        UniverseDefinitionTaskParamsMapper.INSTANCE.toVMImageUpgradeParams(
+            universe.getUniverseDetails(), request);
+    UniverseVMImageUpgradeMapper.INSTANCE.copyToV1VMImageUpgradeParams(
+        vmImageUpgradeSpec, v1Params);
+
+    // invoke v1 upgrade api UpgradeUniverseHandler.upgradeGFlags
+    UUID taskUuid = v1Handler.upgradeVMImage(v1Params, customer, universe);
+    // construct a v2 Task to return from here
+    YBATask YBATask = new YBATask().taskUuid(taskUuid).resourceUuid(universe.getUniverseUUID());
+
+    log.info("Started vm image upgrade task {}", mapper.writeValueAsString(YBATask));
+    return YBATask;
   }
 }

@@ -13,10 +13,14 @@
 
 #include "yb/tablet/kv_formatter.h"
 
+#include <boost/algorithm/string/predicate.hpp>
+
 #include "yb/docdb/doc_read_context.h"
 #include "yb/docdb/docdb_debug.h"
 
 #include "yb/rocksdb/db/dbformat.h"
+
+#include "yb/util/status_format.h"
 
 using namespace std::literals;
 
@@ -99,6 +103,10 @@ Status KVFormatter::ProcessArgument(const std::string& argument) {
   }
 
   return STATUS_FORMAT(InvalidArgument, "Unknown formatter argument: $0", argument);
+}
+
+bool KVFormatter::CanDecodePackedRows() const {
+  return schema_packing_provider_ != nullptr;
 }
 
 }  // namespace yb::tablet

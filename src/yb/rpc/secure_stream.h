@@ -18,7 +18,7 @@
 #include "yb/rpc/rpc_fwd.h"
 
 #include "yb/util/enums.h"
-#include "yb/util/mem_tracker.h"
+#include "yb/util/mem_tracker_fwd.h"
 
 namespace yb {
 
@@ -43,6 +43,10 @@ class SecureContext {
       const std::string& ca_cert_file, const Slice& certificate_data, const Slice& pkey_data);
 
   std::string GetCertificateDetails();
+
+  // Whether connections this context opens as a client present the loaded certificate. Applies to
+  // connections opened afterwards.
+  void SetUseClientCertificate(UseClientCertificate value);
 
   // Generates and uses temporary keys, should be used only during testing.
   Status TEST_GenerateKeys(int bits, const std::string& common_name,

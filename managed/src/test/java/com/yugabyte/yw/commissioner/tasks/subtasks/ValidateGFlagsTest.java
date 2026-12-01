@@ -16,11 +16,13 @@ import static org.mockito.Mockito.verify;
 import static org.mockito.Mockito.when;
 import static play.mvc.Http.Status.BAD_REQUEST;
 
+import com.google.common.net.HostAndPort;
 import com.yugabyte.yw.cloud.PublicCloudConstants;
 import com.yugabyte.yw.commissioner.AbstractTaskBase;
 import com.yugabyte.yw.commissioner.tasks.CommissionerBaseTest;
 import com.yugabyte.yw.commissioner.tasks.UniverseTaskBase.ServerType;
 import com.yugabyte.yw.common.ModelFactory;
+import com.yugabyte.yw.common.NodeUniverseContext;
 import com.yugabyte.yw.common.PlatformServiceException;
 import com.yugabyte.yw.common.ShellResponse;
 import com.yugabyte.yw.common.gflags.GFlagDetails;
@@ -38,18 +40,18 @@ import org.junit.Before;
 import org.junit.Test;
 import org.junit.runner.RunWith;
 import org.mockito.junit.MockitoJUnitRunner;
-import org.yb.client.YBClient;
+import org.yb.client.YBClientApi;
 
 @RunWith(MockitoJUnitRunner.class)
 public class ValidateGFlagsTest extends CommissionerBaseTest {
 
   private Universe defaultUniverse;
-  private YBClient mockClient;
+  private YBClientApi mockClient;
   private AvailabilityZone az1;
   private AvailabilityZone az2;
 
   @Before
-  public void setUp() {
+  public void setUp() throws Exception {
     defaultCustomer = ModelFactory.testCustomer();
     defaultUniverse = ModelFactory.createUniverse(defaultCustomer.getId());
 
@@ -67,12 +69,12 @@ public class ValidateGFlagsTest extends CommissionerBaseTest {
     userIntent.deviceInfo = deviceInfo;
     defaultUniverse.save();
 
-    mockClient = mock(YBClient.class);
+    mockClient = mock(YBClientApi.class);
     lenient().when(mockYBClient.getUniverseClient(any())).thenReturn(mockClient);
     lenient()
         .when(
-            mockGFlagsValidation.validateGFlags(
-                any(YBClient.class), anyMap(), any(ServerType.class)))
+            mockGFlagsValidation.validateGFlagsViaRpc(
+                any(YBClientApi.class), any(HostAndPort.class), anyMap(), any(ServerType.class)))
         .thenReturn(new HashMap<>());
   }
 
@@ -96,9 +98,11 @@ public class ValidateGFlagsTest extends CommissionerBaseTest {
     task.initialize(params);
     task.run();
 
-    verify(mockNodeUniverseManager, times(4)).runCommand(any(), any(), anyList(), any(), eq(false));
+    verify(mockNodeUniverseManager, times(4))
+        .runCommand(any(NodeUniverseContext.class), anyList(), eq(false));
     verify(mockGFlagsValidation, never())
-        .validateGFlags(any(YBClient.class), anyMap(), any(ServerType.class));
+        .validateGFlagsViaRpc(
+            any(YBClientApi.class), any(HostAndPort.class), anyMap(), any(ServerType.class));
   }
 
   // Test that nodes with null cloudInfo and null cloudInfo.private_ip are skipped during gflags
@@ -141,9 +145,11 @@ public class ValidateGFlagsTest extends CommissionerBaseTest {
     task.initialize(params);
     task.run();
 
-    verify(mockNodeUniverseManager, never()).runCommand(any(), any(), anyList(), any(), eq(false));
+    verify(mockNodeUniverseManager, never())
+        .runCommand(any(NodeUniverseContext.class), anyList(), eq(false));
     verify(mockGFlagsValidation, never())
-        .validateGFlags(any(YBClient.class), anyMap(), any(ServerType.class));
+        .validateGFlagsViaRpc(
+            any(YBClientApi.class), any(HostAndPort.class), anyMap(), any(ServerType.class));
   }
 
   // Sample negative case - exception should be thrown by subtask if invalid gflag was given.
@@ -156,7 +162,7 @@ public class ValidateGFlagsTest extends CommissionerBaseTest {
     defaultUniverse.setUniverseDetails(details);
     defaultUniverse.save();
 
-    when(mockNodeUniverseManager.runCommand(any(), any(), anyList(), any(), eq(false)))
+    when(mockNodeUniverseManager.runCommand(any(NodeUniverseContext.class), anyList(), eq(false)))
         .thenReturn(ShellResponse.create(1, "ERROR invalid gflag"));
 
     ValidateGFlags.Params params = new ValidateGFlags.Params();

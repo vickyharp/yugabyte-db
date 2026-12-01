@@ -26,6 +26,11 @@ ADD_YB_LIBRARY(docdb_proto
         DEPS protobuf yb_common_proto dockv_proto
         NONLINK_DEPS ${DOCDB_PROTO_TGTS})
 
+# DocDB-aware SST properties collectors (see properties_collector/README.md). Added before the
+# postgres include_directories below so the subdirectory does not inherit include paths it must
+# not depend on.
+add_subdirectory(properties_collector)
+
 include_directories(${YB_BUILD_ROOT}/postgres/include/server)
 include_directories("${YB_BUILD_ROOT}/postgres_build/src/include")
 
@@ -38,6 +43,8 @@ set(DOCDB_SHARED_DEPS
         yb_util
         yb_common
         docdb_proto
+        yb_dockv
+        yb_util_shmem
         )
 
 ADD_YB_LIBRARY(yb_docdb_shared
@@ -87,6 +94,8 @@ set(DOCDB_SRCS
         object_lock_manager.cc
         object_lock_shared_state_manager.cc
         pgsql_operation.cc
+        pgsql_read_request_ybctid_provider.cc
+        pgsql_read_result.cc
         ql_rocksdb_storage.cc
         ql_rowwise_iterator_interface.cc
         redis_operation.cc
@@ -98,24 +107,28 @@ set(DOCDB_SRCS
         wait_queue.cc
         )
 
+# yb_pgbackend (the embedded PostgreSQL backend, including the ybgate C API) is linked PRIVATE so
+# it does not leak through yb_docdb's public interface to docdb's consumers; a consumer that uses
+# ybgate directly depends on yb_pgbackend itself.  See docdb_pgapi_private.h.
 set(DOCDB_DEPS
-        ann_methods
-        docdb_proto
-        hnsw
-        ql_util
-        rocksdb
-        rpc_introspection_proto
-        server_common
-        vector_index
-        yb_ash
-        yb_common
-        yb_docdb_shared
-        yb_dockv
-        yb_pgbackend
-        yb_pggate
-        yb_pggate_util
-        yb_rocksutil
-        yb_util
+        PRIVATE yb_pgbackend
+        PUBLIC ann_methods
+        PUBLIC docdb_proto
+        PUBLIC hnsw
+        PUBLIC ql_util
+        PUBLIC rocksdb
+        PUBLIC rpc_introspection_proto
+        PUBLIC server_common
+        PUBLIC vector_index
+        PUBLIC yb_ash
+        PUBLIC yb_common
+        PUBLIC yb_docdb_properties_collector
+        PUBLIC yb_docdb_shared
+        PUBLIC yb_dockv
+        PUBLIC yb_pggate
+        PUBLIC yb_pggate_util
+        PUBLIC yb_rocksutil
+        PUBLIC yb_util
         )
 
 ADD_YB_LIBRARY(yb_docdb
@@ -147,22 +160,28 @@ target_link_libraries(yb_docdb_test_common
 
 set(YB_TEST_LINK_LIBS yb_common_test_util yb_docdb_test_common ${YB_MIN_TEST_LIBS})
 
+ADD_YB_TEST(bounded_rocksdb_iterator-test)
 ADD_YB_TEST(doc_operation-test)
+ADD_YB_TEST(doc_vector_index-test)
 ADD_YB_TEST(docdb_filter_policy-test)
 ADD_YB_TEST(docdb-perf-test)
 ADD_YB_TEST(docdb_pgapi-test)
+YB_TEST_TARGET_LINK_LIBRARIES(docdb_pgapi-test yb_pgbackend)
 ADD_YB_TEST(docdb_rocksdb_util-test)
 ADD_YB_TEST(docdb-test)
+ADD_YB_TEST(pgsql_cdr_stamping-test)
 ADD_YB_TEST(docdb-ttl-test)
 ADD_YB_TEST(docdb-test-wrapper)
 ADD_YB_TEST(docrowwiseiterator-test)
 ADD_YB_TEST(non_transactional_batch_writer-test)
+ADD_YB_TEST(pgsql_operation_grouped_aggregate-test)
+ADD_YB_TEST(pgsql_read_request_ybctid_provider-test)
+ADD_YB_TEST(pgsql_read_result-test)
 ADD_YB_TEST(randomized_docdb-test)
 ADD_YB_TEST(scan_choices-test)
 ADD_YB_TEST(shared_lock_manager-test)
 ADD_YB_TEST(consensus_frontier-test)
 ADD_YB_TEST(compaction_file_filter-test)
-ADD_YB_TEST(usearch_vector_index-test)
 ADD_YB_TEST(advisory_lock_doc_operation-test)
 
 if(YB_BUILD_FUZZ_TARGETS)

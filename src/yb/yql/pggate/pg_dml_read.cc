@@ -32,8 +32,8 @@
 
 #include "yb/gutil/casts.h"
 #include "yb/gutil/macros.h"
-#include "yb/gutil/strings/substitute.h"
 
+#include "yb/util/checked_narrow_cast.h"
 #include "yb/util/debug-util.h"
 #include "yb/util/logging.h"
 #include "yb/util/range.h"
@@ -45,25 +45,11 @@
 #include "yb/yql/pggate/pg_select_index.h"
 #include "yb/yql/pggate/pg_table.h"
 #include "yb/yql/pggate/pg_tabledesc.h"
+#include "yb/yql/pggate/pg_tools.h"
 #include "yb/yql/pggate/ybc_pg_typedefs.h"
 
 namespace yb::pggate {
 namespace {
-
-Result<dockv::DocKey> BuildDocKey(
-    const dockv::PartitionSchema& partition_schema,
-    dockv::KeyEntryValues hashed_components,
-    const LWQLValuePB*const* hashed_values,
-    dockv::KeyEntryValues range_components = {}) {
-
-  if (!hashed_components.empty()) {
-    DCHECK(hashed_values);
-    auto hash = VERIFY_RESULT(partition_schema.PgsqlHashColumnCompoundValue(
-        boost::make_iterator_range(hashed_values, hashed_values + hashed_components.size())));
-    return dockv::DocKey(hash, std::move(hashed_components), std::move(range_components));
-  }
-  return dockv::DocKey(std::move(range_components));
-}
 
 [[nodiscard]] inline bool IsForInOperator(const LWPgsqlExpressionPB& expr) {
   // For IN operator expr->has_condition() returns 'true'.
@@ -81,26 +67,12 @@ Result<dockv::DocKey> BuildDocKey(
   FATAL_INVALID_ENUM_VALUE(SortingType, sorting_type);
 }
 
+Result<uint16_t> GetHashCodeValue(PgExpr* expr) {
+  auto hash_code = VERIFY_RESULT(expr->Eval());
+  return checked_narrow_cast<uint16_t>(hash_code->int32_value());
+}
+
 using LWQLValuePBContainer = boost::container::small_vector<LWQLValuePB*, 16>;
-
-Result<dockv::KeyEntryValue> GetKeyValue(
-    const PgColumn& col, PgExpr* expr,
-    LWQLValuePB** ql_value_dest, std::optional<dockv::KeyEntryType> null_type = {}) {
-  if (!expr) {
-    RSTATUS_DCHECK(null_type, IllegalState, "Null expression is not expected");
-    *ql_value_dest = nullptr;
-    return dockv::KeyEntryValue(*null_type);
-  }
-  *ql_value_dest = VERIFY_RESULT(expr->Eval());
-  return dockv::KeyEntryValue::FromQLValuePB(**ql_value_dest, col.desc().sorting_type());
-}
-
-auto GetKeyValue(
-    const PgColumn& col, PgExpr* expr, std::optional<dockv::KeyEntryType> null_type = {}) {
-  LWQLValuePB* tmp = nullptr;
-  return GetKeyValue(col, expr, &tmp, null_type);
-}
-
 using Slices = std::vector<Slice>;
 
 class SimpleYbctidProvider : public YbctidProvider {
@@ -360,7 +332,6 @@ Status PgDmlRead::ProcessEmptyKeyBinds() {
     auto expr = col.bind_pb();
     auto merge_sort_col_type = IsMergeSortColumn(index);
     if (merge_sort_col_type == MergeSortColumnType::kStreamKey) {
-      DCHECK(expr && (expr->has_value() || IsForInOperator(*expr)));
       preceding_key_column_missed = true;
       ++range_column_values_it;
       continue;
@@ -425,12 +396,13 @@ Status PgDmlRead::InitDocOp(const YbcPgExecParameters* params) {
   return doc_op_->ExecuteInit(params);
 }
 
-void PgDmlRead::SetRequestedYbctids(std::reference_wrapper<const std::vector<Slice>> ybctids) {
-  SetYbctidProvider(std::make_unique<SimpleYbctidProvider>(ybctids, /* keep_order */ false));
+void PgDmlRead::SetRequestedYbctids(
+    std::reference_wrapper<const std::vector<Slice>> ybctids, bool keep_order) {
+  SetYbctidProvider(std::make_unique<SimpleYbctidProvider>(ybctids, keep_order));
 }
 
-void PgDmlRead::SetRequestedYbctids(const YbctidGenerator& generator) {
-  auto ybctid_holder = std::make_unique<HoldingYbctidProvider>(arena(), false);
+void PgDmlRead::SetRequestedYbctids(const YbctidGenerator& generator, bool keep_order) {
+  auto ybctid_holder = std::make_unique<HoldingYbctidProvider>(arena(), keep_order);
   ybctid_holder->Reserve(generator.capacity);
   while (true) {
     const auto ybctid = generator.next();
@@ -455,6 +427,14 @@ Status PgDmlRead::ANNSetPrefetchSize(int32_t prefetch_size) {
 Status PgDmlRead::HnswSetReadOptions(int ef_search) {
   read_req_->mutable_vector_idx_options()->mutable_hnsw_options()->set_ef_search(ef_search);
   return Status::OK();
+}
+
+void PgDmlRead::ANNAddPartitionKeyPrefix(Slice prefix) {
+  read_req_->mutable_vector_idx_options()->add_dup_partition_key_prefixes(prefix);
+}
+
+void PgDmlRead::ANNSetTenant(Slice tenant) {
+  read_req_->mutable_vector_idx_options()->dup_tenant(tenant);
 }
 
 InPermutationGenerator PgDmlRead::MergeStreamPermutations() {
@@ -489,10 +469,10 @@ InPermutationGenerator PgDmlRead::MergeStreamPermutations() {
       DCHECK(col_expr_it != read_req_->range_column_values().cend())
           << "Missing condition on a merge stream column at " << c_idx;
       DCHECK_LT(c_idx, sortkey_it->att_idx) << "Merge sort key is out of order";
-      DCHECK_NE(col_expr_it->expr_case(), PgsqlExpressionPB::EXPR_NOT_SET)
-          << "Missing values on a merge stream column at " << c_idx;
-      VLOG_WITH_FUNC(4) << "Merge stream expression on a range column at index " << c_idx;
-      builder.AddExpression(c_idx, &*col_expr_it);
+      if (col_expr_it->expr_case() != PgsqlExpressionPB::EXPR_NOT_SET) {
+        VLOG_WITH_FUNC(4) << "Merge stream expression on a range column at index " << c_idx;
+        builder.AddExpression(c_idx, &*col_expr_it);
+      }
       ++col_expr_it;
     }
   }
@@ -771,31 +751,15 @@ Status PgDmlRead::BindColumnCondIsNotNull(int attr_num) {
   return Status::OK();
 }
 
-Result<dockv::DocKey> PgDmlRead::EncodeRowKeyForBound(
-    YbcPgStatement handle, size_t n_col_values, PgExpr** col_values, bool for_lower_bound) {
-  const auto num_hash_key_columns = bind_->num_hash_key_columns();
-  dockv::KeyEntryValues hashed_components;
-  hashed_components.reserve(num_hash_key_columns);
-  LWQLValuePBContainer hashed_values(num_hash_key_columns);
-  size_t i = 0;
-  for (; i < num_hash_key_columns; ++i) {
-    hashed_components.push_back(VERIFY_RESULT(GetKeyValue(
-        bind_.ColumnForIndex(i), col_values[i], &hashed_values[i])));
+Status PgDmlRead::AddRowBound(std::span<PgExpr*> col_values, bool is_inclusive, bool is_lower) {
+  auto& scan_range = GetScanRange();
+  if (bind_->num_hash_key_columns() > 0) {
+    DCHECK_GT(col_values.size(), 1);  // the hash code and at least one value
+    auto hash_code = VERIFY_RESULT(GetHashCodeValue(col_values[0]));
+    return scan_range.SetHashAndRangeValuesBound(
+        hash_code, col_values.subspan(1), is_inclusive, is_lower);
   }
-
-  dockv::KeyEntryValues range_components;
-  n_col_values = std::max(std::min(n_col_values, bind_->num_key_columns()), num_hash_key_columns);
-  range_components.reserve(n_col_values - num_hash_key_columns);
-  const auto null_type = for_lower_bound
-      ? dockv::KeyEntryType::kLowest : dockv::KeyEntryType::kHighest;
-  for (; i < n_col_values; ++i) {
-    range_components.push_back(VERIFY_RESULT(GetKeyValue(
-        bind_.ColumnForIndex(i), col_values[i], null_type)));
-  }
-
-  return BuildDocKey(
-      bind_->partition_schema(), std::move(hashed_components), hashed_values.data(),
-      std::move(range_components));
+  return scan_range.SetRangeValuesBound(col_values, is_inclusive, is_lower);
 }
 
 Status PgDmlRead::SetMergeSortKeys(int num_keys, const YbcSortKey* sort_keys) {
@@ -836,7 +800,8 @@ Result<std::unique_ptr<YbctidProvider>> PgDmlRead::BuildYbctidsFromKeyBinds() {
   }
 
   auto doc_key = VERIFY_RESULT(BuildDocKey(
-      bind_->partition_schema(), std::move(hashed_components), hashed_values.data()));
+      bind_->partition_schema(), std::move(hashed_components), hashed_values.data(),
+      /* range_components= */ {}));
   auto& range_components = doc_key.range_group();
   range_components.reserve(bind_->num_key_columns() - num_hash_key_columns);
   struct InOperatorInfo {
@@ -925,8 +890,7 @@ bool PgDmlRead::IsAllKeyColumnsBound() const {
 // The resulting bounds are applied, or re-applied in the parallel case, during the execution.
 // If the resulting request range is empty, the execution is going to be skipped.
 //--------------------------------------------------------------------------------------------------
-Status PgDmlRead::ApplyParallelRange(
-    Slice lower_bound, bool lower_bound_inclusive, Slice upper_bound, bool upper_bound_inclusive) {
+Status PgDmlRead::ApplyParallelRange(Slice lower_bound, Slice upper_bound) {
   // Clean up operations remaining from the previous range's scan
   if (doc_op_) {
     RETURN_NOT_OK(down_cast<PgDocReadOp*>(doc_op_.get())->ResetPgsqlOps());
@@ -936,25 +900,25 @@ Status PgDmlRead::ApplyParallelRange(
   }
   if (auto* secondary_index = SecondaryIndex(); secondary_index) {
     secondary_index->RequireReExecution();
-    return secondary_index->query().ApplyParallelRange(
-        lower_bound, lower_bound_inclusive, upper_bound, upper_bound_inclusive);
+    return secondary_index->query().ApplyParallelRange(lower_bound, upper_bound);
   }
 
-  // Override the lower bound
-  if (lower_bound.empty()) {
-    read_req_->clear_lower_bound();
-  } else {
-    read_req_->mutable_lower_bound()->dup_key(lower_bound);
-    read_req_->mutable_lower_bound()->set_is_inclusive(lower_bound_inclusive);
+  PgReadRange parallel_range(bind_);
+  if (!lower_bound.empty()) {
+    parallel_range.SetDocKeyBound(
+      lower_bound, /* is_inclusive = */ true, /* is_lower_bound = */ true);
   }
-
-  // Override the upper bound
-  if (upper_bound.empty()) {
-    read_req_->clear_upper_bound();
-  } else {
-    read_req_->mutable_upper_bound()->dup_key(upper_bound);
-    read_req_->mutable_upper_bound()->set_is_inclusive(upper_bound_inclusive);
+  if (!upper_bound.empty()) {
+    parallel_range.SetDocKeyBound(
+      upper_bound, /* is_inclusive = */ false, /* is_lower_bound = */ false);
   }
+  // Override the scan range
+  read_req_->clear_lower_bound();
+  read_req_->clear_upper_bound();
+  auto valid = parallel_range.ApplyBounds(*read_req_);
+  RSTATUS_DCHECK(valid, InvalidArgument, Format("Parallel range [$0, $1) is empty",
+                                                lower_bound.ToDebugHexString(),
+                                                upper_bound.ToDebugHexString()));
 
   return Status::OK();
 }
@@ -989,27 +953,21 @@ void PgDmlRead::BindHashCode(const std::optional<Bound>& start, const std::optio
   }
 }
 
-Status PgDmlRead::AddRowLowerBound(
-    YbcPgStatement handle, int n_col_values, PgExpr **col_values, bool is_inclusive) {
+Status PgDmlRead::AddRowLowerBound(std::span<PgExpr*> col_values, bool is_inclusive) {
 
   if (auto* secondary_index = SecondaryIndexQuery(); secondary_index) {
-    return secondary_index->AddRowLowerBound(handle, n_col_values, col_values, is_inclusive);
+    return secondary_index->AddRowLowerBound(col_values, is_inclusive);
   }
 
-  auto dockey = VERIFY_RESULT(EncodeRowKeyForBound(handle, n_col_values, col_values, true));
-  GetScanRange().SetDocKeyBound(dockey, is_inclusive, true /* is_lower_bound */);
-  return Status::OK();
+  return AddRowBound(col_values, is_inclusive, /* is_lower= */ true);
 }
 
-Status PgDmlRead::AddRowUpperBound(
-    YbcPgStatement handle, int n_col_values, PgExpr **col_values, bool is_inclusive) {
+Status PgDmlRead::AddRowUpperBound(std::span<PgExpr*> col_values, bool is_inclusive) {
   if (auto* secondary_index = SecondaryIndexQuery(); secondary_index) {
-    return secondary_index->AddRowUpperBound(handle, n_col_values, col_values, is_inclusive);
+    return secondary_index->AddRowUpperBound(col_values, is_inclusive);
   }
 
-  auto dockey = VERIFY_RESULT(EncodeRowKeyForBound(handle, n_col_values, col_values, false));
-  GetScanRange().SetDocKeyBound(dockey, is_inclusive, false /* is_lower_bound */);
-  return Status::OK();
+  return AddRowBound(col_values, is_inclusive, /* is_lower= */ false);
 }
 //--------------------------------------------------------------------------------------------------
 

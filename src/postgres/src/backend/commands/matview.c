@@ -62,6 +62,7 @@ typedef struct
 	CommandId	output_cid;		/* cmin to insert in output tuples */
 	int			ti_options;		/* table_tuple_insert performance options */
 	BulkInsertState bistate;	/* bulk insert state */
+	MemoryContext yb_per_tuple_context; /* YB: per-tuple context to avoid unbounded memory growth */
 } DR_transientrel;
 
 static int	matview_maintenance_depth = 0;
@@ -189,6 +190,31 @@ ExecRefreshMatView(RefreshMatViewStmt *stmt, const char *queryString,
 										  RangeVarCallbackOwnsTable, NULL);
 	matviewRel = table_open(matviewOid, NoLock);
 	relowner = matviewRel->rd_rel->relowner;
+
+
+	if (yb_xcluster_automatic_mode_target_ddl)
+	{
+		/*
+		 * YB: On an xCluster automatic-mode target, a concurrent or in-place
+		 * refresh was already replicated as DML on the materialized view, so
+		 * there is nothing to do.
+		 */
+		if (concurrent || yb_refresh_matview_in_place)
+		{
+			table_close(matviewRel, NoLock);
+			ObjectAddressSet(address, RelationRelationId, matviewOid);
+			return address;
+		}
+		/*
+		 * Otherwise proceed with the table rewrite version of REFRESH.
+		 * One exception is if we are upgrading, then rewrites are disallowed.
+		 */
+		if (yb_in_place_refresh)
+			ereport(ERROR,
+					(errcode(ERRCODE_FEATURE_NOT_SUPPORTED),
+					 errmsg("cannot rewrite materialized view \"%s\" during a YSQL major version upgrade",
+							RelationGetRelationName(matviewRel))));
+	}
 
 	/*
 	 * Switch to the owner's userid, so that any functions are run as that
@@ -438,8 +464,14 @@ refresh_matview_datafill(DestReceiver *dest, Query *query,
 	/* Check for user-requested abort. */
 	CHECK_FOR_INTERRUPTS();
 
-	/* Plan the query which will generate data for the refresh. */
-	plan = pg_plan_query(query, queryString, CURSOR_OPT_PARALLEL_OK, NULL);
+	/*
+	 * Plan the query which will generate data for the refresh.
+	 * YB: parallel query is disabled for DDLs by default.
+	 */
+	plan = pg_plan_query(query, queryString,
+						 (IsYugaByteEnabled() && yb_disable_parallel_query_in_ddl) ?
+						 0 : CURSOR_OPT_PARALLEL_OK,
+						 NULL);
 
 	/*
 	 * Use a snapshot with an updated command ID to ensure this query sees
@@ -513,6 +545,17 @@ transientrel_startup(DestReceiver *self, int operation, TupleDesc typeinfo)
 	 * This may be harmless, but this function hasn't planned for it.
 	 */
 	Assert(RelationGetTargetBlock(transientrel) == InvalidBlockNumber);
+
+	/*
+	 * YB: Create and switch to a temporary memory context that we can reset
+	 * once per row to recover Yugabyte palloc'd memory.
+	 */
+	if (IsYBRelation(transientrel))
+		myState->yb_per_tuple_context = AllocSetContextCreate(CurrentMemoryContext,
+															  "REFRESH MATVIEW (YB)",
+															  ALLOCSET_DEFAULT_SIZES);
+	else
+		myState->yb_per_tuple_context = NULL;
 }
 
 /*
@@ -533,9 +576,14 @@ transientrel_receive(TupleTableSlot *slot, DestReceiver *self)
 	 */
 	if (IsYBRelation(myState->transientrel))
 	{
+		MemoryContext oldcontext = MemoryContextSwitchTo(myState->yb_per_tuple_context);
+
 		YBCExecuteInsert(myState->transientrel,
 						 slot,
 						 ONCONFLICT_NONE);
+
+		MemoryContextSwitchTo(oldcontext);
+		MemoryContextReset(myState->yb_per_tuple_context);
 	}
 	else
 	{
@@ -562,6 +610,12 @@ transientrel_shutdown(DestReceiver *self)
 	FreeBulkInsertState(myState->bistate);
 
 	table_finish_bulk_insert(myState->transientrel, myState->ti_options);
+
+	if (myState->yb_per_tuple_context)
+	{
+		MemoryContextDelete(myState->yb_per_tuple_context);
+		myState->yb_per_tuple_context = NULL;
+	}
 
 	/* close transientrel, but keep lock until commit */
 	table_close(myState->transientrel, NoLock);
@@ -948,7 +1002,7 @@ refresh_by_match_merge(Oid matviewOid, Oid tempOid, Oid relowner,
 	{
 		/* Can't use TID in YB mode */
 		appendStringInfo(&querybuf,
-						 "DELETE FROM %s mv WHERE mv.*::%s OPERATOR(pg_catalog.=) ANY "
+						 "DELETE FROM %s mv WHERE mv.*::%s OPERATOR(pg_catalog.*=) ANY "
 						 "(SELECT mv FROM %s diff WHERE (",
 						 matviewname, matviewname, diffname);
 		TupleDesc	tuple_desc = RelationGetDescr(matviewRel);

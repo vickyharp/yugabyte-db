@@ -19,6 +19,8 @@
 
 #include "yb/util/cgroups.h"
 #include "yb/util/errno.h"
+#include "yb/util/format.h"
+#include "yb/util/status_format.h"
 #include "yb/util/test_util.h"
 #include "yb/util/thread.h"
 
@@ -97,6 +99,17 @@ TEST_F(CgroupsTest, TestSimple) {
   ASSERT_NO_FATALS(CheckThreadCgroup(grandchild_group));
   lock.unlock();
   thread1.join();
+}
+
+TEST_F(CgroupsTest, TestCustomDefaultGroup) {
+  ASSERT_OK(SetupCgroupManagement(
+      ClearChildCgroups::kTrue,
+      /*default_group_init=*/[](Cgroup& root) -> Result<Cgroup&> {
+        return root.CreateOrLoadChild("test");
+      }));
+
+  auto& child_group = ASSERT_RESULT_REF(RootCgroup()->CreateOrLoadChild("test"));
+  ASSERT_EQ(&child_group, DefaultThreadCgroup());
 }
 
 TEST_F(CgroupsTest, TestCleanup) {

@@ -15,8 +15,19 @@
 
 #include <arpa/inet.h>
 
+#include <algorithm>
+#include <memory>
+#include <mutex>
+#include <vector>
+
+#include "yb/common/common.messages.h"
+#include "yb/common/common.pb.h"
+
 #include "yb/util/cgroups.h"
 #include "yb/util/debug-util.h"
+#include "yb/util/flag_validators.h"
+#include "yb/util/format.h"
+#include "yb/util/hash_util.h"
 #include "yb/util/size_literals.h"
 #include "yb/util/tostring.h"
 #include "yb/util/trace.h"
@@ -37,14 +48,29 @@ DEPRECATE_FLAG(int32, ysql_yb_ash_sampling_interval, "2024_03");
 DEFINE_RUNTIME_PG_FLAG(int32, yb_ash_sample_size, 500,
     "Number of samples captured from each component per sampling event");
 
+DEFINE_NON_RUNTIME_int32(ash_pg_shared_memory_tracker_num_shards, -1,
+    "Number of independently locked shards used by the high-churn PG shared-memory ASH "
+    "wait-state trackers (Perform and object-lock acquisition), which see a Track/Untrack per "
+    "PG operation. Sharding reduces mutex contention between those threads, at the cost of "
+    "acquiring every shard's lock when ASH samples the tracker. -1 indicates a dynamic scheme "
+    "that gives one shard per effective core, with a minimum of 8 and a maximum of 128. If the "
+    "value is overridden, that value would be used in favor of the dynamic scheme. "
+    "1 disables sharding. The other (long-lived, low-churn) trackers are always "
+    "single-mutex. This is read once, when a tracker is first used, so changing it requires a "
+    "restart.");
+DEFINE_validator(ash_pg_shared_memory_tracker_num_shards,
+    FLAG_COND_VALIDATOR(
+        _value == -1 || (_value >= 1 && _value <= yb::ash::kMaxWaitStateTrackerNumShards),
+        "Must be -1, for the dynamic scheme, or in the range [1, 128]"));
+
 DEFINE_test_flag(bool, export_wait_state_names, yb::kIsDebug,
     "Exports wait-state name as a human understandable string.");
 DEFINE_test_flag(bool, trace_ash_wait_code_updates, yb::kIsDebug,
     "Add a trace line whenever the wait state code is updated.");
 DEFINE_test_flag(uint32, yb_ash_sleep_at_wait_state_ms, 0,
     "How long to sleep/delay when entering a particular wait state.");
-DEFINE_test_flag(uint32, yb_ash_wait_code_to_sleep_at, 0,
-    "If enabled, add a sleep/delay when we enter the specified wait state.");
+DEFINE_test_flag(string, yb_ash_wait_code_to_sleep_at, "",
+    "Comma-separated list of wait state codes (as integers) at which to sleep/delay.");
 DEPRECATE_FLAG(bool, TEST_export_ash_uuids_as_hex_strings, "04_2024");
 DEFINE_test_flag(bool, ash_debug_aux, false, "Set ASH aux_info to the first 16 characters"
     " of the method tserver is running");
@@ -57,6 +83,25 @@ DEFINE_test_flag(string, yb_test_wait_event_aux_to_sleep_at_csv, "",
 
 namespace yb::ash {
 
+bool TEST_ShouldSleepAtWaitCode(WaitStateCode c) {
+  const auto& csv = FLAGS_TEST_yb_ash_wait_code_to_sleep_at;
+  if (csv.empty()) {
+    return false;
+  }
+  auto code_str = std::to_string(std::to_underlying(c));
+  for (size_t pos = 0; pos < csv.size();) {
+    auto end = csv.find(',', pos);
+    if (end == std::string::npos) {
+      end = csv.size();
+    }
+    if (csv.compare(pos, end - pos, code_str) == 0) {
+      return true;
+    }
+    pos = end + 1;
+  }
+  return false;
+}
+
 namespace {
 
 // The current wait_state_ for this thread.
@@ -64,7 +109,7 @@ thread_local WaitStateInfoPtr threadlocal_wait_state_;
 std::atomic_bool TEST_entered_wait_state_code_for_sleep{false};
 
 void MaybeSleepForTests(WaitStateInfo* state, WaitStateCode c) {
-  if (FLAGS_TEST_yb_ash_wait_code_to_sleep_at != std::to_underlying(c)) {
+  if (!TEST_ShouldSleepAtWaitCode(c)) {
     return;
   }
 
@@ -124,6 +169,10 @@ std::string GetWaitStateDescription(WaitStateCode code) {
     case WaitStateCode::kRetryableRequests_SaveToDisk:
       return "The in-memory state of the retryable requests is being saved to the disk. "
           "This generally happens in the background during a WAL log roll, or remote bootstrap.";
+    case WaitStateCode::kWaitForInternalYSQLQueryCompletion:
+      return "An rpc/task is waiting for an internal YSQL query to complete. This occurs during "
+          "features that use libpq internally, such as xCluster DDL replication, index backfills, "
+          "and global views.";
     case WaitStateCode::kMVCC_WaitForSafeTime:
       return "A read/write rpc is waiting for the safe time to be at least the desired read-time.";
     case WaitStateCode::kWaitForReadTime:
@@ -147,7 +196,7 @@ std::string GetWaitStateDescription(WaitStateCode code) {
       return "Writing initial sys catalog snapshot during initdb.";
     case WaitStateCode::kDumpRunningRpc_WaitOnReactor:
       return "DumpRunningRpcs is waiting on reactor threads.";
-    case WaitStateCode::kConflictResolution_ResolveConficts:
+    case WaitStateCode::kConflictResolution_ResolveConflicts:
       return "A read/write rpc is waiting to identify conflicting transactions.";
     case WaitStateCode::kConflictResolution_WaitOnConflictingTxns:
       return "A read/write rpc is waiting for conflicting transactions to complete.";
@@ -168,7 +217,10 @@ std::string GetWaitStateDescription(WaitStateCode code) {
     case WaitStateCode::kSnapshot_RestoreCheckpoint:
       return "A snapshot operation is restoring a database checkpoint.";
     case WaitStateCode::kXCluster_WaitingForGetChanges:
-      return "XCluster Poller on target universe is waiting for changes from source universe.";
+      return "xCluster Poller on target universe is waiting for changes from source universe.";
+    case WaitStateCode::kXCluster_WaitForSafeTime:
+      return "A read rpc on target universe is waiting for the xCluster safe time to reach a "
+          "time when it can perform consistent reads.";
     case WaitStateCode::kRaft_WaitingForReplication:
       return "A write rpc is waiting for Raft replication.";
     case WaitStateCode::kRaft_ApplyingEdits:
@@ -185,6 +237,8 @@ std::string GetWaitStateDescription(WaitStateCode code) {
     case WaitStateCode::kReplicaState_TakeUpdateLock:
       return "A write/alter RPC needs to wait for the ReplicaState lock to replicate a "
           "batch of writes through Raft.";
+    case WaitStateCode::kRaft_WaitingForPipelinedReplication:
+      return "A WaitForAsyncWrite rpc is waiting for a pipelined write to be Raft replicated.";
     case WaitStateCode::kRocksDB_ReadBlockFromFile:
       return "RocksDB is reading a block from a file.";
     case WaitStateCode::kRocksDB_OpenFile:
@@ -209,6 +263,9 @@ std::string GetWaitStateDescription(WaitStateCode code) {
       return "RocksDB is waiting for a new iterator to be created.";
     case WaitStateCode::kRocksDB_CreateCheckpoint:
       return "RocksDB is creating a database checkpoint.";
+    case WaitStateCode::kXCluster_RateLimiter:
+      return "xCluster on source / target universe is slowing down due to rate limiter "
+          "throttling the replication rate.";
     case WaitStateCode::kYCQL_Parse:
       return "YCQL is parsing a query.";
     case WaitStateCode::kYCQL_Read:
@@ -225,8 +282,13 @@ std::string GetWaitStateDescription(WaitStateCode code) {
       return "YB client is looking up tablet information from the master.";
     case WaitStateCode::kYBClient_WaitingOnMaster:
       return "YB client is waiting on an RPC sent to the master.";
+    case WaitStateCode::kYBClient_WaitingForPipelinedWrites:
+      return "YB client is waiting for its pipelined writes to be Raft replicated before it can "
+             "commit the transaction.";
     case WaitStateCode::kBackfillIndex_WaitToBackfillTablet:
       return "Waiting for index backfill chunk to be processed.";
+    case WaitStateCode::kVectorIndex_Search:
+      return "The vector index is performing an approximate nearest neighbor search.";
   }
   FATAL_INVALID_ENUM_VALUE(WaitStateCode, code);
 }
@@ -244,6 +306,7 @@ bool AshIsPGClass(ash::Class class_id) {
     case ash::Class::kTabletWait:
     case ash::Class::kRocksDB:
     case ash::Class::kCommon:
+    case ash::Class::kVectorIndex:
       return false;
   }
   FATAL_INVALID_ENUM_VALUE(ash::Class, class_id);
@@ -282,6 +345,22 @@ void AshMetadata::set_client_host_port(const HostPort &host_port) {
 
 void AshMetadata::clear_rpc_request_id() {
   rpc_request_id = 0;
+}
+
+void AshMetadata::RootRequestIdToPB(AshMetadataPB* pb) const {
+  pb->set_root_request_id(root_request_id.data(), root_request_id.size());
+}
+
+void AshMetadata::RootRequestIdToPB(LWAshMetadataPB* pb) const {
+  pb->dup_root_request_id(root_request_id.AsSlice());
+}
+
+void AshMetadata::TopLevelNodeIdToPB(AshMetadataPB* pb) const {
+  pb->set_top_level_node_id(top_level_node_id.data(), top_level_node_id.size());
+}
+
+void AshMetadata::TopLevelNodeIdToPB(LWAshMetadataPB* pb) const {
+  pb->dup_top_level_node_id(top_level_node_id.AsSlice());
 }
 
 std::string AshMetadata::ToString() const {
@@ -543,19 +622,60 @@ ScopedWaitStatus::~ScopedWaitStatus() {
   MaybeSleepForTests(wait_state.get(), prev_code_);
 }
 
+WaitStateTracker::WaitStateTracker(size_t num_shards) : shards_(num_shards) {
+  DCHECK_GT(num_shards, 0);
+}
+
+WaitStateTrackerShard& WaitStateTracker::ShardForPtr(const yb::ash::WaitStateInfoPtr& p) {
+  if (shards_.size() == 1) {
+    return shards_.front();
+  }
+  // The pointer has to be hashed rather than shifted: WaitStateInfo is allocated through
+  // make_shared, so it sits at a fixed offset inside an allocation of fixed granularity, and the
+  // low bits of the raw address are therefore nearly constant -- shifting them into place would
+  // leave whole shards unused.
+  return shards_[HashUtil::MixHash64(reinterpret_cast<uintptr_t>(p.get())) % shards_.size()];
+}
+
 void WaitStateTracker::Track(const yb::ash::WaitStateInfoPtr& wait_state_ptr) {
-  std::lock_guard lock(mutex_);
-  entries_.emplace(wait_state_ptr);
+  // Null wait states carry no information, and consumers of GetWaitStates() skip them.
+  if (!wait_state_ptr) {
+    return;
+  }
+  auto& shard = ShardForPtr(wait_state_ptr);
+  std::lock_guard lock(shard.mutex);
+  shard.entries.emplace(wait_state_ptr);
 }
 
 void WaitStateTracker::Untrack(const yb::ash::WaitStateInfoPtr& ptr) {
-  std::lock_guard lock(mutex_);
-  entries_.erase(ptr);
+  if (!ptr) {
+    return;
+  }
+  auto& shard = ShardForPtr(ptr);
+  std::lock_guard lock(shard.mutex);
+  shard.entries.erase(ptr);
 }
 
 std::vector<yb::ash::WaitStateInfoPtr> WaitStateTracker::GetWaitStates() const {
-  std::lock_guard lock(mutex_);
-  return {entries_.begin(), entries_.end()};
+  // ASH is a statistical sampler and does not need a consistent cut across shards, so we snapshot
+  // one shard at a time and never hold more than a single shard's lock. Track/Untrack on the other
+  // shards proceed concurrently with sampling. Each wait state maps to a fixed shard, so it is
+  // neither dropped nor double-counted across the per-shard snapshots.
+  std::vector<yb::ash::WaitStateInfoPtr> result;
+  for (const auto& shard : shards_) {
+    std::lock_guard lock(shard.mutex);
+    result.insert(result.end(), shard.entries.begin(), shard.entries.end());
+  }
+  return result;
+}
+
+size_t WaitStateTracker::TEST_NumNonEmptyShards() const {
+  size_t result = 0;
+  for (const auto& shard : shards_) {
+    std::lock_guard lock(shard.mutex);
+    result += shard.entries.empty() ? 0 : 1;
+  }
+  return result;
 }
 
 WaitStateType GetWaitStateType(WaitStateCode code) {
@@ -593,6 +713,7 @@ WaitStateType GetWaitStateType(WaitStateCode code) {
     case WaitStateCode::kBackfillIndex_WaitForAFreeSlot:
     case WaitStateCode::kWaitForReadTime:
     case WaitStateCode::kBackfillIndex_WaitToBackfillTablet:
+    case WaitStateCode::kXCluster_WaitForSafeTime:
       return WaitStateType::kWaitOnCondition;
 
     case WaitStateCode::kCreatingNewTablet:
@@ -600,6 +721,7 @@ WaitStateType GetWaitStateType(WaitStateCode code) {
       return WaitStateType::kDiskIO;
 
     case WaitStateCode::kTransactionStatusCache_DoGetCommitData:
+    case WaitStateCode::kWaitForInternalYSQLQueryCompletion:
       return WaitStateType::kRPCWait;
 
     case WaitStateCode::kWaitForYSQLBackendsCatalogVersion:
@@ -613,7 +735,7 @@ WaitStateType GetWaitStateType(WaitStateCode code) {
     case WaitStateCode::kRemoteBootstrap_RateLimiter:
       return WaitStateType::kWaitOnCondition;
 
-    case WaitStateCode::kConflictResolution_ResolveConficts:
+    case WaitStateCode::kConflictResolution_ResolveConflicts:
       return WaitStateType::kRPCWait;
 
     case WaitStateCode::kLockedBatchEntry_Lock:
@@ -621,6 +743,7 @@ WaitStateType GetWaitStateType(WaitStateCode code) {
       return WaitStateType::kLock;
 
     case WaitStateCode::kRaft_WaitingForReplication:
+    case WaitStateCode::kRaft_WaitingForPipelinedReplication:
     case WaitStateCode::kRemoteBootstrap_StartRemoteSession:
     case WaitStateCode::kRemoteBootstrap_FetchData:
     case WaitStateCode::kXCluster_WaitingForGetChanges:
@@ -657,6 +780,7 @@ WaitStateType GetWaitStateType(WaitStateCode code) {
 
     case WaitStateCode::kRocksDB_RateLimiter:
     case WaitStateCode::kRocksDB_WaitForSubcompaction:
+    case WaitStateCode::kXCluster_RateLimiter:
       return WaitStateType::kWaitOnCondition;
 
     case WaitStateCode::kRocksDB_NewIterator:
@@ -672,7 +796,11 @@ WaitStateType GetWaitStateType(WaitStateCode code) {
     case WaitStateCode::kYBClient_WaitingOnDocDB:
     case WaitStateCode::kYBClient_LookingUpTablet:
     case WaitStateCode::kYBClient_WaitingOnMaster:
+    case WaitStateCode::kYBClient_WaitingForPipelinedWrites:
       return WaitStateType::kRPCWait;
+
+    case WaitStateCode::kVectorIndex_Search:
+      return WaitStateType::kCpu;
   }
   FATAL_INVALID_ENUM_VALUE(WaitStateCode, code);
 }
@@ -687,6 +815,7 @@ const char* GetWaitStateAuxDescription(WaitStateCode code) {
     case WaitStateCode::kYBClient_WaitingOnDocDB:
     case WaitStateCode::kYBClient_LookingUpTablet:
     case WaitStateCode::kYBClient_WaitingOnMaster:
+    case WaitStateCode::kYBClient_WaitingForPipelinedWrites:
     case WaitStateCode::kRetryableRequests_SaveToDisk:
     case WaitStateCode::kMVCC_WaitForSafeTime:
     case WaitStateCode::kLockedBatchEntry_Lock:
@@ -697,7 +826,7 @@ const char* GetWaitStateAuxDescription(WaitStateCode code) {
     case WaitStateCode::kWaitForYSQLBackendsCatalogVersion:
     case WaitStateCode::kWriteSysCatalogSnapshotToDisk:
     case WaitStateCode::kDumpRunningRpc_WaitOnReactor:
-    case WaitStateCode::kConflictResolution_ResolveConficts:
+    case WaitStateCode::kConflictResolution_ResolveConflicts:
     case WaitStateCode::kConflictResolution_WaitOnConflictingTxns:
     case WaitStateCode::kRemoteBootstrap_FetchData:
     case WaitStateCode::kRemoteBootstrap_StartRemoteSession:
@@ -708,6 +837,7 @@ const char* GetWaitStateAuxDescription(WaitStateCode code) {
     case WaitStateCode::kSnapshot_CleanupSnapshotDir:
     case WaitStateCode::kSnapshot_RestoreCheckpoint:
     case WaitStateCode::kRaft_WaitingForReplication:
+    case WaitStateCode::kRaft_WaitingForPipelinedReplication:
     case WaitStateCode::kRaft_ApplyingEdits:
     case WaitStateCode::kWAL_Append:
     case WaitStateCode::kWAL_Sync:
@@ -727,6 +857,9 @@ const char* GetWaitStateAuxDescription(WaitStateCode code) {
     case WaitStateCode::kRocksDB_CreateCheckpoint:
     case WaitStateCode::kXCluster_WaitingForGetChanges:
     case WaitStateCode::kBackfillIndex_WaitToBackfillTablet:
+    case WaitStateCode::kXCluster_RateLimiter:
+    case WaitStateCode::kXCluster_WaitForSafeTime:
+    case WaitStateCode::kVectorIndex_Search:
       return "This contains tablet ID.";
 
     case WaitStateCode::kYCQL_Parse:
@@ -739,18 +872,27 @@ const char* GetWaitStateAuxDescription(WaitStateCode code) {
     case WaitStateCode::kWaitingOnTServer:
       return "Name of the PgClient - TServer RPC.";
 
-    case WaitStateCode::kYSQLReserved:
     case WaitStateCode::kCatalogRead:
-    case WaitStateCode::kIndexRead:
-    case WaitStateCode::kTableRead:
-    case WaitStateCode::kStorageFlush:
     case WaitStateCode::kCatalogWrite:
-    case WaitStateCode::kIndexWrite:
+      return "OID of the catalog relation which is read or written. It is empty when a single "
+             "request covers more than one catalog relation, which is the case for the catalog "
+             "prefetching done when a connection starts.";
+
+    case WaitStateCode::kTableRead:
     case WaitStateCode::kTableWrite:
+    case WaitStateCode::kIndexRead:
+    case WaitStateCode::kIndexWrite:
+    case WaitStateCode::kStorageFlush:
+      return "OID of the relation which the request is sent to. It is empty when a single "
+             "request covers more than one relation, which is the case for a flush of buffered "
+             "writes to several relations.";
+
+    case WaitStateCode::kYSQLReserved:
     case WaitStateCode::kTransactionCommit:
     case WaitStateCode::kTransactionTerminate:
     case WaitStateCode::kTransactionRollbackToSavepoint:
     case WaitStateCode::kTransactionCancel:
+    case WaitStateCode::kWaitForInternalYSQLQueryCompletion:
       return "";
   }
   FATAL_INVALID_ENUM_VALUE(WaitStateCode, code);
@@ -758,37 +900,60 @@ const char* GetWaitStateAuxDescription(WaitStateCode code) {
 
 namespace {
 
-WaitStateTracker flush_and_compaction_wait_states_tracker;
-WaitStateTracker raft_log_appender_wait_states_tracker;
-WaitStateTracker pg_shared_memory_perform_tracker;
-WaitStateTracker pg_shared_memory_acquire_object_lock_tracker;
-WaitStateTracker xcluster_poller_tracker;
-WaitStateTracker min_running_hybrid_time_tracker;
+// Resolves ash_pg_shared_memory_tracker_num_shards. -1 follows the same dynamic scheme as
+// GetDbBlockCacheNumShardBits(): one shard per effective core. NumEffectiveCPUs() is cgroup-aware,
+// so in a container this is the container's share and not the host's -- the reason a fixed default
+// is wrong at both ends of the range we ship to. Any other value is an explicit operator override.
+size_t GetPgSharedMemoryTrackerNumShards() {
+  const auto flag_value = FLAGS_ash_pg_shared_memory_tracker_num_shards;
+  if (flag_value >= 0) {
+    return static_cast<size_t>(flag_value);
+  }
+  // The shard index is a hash modulo the shard count, so unlike the block cache this does not
+  // need to be a power of two. The clamp also covers a nonsensical NumEffectiveCPUs().
+  return static_cast<size_t>(std::clamp(
+      NumEffectiveCPUs(), kMinWaitStateTrackerNumShards, kMaxWaitStateTrackerNumShards));
+}
+
+// The trackers below are created on first use rather than at static-initialization time, so that
+// the flag has been parsed by the time it is read. They are intentionally leaked: a Track/Untrack
+// from a thread that outlives static destruction must not touch a freed tracker.
+WaitStateTracker* CreatePgSharedMemoryTracker(const char* name) {
+  const auto num_shards = GetPgSharedMemoryTrackerNumShards();
+  LOG(INFO) << "ASH wait-state tracker " << name << " uses " << num_shards << " shard(s)";
+  return new WaitStateTracker(num_shards);
+}
 
 }  // namespace
 
 WaitStateTracker& FlushAndCompactionWaitStatesTracker() {
-  return flush_and_compaction_wait_states_tracker;
+  static auto* const tracker = new WaitStateTracker();
+  return *tracker;
 }
 
 WaitStateTracker& RaftLogWaitStatesTracker() {
-  return raft_log_appender_wait_states_tracker;
+  static auto* const tracker = new WaitStateTracker();
+  return *tracker;
 }
 
 WaitStateTracker& SharedMemoryPgPerformTracker() {
-  return pg_shared_memory_perform_tracker;
+  static auto* const tracker = CreatePgSharedMemoryTracker("pg_shared_memory_perform");
+  return *tracker;
 }
 
 WaitStateTracker& SharedMemoryPgAcquireObjectLockTracker() {
-  return pg_shared_memory_acquire_object_lock_tracker;
+  static auto* const tracker = CreatePgSharedMemoryTracker("pg_shared_memory_acquire_object_lock");
+  return *tracker;
 }
 
 WaitStateTracker& XClusterPollerTracker() {
-  return xcluster_poller_tracker;
+  static auto* const tracker = new WaitStateTracker();
+  return *tracker;
 }
 
 WaitStateTracker& MinRunningHybridTimeTracker() {
-  return min_running_hybrid_time_tracker;
+  static auto* const tracker = new WaitStateTracker();
+  return *tracker;
 }
 
 }  // namespace yb::ash

@@ -142,6 +142,7 @@ typedef enum pgssVersion
 	YB_PGSS_V1_10,
 	YB_V2_0_PGSS_V1_10,
 	YB_V2_1_PGSS_V1_10,
+	YB_V2_2_PGSS_V1_10,
 } pgssVersion;
 
 /*
@@ -205,6 +206,8 @@ typedef enum YbIntCounters
 	YB_INT_DOCDB_SEEKS,
 	YB_INT_DOCDB_NEXTS,
 	YB_INT_DOCDB_PREVS,
+	YB_INT_DOCDB_BLOOM_FILTER_USEFUL,
+	YB_INT_DOCDB_BLOOM_FILTER_CHECKED,
 
 	YB_INT_COUNTERS_LAST = YB_NUM_COUNTERS_INT
 } YbIntCounters;
@@ -419,7 +422,8 @@ static const struct config_enum_entry track_options[] =
 #define YB_HDR_DEFAULT_LATENCY_RES_MS 0.1
 #define YB_HDR_DEFAULT_BUCKET_FACTOR 16
 #define YB_HDR_DEFAULT_MAX_VALUE YB_HDR_DEFAULT_MAX_LATENCY_MS / YB_HDR_DEFAULT_LATENCY_RES_MS
-#define YB_DEFAULT_QTEXT_LIMIT_KB -1
+#define YB_DEFAULT_QTEXT_LIMIT_KB -1	/* max text file size read; -1 = no limit */
+#define YB_DEFAULT_MAX_QUERY_TEXT_LENGTH -1	/* max text bytes per entry; -1 = no limit */
 
 static int	pgss_max;			/* max # statements to track */
 static int	pgss_track;			/* tracking level */
@@ -440,6 +444,7 @@ static int64_t yb_hdr_max_value = YB_HDR_DEFAULT_MAX_VALUE; /* default hardcode 
 															 * latency_res */
 static struct hdr_histogram_bucket_config cfg;
 static int	yb_qtext_size_limit = YB_DEFAULT_QTEXT_LIMIT_KB;
+static int	yb_max_query_text_length = YB_DEFAULT_MAX_QUERY_TEXT_LENGTH;
 
 /*
  * yb_hdr_max_value is the integer representation of the max query latency we
@@ -482,6 +487,7 @@ PG_FUNCTION_INFO_V1(yb_pg_stat_statements_1_4);
 PG_FUNCTION_INFO_V1(yb_pg_stat_statements_1_10);
 PG_FUNCTION_INFO_V1(yb_2_0_pg_stat_statements_1_10);
 PG_FUNCTION_INFO_V1(yb_2_1_pg_stat_statements_1_10);
+PG_FUNCTION_INFO_V1(yb_2_2_pg_stat_statements_1_10);
 
 static void pgss_shmem_request(void);
 static void pgss_shmem_startup(void);
@@ -511,7 +517,8 @@ static void pgss_store(const char *query, uint64 queryId,
 					   const WalUsage *walusage,
 					   const struct JitInstrumentation *jitusage,
 					   JumbleState *jstate,
-					   bool yb_is_sensitive_stmt);
+					   bool yb_is_sensitive_stmt,
+					   YbInstrumentation *yb_stats);
 static void pg_stat_statements_internal(FunctionCallInfo fcinfo,
 										pgssVersion api_version,
 										bool showtext);
@@ -558,6 +565,8 @@ static char *yb_generate_normalized_backfill_query(YbBackfillIndexStmt *stmt,
 												   int *query_len_p);
 static void yb_pgss_mark_needs_normalization(uint64 queryId);
 static bool yb_pgss_needs_normalization(uint64 queryId);
+static char *yb_truncate_query_text(const char *query, int *query_len,
+									int encoding);
 
 /*
  * Module load callback
@@ -665,6 +674,19 @@ _PG_init(void)
 							MAX_KILOBYTES,
 							PGC_SUSET,
 							GUC_UNIT_KB,
+							NULL,
+							NULL,
+							NULL);
+
+	DefineCustomIntVariable("pg_stat_statements.yb_max_query_text_length",
+							"Sets the maximum length in bytes of the query text stored for each statement.",
+							"Longer texts are truncated and end with \"...\". -1 stores texts in full.",
+							&yb_max_query_text_length,
+							YB_DEFAULT_MAX_QUERY_TEXT_LENGTH,
+							-1,
+							INT_MAX / 2,
+							PGC_SUSET,
+							GUC_UNIT_BYTE,
 							NULL,
 							NULL,
 							NULL);
@@ -1457,6 +1479,14 @@ pgss_post_parse_analyze(ParseState *pstate, Query *query, JumbleState *jstate)
 	if (prev_post_parse_analyze_hook)
 		prev_post_parse_analyze_hook(pstate, query, jstate);
 
+	/*
+	 * YB: Mark before the tracking check.  A query parsed while it is not
+	 * tracked, such as one prepared under track = 'none' or nested under
+	 * track = 'top', can still be executed while tracked.
+	 */
+	if (jstate && jstate->clocations_count > 0)
+		yb_pgss_mark_needs_normalization(query->queryId);
+
 	/* Safety check... */
 	if (!pgss || !pgss_hash || !pgss_enabled(exec_nested_level))
 		return;
@@ -1481,8 +1511,6 @@ pgss_post_parse_analyze(ParseState *pstate, Query *query, JumbleState *jstate)
 	 * anyway, so there's no need for an early entry.
 	 */
 	if (jstate && jstate->clocations_count > 0)
-	{
-		yb_pgss_mark_needs_normalization(query->queryId);
 		pgss_store(pstate->p_sourcetext,
 				   query->queryId,
 				   query->stmt_location,
@@ -1494,8 +1522,8 @@ pgss_post_parse_analyze(ParseState *pstate, Query *query, JumbleState *jstate)
 				   NULL,
 				   NULL,
 				   jstate,
-				   false /* yb_is_sensitive_stmt */ );
-	}
+				   false /* yb_is_sensitive_stmt */ ,
+				   NULL /* yb_stats */ );
 }
 
 /*
@@ -1581,7 +1609,8 @@ pgss_planner(Query *parse,
 				   &walusage,
 				   NULL,
 				   NULL,
-				   false /* yb_is_sensitive_stmt */ );
+				   false /* yb_is_sensitive_stmt */ ,
+				   NULL /* yb_stats */ );
 	}
 	else
 	{
@@ -1701,7 +1730,8 @@ pgss_ExecutorEnd(QueryDesc *queryDesc)
 				   &queryDesc->totaltime->walusage,
 				   queryDesc->estate->es_jit ? &queryDesc->estate->es_jit->instr : NULL,
 				   NULL,
-				   false /* yb_is_sensitive_stmt */ );
+				   false /* yb_is_sensitive_stmt */ ,
+				   &queryDesc->yb_query_stats->yb_instr);
 	}
 
 	if (prev_ExecutorEnd)
@@ -1724,6 +1754,8 @@ pgss_ProcessUtility(PlannedStmt *pstmt, const char *queryString,
 	uint64		saved_queryId = pstmt->queryId;
 	int			saved_stmt_location = pstmt->stmt_location;
 	int			saved_stmt_len = pstmt->stmt_len;
+
+	bool		yb_is_backfill = IsA(parsetree, YbBackfillIndexStmt);
 
 	/*
 	 * Force utility statements to get queryId zero.  We do this even in cases
@@ -1829,7 +1861,7 @@ pgss_ProcessUtility(PlannedStmt *pstmt, const char *queryString,
 		 * For BACKFILL INDEX commands, generate a normalized query string so
 		 * that all backfill calls for the same index are aggregated.
 		 */
-		if (IsA(parsetree, YbBackfillIndexStmt))
+		if (yb_is_backfill)
 		{
 			char	   *norm_query;
 			int			norm_query_len;
@@ -1848,7 +1880,8 @@ pgss_ProcessUtility(PlannedStmt *pstmt, const char *queryString,
 					   &walusage,
 					   NULL,
 					   NULL,
-					   false /* yb_is_sensitive_stmt */ );
+					   false /* yb_is_sensitive_stmt */ ,
+					   YBGetUtilityOperationStats());
 			pfree(norm_query);
 		}
 		else
@@ -1864,7 +1897,8 @@ pgss_ProcessUtility(PlannedStmt *pstmt, const char *queryString,
 					   &walusage,
 					   NULL,
 					   NULL,
-					   true /* yb_is_sensitive_stmt */ );
+					   true /* yb_is_sensitive_stmt */ ,
+					   YBGetUtilityOperationStats());
 		}
 	}
 	else
@@ -1900,7 +1934,8 @@ pgss_store(const char *query, uint64 queryId,
 		   const WalUsage *walusage,
 		   const struct JitInstrumentation *jitusage,
 		   JumbleState *jstate,
-		   bool yb_is_sensitive_stmt)
+		   bool yb_is_sensitive_stmt,
+		   YbInstrumentation *yb_stats)
 {
 	pgssHashKey key;
 	pgssEntry  *entry;
@@ -1992,6 +2027,21 @@ pgss_store(const char *query, uint64 queryId,
 			 * with proper normalization on the next full parse cycle.
 			 */
 			goto done;
+		}
+
+		/*
+		 * YB: Enforce yb_max_query_text_length.  The truncated copy takes the
+		 * place of norm_query so that the code below stores and frees it.
+		 */
+		if (yb_max_query_text_length >= 0 &&
+			query_len > yb_max_query_text_length)
+		{
+			char	   *truncated = yb_truncate_query_text(norm_query ? norm_query : query,
+														   &query_len, encoding);
+
+			if (norm_query)
+				pfree(norm_query);
+			norm_query = truncated;
 		}
 
 		/* Append new query text to file with only shared lock held */
@@ -2136,31 +2186,27 @@ pgss_store(const char *query, uint64 queryId,
 
 		if (kind == PGSS_EXEC)
 		{
-			/*
-			 * YB: These stats are collected for both regular and utility
-			 * statements, unlike EXPLAIN
-			 */
-			YbInstrumentation yb_instr = {0};
+			if (yb_stats)
+			{
+				e->counters.yb_counters.counters[YB_INT_DOCDB_READ_RPCS] +=
+					yb_stats->tbl_reads.count + yb_stats->index_reads.count;
+				e->counters.yb_counters.counters[YB_INT_DOCDB_READ_OPS] +=
+					yb_stats->tbl_reads.ops_count + yb_stats->index_reads.ops_count;
+				e->counters.yb_counters.counters[YB_INT_DOCDB_WRITE_RPCS] +=
+					yb_stats->write_flushes.count;
+				e->counters.yb_counters.counters[YB_INT_DOCDB_WRITE_OPS] +=
+					yb_stats->tbl_writes + yb_stats->index_writes;
+				e->counters.yb_counters.counters[YB_INT_DOCDB_ROWS_SCANNED] +=
+					yb_stats->tbl_reads.rows_scanned + yb_stats->index_reads.rows_scanned;
+				e->counters.yb_counters.counters[YB_INT_DOCDB_ROWS_RETURNED] +=
+					yb_stats->tbl_reads.rows_received + yb_stats->index_reads.rows_received;
 
-			YbUpdateSessionStats((YbInstrumentation *) &yb_instr);
-			e->counters.yb_counters.counters[YB_INT_DOCDB_READ_RPCS] +=
-				yb_instr.tbl_reads.count + yb_instr.index_reads.count;
-			e->counters.yb_counters.counters[YB_INT_DOCDB_WRITE_RPCS] +=
-				yb_instr.write_flushes.count;
-			e->counters.yb_counters.counters[YB_INT_DOCDB_READ_OPS] +=
-				yb_instr.tbl_read_ops + yb_instr.index_read_ops;
-			e->counters.yb_counters.counters[YB_INT_DOCDB_WRITE_OPS] +=
-				yb_instr.tbl_writes + yb_instr.index_writes;
-			e->counters.yb_counters.counters[YB_INT_DOCDB_ROWS_SCANNED] +=
-				yb_instr.tbl_reads.rows_scanned + yb_instr.index_reads.rows_scanned;
-			e->counters.yb_counters.counters[YB_INT_DOCDB_ROWS_RETURNED] +=
-				yb_instr.tbl_reads.rows_received + yb_instr.index_reads.rows_received;
-
-			e->counters.yb_counters.counters_dbl[YB_DBL_CATALOG_WAIT_TIME_MS] +=
-				(yb_instr.catalog_reads.wait_time) / 1000000.0;
-			e->counters.yb_counters.counters_dbl[YB_DBL_DOCDB_WAIT_TIME_MS] +=
-				(yb_instr.tbl_reads.wait_time + yb_instr.write_flushes.wait_time +
-				 yb_instr.index_reads.wait_time) / 1000000.0;
+				e->counters.yb_counters.counters_dbl[YB_DBL_CATALOG_WAIT_TIME_MS] +=
+					(yb_stats->catalog_reads.wait_time) / 1000000.0;
+				e->counters.yb_counters.counters_dbl[YB_DBL_DOCDB_WAIT_TIME_MS] +=
+					(yb_stats->tbl_reads.wait_time + yb_stats->write_flushes.wait_time +
+					 yb_stats->index_reads.wait_time) / 1000000.0;
+			}
 
 			/* Update retry statistics, only after the statement has completed */
 			e->counters.yb_counters.counters[YB_INT_CONFLICT_RETRIES] +=
@@ -2169,32 +2215,40 @@ pgss_store(const char *query, uint64 queryId,
 				YbGetRetryCount(YB_TXN_RESTART_READ);
 			e->counters.yb_counters.counters[YB_INT_TOTAL_RETRIES] += YbGetTotalRetryCount();
 
-			if (yb_instr.read_metrics.version)
+			if (yb_stats && yb_stats->read_metrics.version)
 			{
 				e->counters.yb_counters.counters[YB_INT_DOCDB_OBSOLETE_ROWS_SCANNED] +=
-					yb_instr.read_metrics.counters[YB_STORAGE_COUNTER_DOCDB_OBSOLETE_KEYS_FOUND];
+					yb_stats->read_metrics.counters[YB_STORAGE_COUNTER_DOCDB_OBSOLETE_KEYS_FOUND];
 				e->counters.yb_counters.counters[YB_INT_DOCDB_SEEKS] +=
-					yb_instr.read_metrics.gauges[YB_STORAGE_GAUGE_REGULARDB_NUMBER_DB_SEEK];
+					yb_stats->read_metrics.gauges[YB_STORAGE_GAUGE_REGULARDB_NUMBER_DB_SEEK];
 				e->counters.yb_counters.counters[YB_INT_DOCDB_NEXTS] +=
-					yb_instr.read_metrics.gauges[YB_STORAGE_GAUGE_REGULARDB_NUMBER_DB_NEXT];
+					yb_stats->read_metrics.gauges[YB_STORAGE_GAUGE_REGULARDB_NUMBER_DB_NEXT];
 				e->counters.yb_counters.counters[YB_INT_DOCDB_PREVS] +=
-					yb_instr.read_metrics.gauges[YB_STORAGE_GAUGE_REGULARDB_NUMBER_DB_PREV];
+					yb_stats->read_metrics.gauges[YB_STORAGE_GAUGE_REGULARDB_NUMBER_DB_PREV];
+				e->counters.yb_counters.counters[YB_INT_DOCDB_BLOOM_FILTER_USEFUL] +=
+					yb_stats->read_metrics.gauges[YB_STORAGE_GAUGE_REGULARDB_BLOOM_FILTER_USEFUL];
+				e->counters.yb_counters.counters[YB_INT_DOCDB_BLOOM_FILTER_CHECKED] +=
+					yb_stats->read_metrics.gauges[YB_STORAGE_GAUGE_REGULARDB_BLOOM_FILTER_CHECKED];
 				e->counters.yb_counters.counters_dbl[YB_DBL_DOCDB_READ_TIME_MS] +=
-					yb_instr.read_metrics.events[YB_STORAGE_EVENT_QL_READ_LATENCY].sum / 1000.0;
+					yb_stats->read_metrics.events[YB_STORAGE_EVENT_QL_READ_LATENCY].sum / 1000.0;
 			}
 
-			if (yb_instr.write_metrics.version)
+			if (yb_stats && yb_stats->write_metrics.version)
 			{
 				e->counters.yb_counters.counters[YB_INT_DOCDB_OBSOLETE_ROWS_SCANNED] +=
-					yb_instr.write_metrics.counters[YB_STORAGE_COUNTER_DOCDB_OBSOLETE_KEYS_FOUND];
+					yb_stats->write_metrics.counters[YB_STORAGE_COUNTER_DOCDB_OBSOLETE_KEYS_FOUND];
 				e->counters.yb_counters.counters[YB_INT_DOCDB_SEEKS] +=
-					yb_instr.write_metrics.gauges[YB_STORAGE_GAUGE_REGULARDB_NUMBER_DB_SEEK];
+					yb_stats->write_metrics.gauges[YB_STORAGE_GAUGE_REGULARDB_NUMBER_DB_SEEK];
 				e->counters.yb_counters.counters[YB_INT_DOCDB_NEXTS] +=
-					yb_instr.write_metrics.gauges[YB_STORAGE_GAUGE_REGULARDB_NUMBER_DB_NEXT];
+					yb_stats->write_metrics.gauges[YB_STORAGE_GAUGE_REGULARDB_NUMBER_DB_NEXT];
 				e->counters.yb_counters.counters[YB_INT_DOCDB_PREVS] +=
-					yb_instr.write_metrics.gauges[YB_STORAGE_GAUGE_REGULARDB_NUMBER_DB_PREV];
+					yb_stats->write_metrics.gauges[YB_STORAGE_GAUGE_REGULARDB_NUMBER_DB_PREV];
+				e->counters.yb_counters.counters[YB_INT_DOCDB_BLOOM_FILTER_USEFUL] +=
+					yb_stats->write_metrics.gauges[YB_STORAGE_GAUGE_REGULARDB_BLOOM_FILTER_USEFUL];
+				e->counters.yb_counters.counters[YB_INT_DOCDB_BLOOM_FILTER_CHECKED] +=
+					yb_stats->write_metrics.gauges[YB_STORAGE_GAUGE_REGULARDB_BLOOM_FILTER_CHECKED];
 				e->counters.yb_counters.counters_dbl[YB_DBL_DOCDB_WRITE_TIME_MS] +=
-					yb_instr.write_metrics.events[YB_STORAGE_EVENT_QL_WRITE_LATENCY].sum / 1000.0;
+					yb_stats->write_metrics.events[YB_STORAGE_EVENT_QL_WRITE_LATENCY].sum / 1000.0;
 			}
 		}
 
@@ -2257,7 +2311,8 @@ pg_stat_statements_reset(PG_FUNCTION_ARGS)
 #define YB_PG_STAT_STATEMENTS_COLS_V1_10	44
 #define YB_V2_0_PG_STAT_STATEMENTS_COLS_V1_10	55
 #define YB_V2_1_PG_STAT_STATEMENTS_COLS_V1_10	61
-#define PG_STAT_STATEMENTS_COLS			61	/* maximum of above */
+#define YB_V2_2_PG_STAT_STATEMENTS_COLS_V1_10	63
+#define PG_STAT_STATEMENTS_COLS			63	/* maximum of above */
 
 /*
  * Retrieve statement statistics.
@@ -2295,6 +2350,16 @@ yb_2_1_pg_stat_statements_1_10(PG_FUNCTION_ARGS)
 	bool		showtext = PG_GETARG_BOOL(0);
 
 	pg_stat_statements_internal(fcinfo, YB_V2_1_PGSS_V1_10, showtext);
+
+	return (Datum) 0;
+}
+
+Datum
+yb_2_2_pg_stat_statements_1_10(PG_FUNCTION_ARGS)
+{
+	bool		showtext = PG_GETARG_BOOL(0);
+
+	pg_stat_statements_internal(fcinfo, YB_V2_2_PGSS_V1_10, showtext);
 
 	return (Datum) 0;
 }
@@ -2453,6 +2518,10 @@ pg_stat_statements_internal(FunctionCallInfo fcinfo,
 			break;
 		case YB_V2_1_PG_STAT_STATEMENTS_COLS_V1_10:
 			if (api_version != YB_V2_1_PGSS_V1_10)
+				elog(ERROR, "incorrect number of output arguments");
+			break;
+		case YB_V2_2_PG_STAT_STATEMENTS_COLS_V1_10:
+			if (api_version != YB_V2_2_PGSS_V1_10)
 				elog(ERROR, "incorrect number of output arguments");
 			break;
 		default:
@@ -2690,7 +2759,8 @@ pg_stat_statements_internal(FunctionCallInfo fcinfo,
 		}
 
 		if (api_version == YB_PGSS_V1_4 || api_version == YB_PGSS_V1_10 ||
-			api_version == YB_V2_0_PGSS_V1_10 || api_version == YB_V2_1_PGSS_V1_10)
+			api_version == YB_V2_0_PGSS_V1_10 || api_version == YB_V2_1_PGSS_V1_10 ||
+			api_version == YB_V2_2_PGSS_V1_10)
 		{
 			values[i++] = yb_get_histogram_jsonb_args(queryid,
 													  entry->key.userid,
@@ -2723,6 +2793,12 @@ pg_stat_statements_internal(FunctionCallInfo fcinfo,
 			values[i++] = Float8GetDatumFast(tmp.yb_counters.counters_dbl[YB_DBL_DOCDB_WRITE_TIME_MS]);
 		}
 
+		if (api_version >= YB_V2_2_PGSS_V1_10)
+		{
+			values[i++] = Int64GetDatumFast(tmp.yb_counters.counters[YB_INT_DOCDB_BLOOM_FILTER_USEFUL]);
+			values[i++] = Int64GetDatumFast(tmp.yb_counters.counters[YB_INT_DOCDB_BLOOM_FILTER_CHECKED]);
+		}
+
 		Assert(i == (api_version == PGSS_V1_0 ? PG_STAT_STATEMENTS_COLS_V1_0 :
 					 api_version == PGSS_V1_1 ? PG_STAT_STATEMENTS_COLS_V1_1 :
 					 api_version == PGSS_V1_2 ? PG_STAT_STATEMENTS_COLS_V1_2 :
@@ -2734,6 +2810,7 @@ pg_stat_statements_internal(FunctionCallInfo fcinfo,
 					 api_version == YB_PGSS_V1_10 ? YB_PG_STAT_STATEMENTS_COLS_V1_10 :
 					 api_version == YB_V2_0_PGSS_V1_10 ? YB_V2_0_PG_STAT_STATEMENTS_COLS_V1_10 :
 					 api_version == YB_V2_1_PGSS_V1_10 ? YB_V2_1_PG_STAT_STATEMENTS_COLS_V1_10 :
+					 api_version == YB_V2_2_PGSS_V1_10 ? YB_V2_2_PG_STAT_STATEMENTS_COLS_V1_10 :
 					 -1 /* fail if you forget to update this assert */ ));
 
 		tuplestore_putvalues(rsinfo->setResult, rsinfo->setDesc, values, nulls);
@@ -3811,20 +3888,12 @@ yb_get_histogram_jsonb_args(uint64 queryid, Oid userid, Oid dbid, bool top_level
 	dbid = dbid != InvalidOid ? dbid : MyDatabaseId;
 	pgssHashKey key;
 	pgssEntry  *entry;
-	bool		is_allowed_role = has_privs_of_role(GetUserId(), ROLE_PG_READ_ALL_STATS);
 
 	memset(&key, 0, sizeof(pgssHashKey));
 	key.queryid = queryid;
 	key.userid = userid;
 	key.dbid = dbid;
 	key.toplevel = top_level;
-
-	if (!is_allowed_role && userid != GetUserId())
-	{
-		ereport(ERROR,
-				(errmsg("insufficient privilege to read this query detail")));
-		PG_RETURN_DATUM(0);
-	}
 
 	entry = (pgssEntry *) hash_search(pgss_hash, &key, HASH_FIND, NULL);
 
@@ -4059,4 +4128,34 @@ yb_generate_normalized_backfill_query(YbBackfillIndexStmt *stmt,
 
 	*query_len_p = buf.len;
 	return buf.data;
+}
+
+/*
+ * YB: Truncate a query text to yb_max_query_text_length bytes without
+ * splitting a multibyte character, and append "..." to show the truncation,
+ * as upstream does for log_parameter_max_length and COPY error context.
+ * "query" need not be null-terminated.  Returns a palloc'd string and sets
+ * *query_len to its length.
+ */
+static char *
+yb_truncate_query_text(const char *query, int *query_len, int encoding)
+{
+	int			cliplen;
+	char	   *result;
+
+	/*
+	 * Length of the longest prefix of at most yb_max_query_text_length bytes
+	 * that ends on a character boundary. Upstream clips texts the same way,
+	 * via pg_mbcliplen, for track_activity_query_size and
+	 * log_parameter_max_length.
+	 */
+	cliplen = pg_encoding_mbcliplen(encoding, query, *query_len,
+									yb_max_query_text_length);
+
+	result = palloc(cliplen + 4);
+	memcpy(result, query, cliplen);
+	strcpy(result + cliplen, "...");
+
+	*query_len = cliplen + 3;
+	return result;
 }

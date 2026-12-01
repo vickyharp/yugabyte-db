@@ -4,7 +4,10 @@ package com.yugabyte.yw.forms;
 
 import io.swagger.annotations.ApiModel;
 import io.swagger.annotations.ApiModelProperty;
+import java.util.Map;
+import java.util.UUID;
 import java.util.function.Consumer;
+import lombok.AllArgsConstructor;
 import lombok.Data;
 import org.apache.commons.lang3.StringUtils;
 
@@ -26,6 +29,17 @@ public class AdditionalServicesStateData {
     @ApiModelProperty private Integer reportInterval;
 
     @ApiModelProperty private String preferPattern;
+
+    @ApiModelProperty private Boolean sigkillOnly;
+  }
+
+  @Data
+  @ApiModel
+  @AllArgsConstructor
+  public static class PerProviderState {
+    @ApiModelProperty private EarlyoomConfig config;
+
+    @ApiModelProperty private boolean earlyoomEnabled;
   }
 
   @ApiModelProperty("Configuration for earlyoom service.")
@@ -33,10 +47,12 @@ public class AdditionalServicesStateData {
 
   @ApiModelProperty private boolean earlyoomEnabled;
 
+  @ApiModelProperty("Configuration per provider")
+  private Map<UUID, PerProviderState> perProviderConfig;
+
   /**
    * Parse earlyoom config from command line args used for configuration.
    *
-   * @param enabled Whether earlyoom enabled or not now.
    * @param args Command line args used for earlyoom configuration.
    * @param ignoreErrors Whether to ignore errors during conversion (use default values instead)
    * @return
@@ -79,6 +95,8 @@ public class AdditionalServicesStateData {
           }
         } else if (key.equals("-r")) {
           parseInt("report interval", value, result::setReportInterval, ignoreErrors);
+        } else if (key.equals("-K")) {
+          result.setSigkillOnly(true);
         }
       }
     }
@@ -95,6 +113,9 @@ public class AdditionalServicesStateData {
     }
     if (config.getReportInterval() != null && config.getReportInterval() > 0) {
       sb.append(" -r ").append(config.getReportInterval());
+    }
+    if (config.getSigkillOnly() != null && config.getSigkillOnly().booleanValue()) {
+      sb.append(" -K");
     }
     return sb.toString().trim();
   }

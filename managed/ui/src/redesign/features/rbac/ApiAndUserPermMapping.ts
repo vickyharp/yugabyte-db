@@ -305,6 +305,14 @@ export const ApiPermissionMap = {
         requestType: ApiRequestType.POST,
         endpoint: '/universes/$uniUUID<[^/]+>/node_agents'
     },
+    UPGRADE_NODE_AGENT: {
+        requestType: ApiRequestType.POST,
+        endpoint: '/api/v2/customers/$cUUID<[^/]+>/universes/$uniUUID<[^/]+>/upgrade/node-agent'
+    },
+    MANAGE_CROSS_CLOUD_FEDERATION: {
+        requestType: ApiRequestType.POST,
+        endpoint: '/api/v2/customers/$cUUID<[^/]+>/universes/$uniUUID<[^/]+>/cross-cloud-federation'
+    },
     GET_PROVIDERS: { requestType: ApiRequestType.GET, endpoint: '/providers' },
     CREATE_PROVIDER: { requestType: ApiRequestType.POST, endpoint: '/providers' },
     GET_PROVIDER_BY_ID: {
@@ -543,7 +551,7 @@ export const ApiPermissionMap = {
     },
     RETRY_TASKS: {
         requestType: ApiRequestType.POST,
-        endpoint: '/tasks/$tUUID<[^/]+>/retry'
+        endpoint: '/api/v2/customers/$cUUID<[^/]+>/tasks/$tUUID<[^/]+>/retry'
     },
     ROLLBACK_TASKS: {
         requestType: ApiRequestType.POST,
@@ -711,6 +719,10 @@ export const ApiPermissionMap = {
         requestType: ApiRequestType.GET,
         endpoint: '/universes/$uniUUID<[^/]+>/status'
     },
+    GET_STATE_TRANSITION: {
+        requestType: ApiRequestType.GET,
+        endpoint: '/universes/$uniUUID<[^/]+>/state_transition'
+    },
 
     CREATE_SUPPORT_BUNDLE: {
         requestType: ApiRequestType.POST,
@@ -731,6 +743,26 @@ export const ApiPermissionMap = {
     DOWNLOAD_SUPPORT_BUNDLE: {
         requestType: ApiRequestType.GET,
         endpoint: '/universes/$uniUUID<[^/]+>/support_bundle/$sbUUID<[^/]+>/download'
+    },
+    CREATE_SUPPORT_BUNDLE_V2: {
+        requestType: ApiRequestType.POST,
+        endpoint: '/universes/$uniUUID<[^/]+>/support-bundles'
+    },
+    PAGE_LIST_SUPPORT_BUNDLES_V2: {
+        requestType: ApiRequestType.POST,
+        endpoint: '/universes/$uniUUID<[^/]+>/support-bundles/page'
+    },
+    ESTIMATE_SUPPORT_BUNDLE_V2: {
+        requestType: ApiRequestType.POST,
+        endpoint: '/universes/$uniUUID<[^/]+>/support-bundles/estimate-size'
+    },
+    DELETE_SUPPORT_BUNDLE_V2: {
+        requestType: ApiRequestType.DELETE,
+        endpoint: '/universes/$uniUUID<[^/]+>/support-bundles/$sbUUID<[^/]+>'
+    },
+    DOWNLOAD_SUPPORT_BUNDLE_V2: {
+        requestType: ApiRequestType.GET,
+        endpoint: '/universes/$uniUUID<[^/]+>/support-bundles/$sbUUID<[^/]+>/download'
     },
 
     GET_UNIVERSE_TABLES: {
@@ -781,7 +813,17 @@ export const ApiPermissionMap = {
 
     GET_UNIVERSE_PERF_ADVISOR_STATUS: {
       requestType: ApiRequestType.GET,
-      endpoint: '/pa_collector/$paUUID<[^/]+>/universes/$uniUUID<[^/]+>'
+      endpoint: '/universes/$uUUID<[^/]+>/pa_collector'
+    },
+
+    REGISTER_UNIVERSE_TO_PERF_ADVISOR: {
+      requestType: ApiRequestType.PUT,
+      endpoint: '/universes/$uUUID<[^/]+>/pa_collector/$paUUID<[^/]+>'
+    },
+
+    UNREGISTER_UNIVERSE_FROM_PERF_ADVISOR: {
+      requestType: ApiRequestType.DELETE,
+      endpoint: '/universes/$uUUID<[^/]+>/pa_collector'
     },
 
     MODIFY_BACKUP_STATE: {
@@ -828,6 +870,10 @@ export const ApiPermissionMap = {
     UPGRADE_UNIVERSE_RESTART: {
         requestType: ApiRequestType.POST,
         endpoint: '/universes/$uniUUID<[^/]+>/upgrade/restart'
+    },
+    UPGRADE_UNIVERSE_PROVISION_NODES: {
+        requestType: ApiRequestType.POST,
+        endpoint: '/universes/$uniUUID<[^/]+>/upgrade/provision_nodes'
     },
     UPGRADE_UNIVERSE_ROLLBACK: {
         requestType: ApiRequestType.POST,
@@ -1188,5 +1234,37 @@ export const ApiPermissionMap = {
     DELETE_TELEMETRY_PROVIDER_BY_ID : {
         requestType : ApiRequestType.DELETE,
         endpoint : '/telemetry_provider/$intUUID<[^/]+>'
+    },
+    EDIT_V2_UNIVERSE_PLACEMENT: {
+        requestType: ApiRequestType.POST,
+        endpoint: '/api/v2/customers/$cUUID<[^/]+>/universes/$uniUUID<[^/]+>/clusters'
+    },
+    EDIT_V2_UNIVERSE_CLUSTER: {
+        requestType: ApiRequestType.PUT,
+        endpoint: '/api/v2/customers/$cUUID<[^/]+>/universes/$uniUUID<[^/]+>'
+    },
+    ADD_V2_READ_REPLICA: {
+        requestType: ApiRequestType.POST,
+        endpoint: '/api/v2/customers/$cUUID<[^/]+>/universes/$uniUUID<[^/]+>/clusters'
+    },
+    DELETE_V2_READ_REPLICA: {
+        requestType: ApiRequestType.DELETE,
+        endpoint: '/api/v2/customers/$cUUID<[^/]+>/universes/$uniUUID<[^/]+>/clusters/$clsUUID<[^/]+>'
     }
 } satisfies ApiPermissionMapType;
+
+/**
+ * Returns the ApiPermissionMap entries for support-bundle operations,
+ * selecting v1 or v2 endpoints based on the UI runtime config flag.
+ */
+export const getSupportBundlePermissions = (useV2Api: boolean) => ({
+  create: useV2Api ? ApiPermissionMap.CREATE_SUPPORT_BUNDLE_V2 : ApiPermissionMap.CREATE_SUPPORT_BUNDLE,
+  delete: useV2Api ? ApiPermissionMap.DELETE_SUPPORT_BUNDLE_V2 : ApiPermissionMap.DELETE_SUPPORT_BUNDLE,
+  download: useV2Api
+    ? ApiPermissionMap.DOWNLOAD_SUPPORT_BUNDLE_V2
+    : ApiPermissionMap.DOWNLOAD_SUPPORT_BUNDLE,
+  list: useV2Api ? ApiPermissionMap.PAGE_LIST_SUPPORT_BUNDLES_V2 : ApiPermissionMap.GET_SUPPORT_BUNDLE,
+  estimate: useV2Api
+    ? ApiPermissionMap.ESTIMATE_SUPPORT_BUNDLE_V2
+    : ApiPermissionMap.CREATE_SUPPORT_BUNDLE
+});

@@ -16,13 +16,16 @@ package org.yb.ysqlconnmgr;
 import java.sql.Connection;
 import org.junit.Test;
 import org.junit.runner.RunWith;
+import org.yb.YBTestRunner;
 import org.yb.minicluster.MiniYBClusterBuilder;
+import org.yb.util.RequiresLinux;
 import org.yb.pgsql.ConnectionBuilder;
 import org.yb.pgsql.ConnectionEndpoint;
 import static org.yb.AssertionWrappers.assertTrue;
 import static org.yb.AssertionWrappers.fail;
 
-@RunWith(value = YBTestRunnerYsqlConnMgr.class)
+@RequiresLinux
+@RunWith(value = YBTestRunner.class)
 public class TestCorrectErrorMessage extends BaseYsqlConnMgr {
   private static final String CUSTOM_PG_HBA_CONFIG =
       "host    yugabyte    yugabyte   all   md5, " +
@@ -106,6 +109,25 @@ public class TestCorrectErrorMessage extends BaseYsqlConnMgr {
     } catch (Exception e) {
       // Match error message
       assertTrue("Wrong error message", e.getMessage().contains(WRONG_DB_ERR_STRING));
+    }
+
+    checkBrokenControlConnection();
+  }
+
+  // Logs in as a role that does not exist, with %08x and %% in its name.
+  // The FATAL message shows the name as it was sent.
+  @Test
+  public void testFormatCharsInLoginErrMsg() throws Exception {
+    final String user = "no_user_%08x.%08x.%08x.%08x_%%";
+    try (Connection connection =
+        getConnectionBuilder().withConnectionEndpoint(ConnectionEndpoint.YSQL_CONN_MGR)
+                              .withUser(user)
+                              .withPassword("yugabyte")
+                              .connect()) {
+      fail("Did not expect to login with a wrong username");
+    } catch (Exception e) {
+      assertTrue("Got wrong error message: " + e.getMessage(),
+                 e.getMessage().contains("role \"" + user + "\" does not exist"));
     }
 
     checkBrokenControlConnection();

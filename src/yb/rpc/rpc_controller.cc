@@ -78,16 +78,18 @@ void RpcController::Swap(RpcController* other) {
 void RpcController::Reset() {
   std::lock_guard l(lock_);
   if (call_) {
-    CHECK(finished());
+    CHECK(FinishedUnlocked());
   }
   call_.reset();
 }
 
 bool RpcController::finished() const {
-  if (call_) {
-    return call_->IsFinished();
-  }
-  return false;
+  std::lock_guard l(lock_);
+  return FinishedUnlocked();
+}
+
+bool RpcController::FinishedUnlocked() const {
+  return call_ && call_->IsFinished();
 }
 
 Status RpcController::status() const {
@@ -157,6 +159,11 @@ int32_t RpcController::call_id() const {
     return call_->call_id();
   }
   return -1;
+}
+
+bool RpcController::WasSent() const {
+  std::lock_guard l(lock_);
+  return call_ && call_->WasSent();
 }
 
 std::string RpcController::CallStateDebugString() const {

@@ -13,6 +13,13 @@
 
 #include "yb/yql/pggate/pg_txn_manager.h"
 
+#include <boost/multi_index/composite_key.hpp>
+#include <boost/multi_index/hashed_index.hpp>
+#include <boost/multi_index/member.hpp>
+#include <boost/multi_index/ordered_index.hpp>
+#include <boost/multi_index_container.hpp>
+#include <boost/tuple/tuple.hpp>
+
 #include "yb/common/common.pb.h"
 #include "yb/common/row_mark.h"
 #include "yb/common/transaction_priority.h"
@@ -36,6 +43,7 @@
 #include "yb/util/scope_exit.h"
 #include "yb/util/status.h"
 #include "yb/util/status_format.h"
+#include "yb/util/status_log.h"
 
 #include "yb/yql/pggate/pggate_flags.h"
 #include "yb/yql/pggate/pggate.h"
@@ -66,8 +74,8 @@ TAG_FLAG(ysql_yb_follower_reads_behavior_before_fixing_20482, advanced);
     VLOG(vlog_level) << __func__ << ": " << TxnStateDebugStr() \
                      << "; query: { " << ::yb::pggate::GetDebugQueryString(pg_callbacks_) << " }; "
 
-DECLARE_uint64(max_clock_skew_usec);
 DECLARE_bool(enable_object_locking_for_table_locks);
+DECLARE_bool(disable_global_object_locks);
 
 namespace {
 
@@ -152,10 +160,6 @@ tserver::ReadTimeManipulation GetActualReadTimeManipulator(
       return ensure_read_time
           ? tserver::ReadTimeManipulation::ENSURE_READ_TIME_IS_SET : manipulator;
 
-    case tserver::ReadTimeManipulation::RESTART:
-      DCHECK(!ensure_read_time);
-      return manipulator;
-
     case tserver::ReadTimeManipulation::ENSURE_READ_TIME_IS_SET:
       return manipulator;
 
@@ -170,14 +174,23 @@ tserver::ReadTimeManipulation GetActualReadTimeManipulator(
 
 DEPRECATE_FLAG(int32, pg_yb_session_timeout_ms, "02_2024");
 
-PgTxnManager::SerialNo::SerialNo()
-    : SerialNo(0, 0) {}
+PgTxnManager::SerialNo::SerialNo(std::atomic<uint64_t>& next_read_time_serial_no)
+    : next_read_time_serial_no_(next_read_time_serial_no),
+      txn_(0),
+      read_time_(0),
+      min_read_time_(0),
+      max_read_time_(0) {
+}
 
-PgTxnManager::SerialNo::SerialNo(uint64_t txn_serial_no, uint64_t read_time_serial_no)
-    : txn_(txn_serial_no),
-      read_time_(read_time_serial_no),
-      min_read_time_(read_time_),
-      max_read_time_(read_time_) {
+void PgTxnManager::SerialNo::Set(uint64_t txn_serial_no, uint64_t read_time_serial_no) {
+  txn_ = txn_serial_no;
+  read_time_ = min_read_time_ = max_read_time_ = read_time_serial_no;
+}
+
+uint64_t PgTxnManager::SerialNo::NextReadTimeSerialNo() {
+  // fetch_add returns the previous value, so the first allocated serial number is 1. This matches
+  // the historical behaviour where read time serial numbers started from 1.
+  return next_read_time_serial_no_.fetch_add(1, std::memory_order_acq_rel) + 1;
 }
 
 void PgTxnManager::SerialNo::IncTxn(
@@ -199,12 +212,12 @@ void PgTxnManager::SerialNo::IncTxn(
 }
 
 void PgTxnManager::SerialNo::IncReadTime() {
-  read_time_ = ++max_read_time_;
+  read_time_ = max_read_time_ = NextReadTimeSerialNo();
   VLOG(4) << "IncReadTime to " << max_read_time_;
 }
 
 void PgTxnManager::SerialNo::IncMaxReadTime() {
-  ++max_read_time_;
+  max_read_time_ = NextReadTimeSerialNo();
   VLOG(4) << "IncMaxReadTime to " << max_read_time_;
 }
 
@@ -227,8 +240,8 @@ void PgTxnManager::DEBUG_CheckOptionsForPerform(
   // Functions like YBCheckSharedCatalogCacheVersion, being executed outside scope of a
   // transaction block seem to issue custom selects on pg_yb_catalog_version table using
   // YBCPgNewSelect, skipping object locks. Skip the assertion for such cases for now.
-  if (!IsTableLockingEnabledForCurrentTxn() || options.ddl_mode() ||
-      options.use_catalog_session() || options.yb_non_ddl_txn_for_sys_tables_allowed() ||
+  if (!UsingObjectLocksLocally() || options.ddl_mode() ||
+      options.use_legacy_catalog_session() || options.yb_non_ddl_txn_for_sys_tables_allowed() ||
       YBCIsInitDbModeEnvVarSet() || !YBCIsLegacyModeForCatalogOps()) {
     return;
   }
@@ -239,22 +252,102 @@ void PgTxnManager::DEBUG_CheckOptionsForPerform(
 }
 #endif
 
-PgTxnManager::PgTxnManager(
-    PgClient* client, scoped_refptr<ClockBase> clock, YbcPgCallbacks pg_callbacks,
-    bool enable_table_locking)
-    : client_(client),
-      clock_(std::move(clock)),
-      pg_callbacks_(pg_callbacks),
-      enable_table_locking_(enable_table_locking) {}
+// Object locks acquired by the current transaction, so that a repeated request for a lock that is
+// already held can skip both the shared memory fastpath and the RPC. Postgres re-requests a lock
+// each time it re-opens a relation, since LockRelease drops postgres' local lock entry while DocDB
+// holds the lock until the transaction ends or the subtransaction is rolled back.
+//
+// Only weak (fastpath eligible) locks of the regular transaction are tracked. Each lock maps to the
+// first subtransaction that acquired it, which DocDB holds the lock under. DocDB only releases it
+// when that exact subtransaction is rolled back or the transaction ends. Rolling back a subtxn
+// erases the locks of all subtransactions with a greater or equal id, and all locks are cleared
+// when the transaction ends or the tserver is asked to restart it.
+//
+// If the transaction is aborted on the DocDB side, its lock owner registration is cleared, which
+// disables the shared state, and the locks are dropped the next time they are looked up. This
+// assumes the tserver doesn't register a new transaction for the session within the same postgres
+// transaction without pggate clearing the locks first, which holds for transaction restarts and
+// recreation (see RestartTransaction and ResetTxnAndSession).
+class PgTxnManager::HeldObjectLocks {
+ public:
+  [[nodiscard]] bool empty() const { return entries_.empty(); }
+  [[nodiscard]] size_t size() const { return entries_.size(); }
 
-bool PgTxnManager::ShouldEnableTableLocking() const {
-  VLOG_WITH_FUNC(1) << "enable_table_locking_: " << enable_table_locking_
-                    << " enable_object_locking_infra: " << enable_object_locking_infra;
-  return enable_table_locking_ && enable_object_locking_infra;
+  [[nodiscard]] bool Contains(
+      const YbcObjectLockId& lock_id, docdb::ObjectLockFastpathLockType lock_type) const {
+    const auto& by_lock = entries_.get<ByLockTag>();
+    return by_lock.find(boost::make_tuple(
+               lock_id.db_oid, lock_id.relation_oid, lock_id.object_oid, lock_id.object_sub_oid,
+               lock_type)) != by_lock.end();
+  }
+
+  // Keeps the existing entry if the lock is already recorded.
+  void Add(const docdb::ObjectLockFastpathRequest& request) { entries_.insert(request); }
+
+  void EraseStartingFromSubTransaction(SubTransactionId subtxn_id) {
+    auto& by_subtxn = entries_.get<BySubTransactionTag>();
+    by_subtxn.erase(by_subtxn.lower_bound(subtxn_id), by_subtxn.end());
+  }
+
+  void Clear() { entries_.clear(); }
+
+ private:
+  using Request = docdb::ObjectLockFastpathRequest;
+
+  struct ByLockTag;
+  struct BySubTransactionTag;
+
+  boost::multi_index_container<
+      Request,
+      boost::multi_index::indexed_by<
+          // Unique on the lock, i.e. all fields except subtxn_id.
+          boost::multi_index::hashed_unique<
+              boost::multi_index::tag<ByLockTag>,
+              boost::multi_index::composite_key<
+                  Request,
+                  boost::multi_index::member<Request, uint32_t, &Request::database_oid>,
+                  boost::multi_index::member<Request, uint32_t, &Request::relation_oid>,
+                  boost::multi_index::member<Request, uint32_t, &Request::object_oid>,
+                  boost::multi_index::member<Request, uint32_t, &Request::object_sub_oid>,
+                  boost::multi_index::member<
+                      Request, docdb::ObjectLockFastpathLockType, &Request::lock_type>>>,
+          boost::multi_index::ordered_non_unique<
+              boost::multi_index::tag<BySubTransactionTag>,
+              boost::multi_index::member<Request, SubTransactionId, &Request::subtxn_id>>>>
+      entries_;
+};
+
+PgTxnManager::PgTxnManager(
+    PgClient* client, YbcPgCallbacks pg_callbacks, bool backend_should_take_object_locks,
+    std::atomic<uint64_t>& next_read_time_serial_no)
+    : client_(client),
+      serial_no_(next_read_time_serial_no),
+      pg_callbacks_(pg_callbacks),
+      backend_should_take_object_locks_(backend_should_take_object_locks),
+      held_object_locks_(std::make_unique<HeldObjectLocks>()) {}
+
+bool PgTxnManager::UsingObjectLocksGloballyForCurrentTxn() const {
+  // Computed rather than latched. It cannot change under an open transaction: the gflags are fixed
+  // for the process, YBCIsObjectLockingLatchedForCurrTxn() is a snapshot PG takes once per
+  // transaction, and the one per-statement input, the autonomous DDL check in
+  // UsingObjectLocksLocally(), cannot change the result. With disable_global_object_locks true the
+  // result is false with or without it. Otherwise a transaction that latched the flag on runs its
+  // DDLs inside itself, so the check never fires.
+  VLOG_WITH_FUNC(1) << "object locks: " << UsingObjectLocksLocally()
+                    << " global locks disabled: " << FLAGS_disable_global_object_locks
+                    << " latched: " << YBCIsObjectLockingLatchedForCurrTxn();
+  return UsingObjectLocksLocally() && !FLAGS_disable_global_object_locks &&
+         YBCIsObjectLockingLatchedForCurrTxn();
 }
 
-bool PgTxnManager::IsTableLockingEnabledForCurrentTxn() const {
-  return using_table_locks_;
+// An autonomous DDL, which a transaction without global object locks runs in a separate DDL
+// transaction, takes no object locks. It also does not refresh its catalog cache on a new lock: it
+// reads the catalog at its own DDL transaction's read time, so a refresh would record the new
+// catalog version with entries from before it.
+bool PgTxnManager::UsingObjectLocksLocally() const {
+  // A transaction that reads the catalog as of yb_read_time takes none either (#34349, #29466).
+  return backend_should_take_object_locks_ && FLAGS_enable_object_locking_for_table_locks &&
+         !IsDdlModeWithSeparateTransaction() && !YBCIsHistoricalCatalogReadForCurrTxn();
 }
 
 PgTxnManager::~PgTxnManager() = default;
@@ -266,7 +359,7 @@ void PgTxnManager::Shutdown() {
   WARN_NOT_OK(AbortPlainTransaction(), "Failed to abort plain transaction during shutdown");
 }
 
-Status PgTxnManager::BeginTransaction(int64_t start_time) {
+Status PgTxnManager::BeginTransaction(int64_t start_time, uint64_t origination_time) {
   VLOG_TXN_STATE(2);
   if (YBCIsInitDbModeEnvVarSet()) {
     return Status::OK();
@@ -278,18 +371,18 @@ Status PgTxnManager::BeginTransaction(int64_t start_time) {
   }
 
   pg_txn_start_us_ = start_time;
-  // Table Locking auto flag can only go from off -> on. Not the other way around.
-  using_table_locks_ = using_table_locks_ || ShouldEnableTableLocking();
-  VLOG_WITH_FUNC(1) << "using_table_locks_: " << using_table_locks_;
+  origination_time_ = origination_time;
+  client_->SetOriginationHt(GetOriginationHt());
   // NOTE: Do not reset in_txn_blk_ when restarting txns internally
   // (i.e., via PgTxnManager::RecreateTransaction).
   in_txn_blk_ = false;
   return RecreateTransaction(SavePriority::kFalse);
 }
 
-Status PgTxnManager::RecreateTransaction() {
+Status PgTxnManager::RecreateTransaction(SetupPerformOptionsAccessorTag tag) {
   VLOG_TXN_STATE(2);
-  return RecreateTransaction(SavePriority::kTrue);
+  RETURN_NOT_OK(RecreateTransaction(SavePriority::kTrue));
+  return ResultToStatus(RestartTransactionForRetry(tag, RetryRequestPB::DEFAULT));
 }
 
 Status PgTxnManager::RecreateTransaction(SavePriority save_priority) {
@@ -309,10 +402,9 @@ PgIsolationLevel PgTxnManager::GetPgIsolationLevel() const {
   return pg_isolation_level_;
 }
 
-Status PgTxnManager::SetReadOnly(bool read_only) {
+void PgTxnManager::SetReadOnly(bool read_only) {
   read_only_ = read_only;
   VLOG(2) << __func__ << " set to " << read_only_;
-  return UpdateReadTimeForFollowerReadsIfRequired();
 }
 
 Status PgTxnManager::SetEnableTracing(bool tracing) {
@@ -320,36 +412,17 @@ Status PgTxnManager::SetEnableTracing(bool tracing) {
   return Status::OK();
 }
 
-Status PgTxnManager::UpdateFollowerReadsConfig(
+void PgTxnManager::UpdateFollowerReadsConfig(
     bool enable_follower_reads, int32_t session_staleness) {
   VLOG_TXN_STATE(2) << (enable_follower_reads ? "Enabling follower reads "
                                               : "Disabling follower reads ")
                     << " with staleness " << session_staleness << " ms";
-  enable_follower_reads_ = enable_follower_reads;
-  follower_read_staleness_ms_ = session_staleness;
-  return UpdateReadTimeForFollowerReadsIfRequired();
+  follower_read_staleness_ms_ =
+      enable_follower_reads ? std::optional<uint64_t>(session_staleness) : std::nullopt;
 }
 
-Status PgTxnManager::UpdateReadTimeForFollowerReadsIfRequired() {
-  if (enable_follower_reads_ && read_only_) {
-    constexpr uint64_t kMargin = 2;
-    RSTATUS_DCHECK(
-        follower_read_staleness_ms_ * 1000 > kMargin * FLAGS_max_clock_skew_usec,
-        InvalidArgument,
-        Format("Setting follower read staleness less than the $0 x max_clock_skew.", kMargin));
-    // Add a delta to the start point to lower the read point.
-    read_time_for_follower_reads_ = clock_->Now().AddMilliseconds(-follower_read_staleness_ms_);
-    VLOG_TXN_STATE(2) << "Updating read-time with staleness "
-                      << follower_read_staleness_ms_ << " to "
-                      << read_time_for_follower_reads_;
-  } else {
-    read_time_for_follower_reads_ = HybridTime();
-    VLOG_TXN_STATE(2) << "Resetting read-time."
-                      << (enable_follower_reads_ ? " Follower reads allowed."
-                                                 : " Follower reads DISallowed.")
-                      << (read_only_ ? " Is read-only" : " Is NOT read-only");
-  }
-  return Status::OK();
+bool PgTxnManager::UsesFollowerReads() const {
+  return follower_read_staleness_ms_ && read_only_;
 }
 
 Status PgTxnManager::SetDeferrable(bool deferrable) {
@@ -381,6 +454,12 @@ uint64_t PgTxnManager::NewPriority(YbcTxnPriorityRequirement txn_priority_requir
     return yb::kHighPriTxnUpperBound;
   }
 
+  if (txn_priority_requirement == kLowestPriority) {
+    // Ignores the priority bound GUCs on purpose: must stay below every other priority, including
+    // the regular range.
+    return yb::kRegularTxnLowerBound;
+  }
+
   if (txn_priority_requirement == kHigherPriorityRange) {
     return RandomUniformInt(txn_priority_highpri_lower_bound,
                             txn_priority_highpri_upper_bound);
@@ -392,7 +471,7 @@ uint64_t PgTxnManager::NewPriority(YbcTxnPriorityRequirement txn_priority_requir
 Status PgTxnManager::CalculateIsolation(
     bool read_only_op, YbcTxnPriorityRequirement txn_priority_requirement,
     IsLocalObjectLockOp is_local_object_lock_op) {
-  if (yb_ddl_transaction_block_enabled ? IsDdlModeWithSeparateTransaction() : IsDdlMode()) {
+  if (YBCIsDdlTransactionBlockEnabled() ? IsDdlModeWithSeparateTransaction() : IsDdlMode()) {
     VLOG_TXN_STATE(2);
     priority_ = NewPriority(txn_priority_requirement);
     return Status::OK();
@@ -408,11 +487,11 @@ Status PgTxnManager::CalculateIsolation(
   }
 
   // Force use of a docdb distributed txn for YSQL read only transactions involving savepoints when
-  // object locking feature is enabled (only for isolation != read committed case).
+  // the transaction takes object locks (only for isolation != read committed case).
   //
   // TODO(table-locks): Need to explicitly handle READ_COMMITTED case since YSQL internally bumps up
   // subtxn id for every statement. Else, every RC read-only txn would burn a docdb txn.
-  if (PREDICT_FALSE(IsTableLockingEnabledForCurrentTxn()) &&
+  if (UsingObjectLocksLocally() &&
       active_sub_transaction_id_ > kMinSubTransactionId &&
       pg_isolation_level_ != PgIsolationLevel::READ_COMMITTED) {
     read_only_op = false;
@@ -437,23 +516,6 @@ Status PgTxnManager::CalculateIsolation(
           : (pg_isolation_level_ == PgIsolationLevel::READ_COMMITTED
               ? IsolationLevel::READ_COMMITTED
               : IsolationLevel::SNAPSHOT_ISOLATION);
-  // Users can use the deferrable mode via:
-  // (1) DEFERRABLE READ ONLY setting in transaction blocks
-  // (2) SET yb_read_after_commit_visibility = 'deferred';
-  //
-  // The feature doesn't take affect for non-read only serializable isolation txns
-  // and fast-path transactions because they don't face read restart errors in the first place.
-  //
-  // (1) Serializable isolation txns don't face read restart errors because
-  //    they use the latest timestamp for reading.
-  // (2) Fast-path txns don't face read restart errors because
-  //    they pick a read time after conflict resolution.
-  // We already skip (2) because CalculateIsolation is not called for fast-path
-  //    (i.e., NON_TRANSACTIONAL).
-  need_defer_read_point_ =
-      ((read_only_ && deferrable_)
-        || yb_read_after_commit_visibility == YB_DEFERRED_READ_AFTER_COMMIT_VISIBILITY)
-      && docdb_isolation != IsolationLevel::SERIALIZABLE_ISOLATION;
 
   VLOG_TXN_STATE(2) << "DocDB isolation level: " << IsolationLevel_Name(docdb_isolation);
 
@@ -473,9 +535,9 @@ Status PgTxnManager::CalculateIsolation(
       (docdb_isolation == IsolationLevel::SNAPSHOT_ISOLATION ||
        docdb_isolation == IsolationLevel::READ_COMMITTED);
   skip_picking_isolation_level |= is_local_object_lock_op;
-  if (!skip_picking_isolation_level || (yb_ddl_transaction_block_enabled && IsDdlMode())) {
+  if (!skip_picking_isolation_level || (YBCIsDdlTransactionBlockEnabled() && IsDdlMode())) {
     if (IsDdlMode()) {
-      DCHECK(yb_ddl_transaction_block_enabled)
+      DCHECK(YBCIsDdlTransactionBlockEnabled())
           << "Unexpected DDL state found in plain transaction";
     }
 
@@ -492,9 +554,46 @@ Status PgTxnManager::CalculateIsolation(
   return Status::OK();
 }
 
-Status PgTxnManager::RestartTransaction() {
-  need_restart_ = true;
+Status PgTxnManager::RestartTransaction(SetupPerformOptionsAccessorTag tag) {
+  // The tserver releases all object locks of the transaction when it restarts it.
+  ClearHeldObjectLocks();
+  CapRetryReadLimits(VERIFY_RESULT(
+      RestartTransactionForRetry(tag, RetryRequestPB::REPLACE_DIST_TRANSACTION_ONLY)));
   return Status::OK();
+}
+
+Result<tserver::PgRestartTransactionForRetryResponsePB> PgTxnManager::RestartTransactionForRetry(
+    SetupPerformOptionsAccessorTag tag, RetryRequestPB::Kind kind) {
+  tserver::PgPerformOptionsPB options;
+  if (kind == RetryRequestPB::DEFAULT) {
+    RETURN_NOT_OK(SetupPerformOptions(
+        tag, options, NonTransactionalWrites::kFalse, /* read_time_action= */ {},
+        SkipReadTimeOptions::kTrue));
+  }
+  return client_->RestartTransactionForRetry(&options, kind);
+}
+
+void PgTxnManager::CapRetryReadLimits(const tserver::PgRestartTransactionForRetryResponsePB& resp) {
+  read_restart_retry_in_progress_ = true;
+  const auto global_limit = HybridTime::FromPB(resp.global_limit_ht());
+  if (!global_limit) {
+    return;
+  }
+  if (!retry_global_limit_cap_ || global_limit < retry_global_limit_cap_) {
+    retry_global_limit_cap_ = global_limit;
+  }
+  for (const auto& [tablet, local_limit] : resp.local_limits()) {
+    auto [it, inserted] = retry_local_limit_caps_.insert({tablet, local_limit});
+    if (!inserted) {
+      it->second = std::min(it->second, local_limit);
+    }
+  }
+}
+
+void PgTxnManager::ResetRetryReadLimitCaps() {
+  retry_global_limit_cap_ = HybridTime::kInvalid;
+  retry_local_limit_caps_.clear();
+  read_restart_retry_in_progress_ = false;
 }
 
 // Reset to a new read point. This corresponds to a new latest snapshot.
@@ -521,25 +620,18 @@ Status PgTxnManager::ResetTransactionReadPoint(bool is_catalog_snapshot) {
   read_time_manipulation_ = PREDICT_FALSE(FLAGS_ysql_rc_force_pick_read_time_on_pg_client)
       ? tserver::ReadTimeManipulation::ENSURE_READ_TIME_IS_SET
       : tserver::ReadTimeManipulation::NONE;
-  read_time_for_follower_reads_ = HybridTime();
-  RETURN_NOT_OK(UpdateReadTimeForFollowerReadsIfRequired());
   return Status::OK();
 }
 
 Status PgTxnManager::EnsureReadPoint() {
-  DCHECK(read_time_manipulation_ != tserver::ReadTimeManipulation::RESTART);
   read_time_manipulation_ = tserver::ReadTimeManipulation::ENSURE_READ_TIME_IS_SET;
   return Status::OK();
 }
 
-/* This is called when a read committed transaction wants to restart its read point */
-Status PgTxnManager::RestartReadPoint() {
-  read_time_manipulation_ = tserver::ReadTimeManipulation::RESTART;
+Status PgTxnManager::RestartReadPoint(SetupPerformOptionsAccessorTag tag) {
+  CapRetryReadLimits(VERIFY_RESULT(
+      RestartTransactionForRetry(tag, RetryRequestPB::FETCH_GLOBAL_LOCAL_LIMITS_ONLY)));
   return Status::OK();
-}
-
-bool PgTxnManager::IsRestartReadPointRequested() {
-  return read_time_manipulation_ == tserver::ReadTimeManipulation::RESTART;
 }
 
 void PgTxnManager::SetActiveSubTransactionId(SubTransactionId id) {
@@ -569,6 +661,9 @@ DdlMode PgTxnManager::GetDdlModeFromDdlState(
 
 Status PgTxnManager::FinishPlainTransaction(
     Commit commit, const std::optional<PgDdlCommitInfo>& ddl_commit_info) {
+  // A query can end the transaction its retried statement ran in (a procedure's COMMIT) and start
+  // another, whose reads must get full uncertainty windows.
+  ResetRetryReadLimitCaps();
   if (PREDICT_FALSE(IsDdlMode() && IsDdlModeWithSeparateTransaction())) {
     // GH #22353 - A DML txn must be aborted or committed only when there is no active DDL txn
     // (ie. after any active DDL txn has itself committed or aborted). Silently ignoring this
@@ -577,13 +672,16 @@ Status PgTxnManager::FinishPlainTransaction(
     LOG(WARNING) << "Received DML txn commit with DDL txn state active";
   }
 
+  ClearHeldObjectLocks();
   if (!txn_in_progress_) {
     VLOG_TXN_STATE(2) << "No transaction in progress, nothing to commit.";
     return Status::OK();
   }
 
   const auto is_read_only = isolation_level_ == IsolationLevel::NON_TRANSACTIONAL;
-  if (is_read_only && !PREDICT_FALSE(IsTableLockingEnabledForCurrentTxn())) {
+  if (is_read_only &&
+      (!UsingObjectLocksLocally() ||
+       client_->TryReleaseAllObjectLocksInSharedMemory())) {
     VLOG_TXN_STATE(2) << "This was a read-only transaction, nothing to commit.";
     ResetTxnAndSession();
     return Status::OK();
@@ -615,20 +713,19 @@ Status PgTxnManager::FinishPlainTransaction(
 }
 
 void PgTxnManager::ResetTxnAndSession() {
+  ClearHeldObjectLocks();
   txn_in_progress_ = false;
   isolation_level_ = IsolationLevel::NON_TRANSACTIONAL;
   priority_ = std::nullopt;
   IncTxnSerialNo();
 
-  enable_follower_reads_ = false;
+  follower_read_staleness_ms_.reset();
   read_only_ = false;
   has_writes_ = false;
   enable_tracing_ = false;
-  read_time_for_follower_reads_ = HybridTime();
-  snapshot_read_time_is_used_ = false;
+  crosstxn_snapshot_read_time_is_used_ = false;
   read_time_manipulation_ = tserver::ReadTimeManipulation::NONE;
   read_only_stmt_ = false;
-  need_defer_read_point_ = false;
   clamp_uncertainty_window_ = false;
 
   // GH #22353 - Ideally the reset of the ddl_state_ should happen without the if condition, but
@@ -674,8 +771,9 @@ Status PgTxnManager::ExitSeparateDdlTxnModeWithCommit(uint32_t db_oid, bool is_s
 
 Status PgTxnManager::ExitSeparateDdlTxnMode(const std::optional<PgDdlCommitInfo>& commit_info) {
   VLOG_TXN_STATE(2);
-  if (!((yb_ddl_transaction_block_enabled && IsDdlModeWithSeparateTransaction()) ||
-          (!yb_ddl_transaction_block_enabled && IsDdlMode()))) {
+  const auto ddl_txn_block_enabled = YBCIsDdlTransactionBlockEnabled();
+  if (!((ddl_txn_block_enabled && IsDdlModeWithSeparateTransaction()) ||
+          (!ddl_txn_block_enabled && IsDdlMode()))) {
     RSTATUS_DCHECK(
         !commit_info, IllegalState,
         "Commit separate ddl txn called when not in a separate DDL transaction");
@@ -735,70 +833,182 @@ std::string PgTxnManager::TxnStateDebugStr() const {
       isolation_level);
 }
 
-Status PgTxnManager::SetupPerformOptions(
-    SetupPerformOptionsAccessorTag, tserver::PgPerformOptionsPB* options,
-    std::optional<ReadTimeAction> read_time_action) {
-  if (!IsDdlModeWithSeparateTransaction() && !txn_in_progress_) {
-    IncTxnSerialNo();
+bool PgTxnManager::ShouldResetReadTime(std::optional<ReadTimeAction> read_time_action) const {
+  return read_time_action && *read_time_action == ReadTimeAction::RESET;
+}
+
+bool PgTxnManager::ShouldClamp() const {
+  return yb_read_after_commit_visibility == YB_RELAXED_READ_AFTER_COMMIT_VISIBILITY ||
+         clamp_uncertainty_window_;
+}
+
+Status PgTxnManager::CheckConflictsAcrossReadTimeOptions(
+    const tserver::PgPerformOptionsPB::ReadTimeOptionsPB& read_time_options,
+    std::optional<ReadTimeAction> read_time_action,
+    tserver::ReadTimeManipulation manipulation,
+    NonTransactionalWrites ops_has_non_transactional_writes) const {
+  const auto has_read_time = read_time_options.has_read_time();
+
+  if (read_restart_retry_in_progress_) {
+    RSTATUS_DCHECK(
+        !IsSerializableIsolation(), IllegalState,
+        "Serializable transactions do not face read restart errors.");
+    RSTATUS_DCHECK(
+        !ShouldDeferReadPoint(), IllegalState, "Deferred reads do not face read restart errors.");
+    RSTATUS_DCHECK(
+        !UsesFollowerReads(), IllegalState, "Follower reads do not face read restart errors.");
   }
-  const auto read_time_serial_no = serial_no_.read_time();
-  options->set_read_time_serial_no(read_time_serial_no);
-  options->set_read_time_serial_no_history_min(serial_no_.min_read_time());
-  if (snapshot_read_time_is_used_) {
-    if (auto i = explicit_snapshot_read_time_.find(read_time_serial_no);
-        i != explicit_snapshot_read_time_.end()) {
-      ReadHybridTime::FromUint64(i->second).ToPB(options->mutable_read_time());
+
+  if (ShouldResetReadTime(read_time_action) || ops_has_non_transactional_writes) {
+    RSTATUS_DCHECK(
+        manipulation != tserver::ReadTimeManipulation::ENSURE_READ_TIME_IS_SET, IllegalState,
+        "Reset picks the read time in the storage layer, incompatible with "
+        "ENSURE_READ_TIME_IS_SET which picks read time in the query layer");
+    RSTATUS_DCHECK(
+        !has_read_time, IllegalState,
+        "Non transactional writes must pick a read time in the storage layer.");
+    RSTATUS_DCHECK(
+        !UsesFollowerReads(), IllegalState,
+        "Follower reads are read only and do not occur with non transactional writes.");
+  }
+
+  if (IsSerializableIsolation()) {
+    RSTATUS_DCHECK(
+        !ShouldResetReadTime(read_time_action), IllegalState,
+        "Reset read time occurs under non-transactional isolation, not serializable.");
+    RSTATUS_DCHECK(
+        !has_read_time, IllegalState,
+        "Serializable transaction picks the read time in the storage layer and"
+        " hence cannot use a passed read time.");
+    RSTATUS_DCHECK(
+        manipulation != tserver::ReadTimeManipulation::ENSURE_READ_TIME_IS_SET, IllegalState,
+        "Serializable transaction picks the read time in the storage layer and"
+        " ENSURE_READ_TIME picks read time in the query layer.");
+    RSTATUS_DCHECK(
+        !UsesFollowerReads(), IllegalState,
+        "Follower reads are read only transactions and serializable is not applicable.");
+  }
+  return Status::OK();
+}
+
+void PgTxnManager::ClampCatalogReadTime(
+    tserver::PgPerformOptionsPB::ReadTimeOptionsPB& read_time_options) const {
+  // Clamp the uncertainty window for catalog reads.
+  //
+  // User table reads need an uncertainty window to guarantee read-after-commit-visibility because
+  // clock skew can cause a write's commit timestamp to exceed the reader's chosen read time.
+  //
+  // Catalog reads do not need this. Catalog operations use object locks (shared for reads,
+  // exclusive for writes) instead of relying solely on MVCC. A concurrent DDL writer must hold
+  // an exclusive lock, and the catalog reader can only acquire its shared lock after that
+  // exclusive lock is released. The lock release happens strictly after the DDL transaction
+  // commits, so it propagates the commit hybrid time. By the time the reader picks its catalog
+  // snapshot read time, that time is guaranteed to be >= the commit time of any concurrent DDL.
+  //
+  // The guarantee is also maintained when postgres uses AcceptInvalidationMessages instead of
+  // share locks: the exclusive lock release still propagates the commit time before invalidation
+  // messages are applied and a new catalog read time is chosen. The object lock release
+  // happens before postgres acknowledges the catalog write, maintaining the same guarantee.
+  //
+  // Without clamping, the uncertainty window causes spurious read restart errors on catalog
+  // tables that are unnecessary given the object-lock / invalidation-messages protocol.
+  read_time_options.set_clamp_uncertainty_window(true);
+}
+
+Status PgTxnManager::SetupReadTimeOptions(
+    tserver::PgPerformOptionsPB::ReadTimeOptionsPB& read_time_options,
+    std::optional<ReadTimeAction> read_time_action,
+    NonTransactionalWrites ops_has_non_transactional_writes,
+    SkipReadTimeOptions skip_read_time_options,
+    IsCatalogSnapshot is_catalog_snapshot) {
+  read_time_options.set_read_time_serial_no_history_min(serial_no_.min_read_time());
+
+  if (skip_read_time_options) {
+    // Not all RPCs target docdb data and hence do not need a read time.
+    // In fact, this might be too early to determine read time options.
+    // However, the RPC still needs to restart the transaction if necessary.
+    // Invalid read_time_serial_no skips read time logic on the proxy.
+    return Status::OK();
+  }
+
+  read_time_options.set_read_time_serial_no(serial_no_.read_time());
+  if (retry_global_limit_cap_) {
+    read_time_options.set_global_limit_cap_ht(retry_global_limit_cap_.ToUint64());
+    *read_time_options.mutable_local_limit_caps() = retry_local_limit_caps_;
+  }
+
+  // read_time may be set by
+  // - PgSession::SetReadTimeIfPresent.
+  // - cross txn snapshot mechanism below.
+  // cross txn snapshot does not apply to catalog snapshot.
+  if (crosstxn_snapshot_read_time_is_used_ && !is_catalog_snapshot) {
+    RETURN_NOT_OK(CheckConflictWithCrossTxnSnapshotTime(
+        read_time_action, ops_has_non_transactional_writes, read_time_options.has_read_time()));
+  }
+
+  const auto manipulation =
+      GetActualReadTimeManipulator(isolation_level_, read_time_manipulation_, read_time_action);
+  if (!IsDdlModeWithSeparateTransaction() && !is_catalog_snapshot) {
+    // The state in read_time_manipulation_ is only for kPlain transactions. And if YSQL switches to
+    // kDdl mode for sometime, we should keep read_time_manipulation_ as is so that once YSQL
+    // switches back to kPlain mode, the read_time_manipulation_ is not lost.
+    //
+    // read_time_manipulation_ is not intended for catalog ops but for user table ops.
+    read_time_manipulation_ = tserver::ReadTimeManipulation::NONE;
+  }
+
+  const auto need_defer_read_point = ShouldDeferReadPoint();
+
+  RETURN_NOT_OK(CheckConflictsAcrossReadTimeOptions(
+      read_time_options, read_time_action, manipulation, ops_has_non_transactional_writes));
+
+  if (ShouldResetReadTime(read_time_action)) {
+    read_time_options.mutable_read_time()->Clear();
+    return Status::OK();
+  }
+
+  if (ops_has_non_transactional_writes || read_time_options.has_read_time()) {
+    return Status::OK(); // Other read time options below do not apply.
+  }
+
+  // Catalog reads of a SERIALIZABLE transaction take a read time too, and the tserver serves them
+  // as snapshot reads: this is to avoid taking read intents and conflict resolution for catalog
+  // reads.
+  if (is_catalog_snapshot) {
+    ClampCatalogReadTime(read_time_options);
+    return Status::OK();
+  }
+
+  if (IsSerializableIsolation()) {
+    return Status::OK();
+  }
+
+  if (crosstxn_snapshot_read_time_is_used_) {
+    if (auto it = crosstxn_explicit_snapshot_read_time_.find(serial_no_.read_time());
+        it != crosstxn_explicit_snapshot_read_time_.end()) {
+      // i.e., the "USE SNAPSHOT" option is set with the CREATE REPLICATION SLOT command
+      ReadHybridTime::FromUint64(it->second).ToPB(read_time_options.mutable_read_time());
+      return Status::OK();
     }
-
-    RETURN_NOT_OK(CheckSnapshotTimeConflict());
-  }
-  options->set_isolation(isolation_level_);
-  options->set_ddl_mode(IsDdlMode());
-  options->set_ddl_use_regular_transaction_block(IsDdlModeWithRegularTransactionBlock());
-  options->set_yb_non_ddl_txn_for_sys_tables_allowed(yb_non_ddl_txn_for_sys_tables_allowed);
-  options->set_trace_requested(enable_tracing_);
-  options->set_txn_serial_no(serial_no_.txn());
-  options->set_active_sub_transaction_id(active_sub_transaction_id_);
-  options->set_xcluster_target_ddl_bypass(yb_xcluster_target_ddl_bypass);
-  options->set_pg_txn_start_us(pg_txn_start_us_);
-  options->set_is_using_table_locks(using_table_locks_);
-
-  if (use_saved_priority_) {
-    options->set_use_existing_priority(true);
-  } else if (priority_) {
-    options->set_priority(*priority_);
-  }
-  if (need_restart_) {
-    options->set_restart_transaction(true);
-    need_restart_ = false;
   }
 
-  // Do not clamp or defer read point when the read time is being reset
-  // because RESET => read time needs to be empty.
-  if (!(read_time_action && *read_time_action == ReadTimeAction::RESET)) {
-    // Do not clamp in the serializable case (or fast path write) since
-    // - SERIALIZABLE (and fast path) reads do not pick read time until they reach storage layer.
-    // - SERIALIZABLE (and fast path) reads do not observe read restarts anyways.
-    // Fast path writes are also referred to as NonTransactional writes.
-    if ((yb_read_after_commit_visibility == YB_RELAXED_READ_AFTER_COMMIT_VISIBILITY
-         || clamp_uncertainty_window_)
-        && isolation_level_ != IsolationLevel::SERIALIZABLE_ISOLATION
-        && !VERIFY_RESULT(TransactionHasNonTransactionalWrites())) {
-      // Can remove this check in the future since catalog session also clamps catalog_read_time.
-      RSTATUS_DCHECK(!options->use_catalog_session(), IllegalState,
-        "SetupPerformOptions cannot be called with use_catalog_session set.");
-      options->set_clamp_uncertainty_window(true);
-      read_time_manipulation_ = tserver::ReadTimeManipulation::NONE;
-      read_time_action.reset();
-    } else if (need_defer_read_point_) {
-      // Two ways to defer read point:
-      // 1. SET TRANSACTION READ ONLY DEFERRABLE
-      // 2. SET yb_read_after_commit_visibility = 'deferred'
-      options->set_defer_read_point(true);
-      // Setting read point at pg client. Reset other time manipulations.
-      read_time_manipulation_ = tserver::ReadTimeManipulation::NONE;
-      read_time_action.reset();
-    }
+  if (UsesFollowerReads()) {
+    read_time_options.mutable_follower_read_staleness_ms()->set_value(
+        static_cast<uint32_t>(*follower_read_staleness_ms_));
+    return Status::OK();
+  }
+
+  if (ShouldClamp()) {
+    read_time_options.set_clamp_uncertainty_window(true);
+    return Status::OK();
+  }
+
+  // Fast-path txns and serializable isolation transactions do not need deferred mode since they
+  // can't face read restart errors. We return early if ops_has_non_transactional_writes/
+  // IsSerializableIsolation().
+  if (need_defer_read_point) {
+    read_time_options.set_defer_read_point(true);
+    return Status::OK();
   }
 
   // In parallel execution (leader and workers), always pick read time on the proxy instead
@@ -808,32 +1018,55 @@ Status PgTxnManager::SetupPerformOptions(
   // no simultaneous operation should be performed before the response for the rpc is received.
   //
   // For serializable isolation, there is no read time.
-  if (pg_callbacks_.IsInParallelMode() &&
-      isolation_level_ != IsolationLevel::SERIALIZABLE_ISOLATION &&
-      !yb_skip_ensure_read_time_in_parallel_execution) {
-    read_time_manipulation_ = tserver::ReadTimeManipulation::ENSURE_READ_TIME_IS_SET;
+  if (!IsDdlModeWithSeparateTransaction() &&
+      (manipulation == tserver::ReadTimeManipulation::ENSURE_READ_TIME_IS_SET ||
+       (pg_callbacks_.IsInParallelMode() &&
+        !yb_skip_ensure_read_time_in_parallel_execution && !UsesFollowerReads()))) {
+    read_time_options.set_read_time_manipulation(
+        tserver::ReadTimeManipulation::ENSURE_READ_TIME_IS_SET);
   }
 
-  if (!IsDdlModeWithSeparateTransaction()) {
-    // The state in read_time_manipulation_ is only for kPlain transactions. And if YSQL switches to
-    // kDdl mode for sometime, we should keep read_time_manipulation_ as is so that once YSQL
-    // switches back to kDdl mode, the read_time_manipulation_ is not lost.
-    options->set_read_time_manipulation(
-        GetActualReadTimeManipulator(isolation_level_, read_time_manipulation_, read_time_action));
-    read_time_manipulation_ = tserver::ReadTimeManipulation::NONE;
+  return Status::OK();
+}
+
+Status PgTxnManager::SetupPerformOptions(
+    SetupPerformOptionsAccessorTag, tserver::PgPerformOptionsPB& options,
+    NonTransactionalWrites ops_has_non_transactional_writes,
+    std::optional<ReadTimeAction> read_time_action,
+    SkipReadTimeOptions skip_read_time_options, IsCatalogSnapshot is_catalog_snapshot) {
+  if (!IsDdlModeWithSeparateTransaction() && !txn_in_progress_) {
+    IncTxnSerialNo();
   }
-  if (read_time_for_follower_reads_) {
-    ReadHybridTime::SingleTime(read_time_for_follower_reads_).ToPB(options->mutable_read_time());
-    options->set_read_from_followers(true);
+  options.set_isolation(isolation_level_);
+  options.set_ddl_mode(IsDdlMode());
+  options.set_ddl_use_regular_transaction_block(IsDdlModeWithRegularTransactionBlock());
+  options.set_yb_non_ddl_txn_for_sys_tables_allowed(yb_non_ddl_txn_for_sys_tables_allowed);
+  options.set_trace_requested(enable_tracing_);
+  options.set_txn_serial_no(serial_no_.txn());
+  options.set_active_sub_transaction_id(active_sub_transaction_id_);
+  options.set_xcluster_target_ddl_bypass(yb_xcluster_target_ddl_bypass);
+  options.set_pg_txn_start_us(pg_txn_start_us_);
+  options.set_connected_database_oid(connected_database_oid_);
+  options.set_origination_ht(GetOriginationHt());
+  options.set_using_table_locks_globally(UsingObjectLocksGloballyForCurrentTxn());
+  options.set_using_table_locks_locally(UsingObjectLocksLocally());
+  options.set_uses_catalog_snapshot(is_catalog_snapshot);
+  // Follower reads are applicable on user tables and as such catalog ops bypass it.
+  options.set_read_from_followers(UsesFollowerReads() && !is_catalog_snapshot);
+
+  if (use_saved_priority_) {
+    options.set_use_existing_priority(true);
+  } else if (priority_) {
+    options.set_priority(*priority_);
   }
 
-  if (read_time_action && *read_time_action == ReadTimeAction::RESET) {
-    options->mutable_read_time()->Clear();
-  }
+  RETURN_NOT_OK(SetupReadTimeOptions(
+      *options.mutable_read_time_options(), read_time_action, ops_has_non_transactional_writes,
+      skip_read_time_options, is_catalog_snapshot));
 
-  options->set_force_global_transaction(yb_force_global_transaction);
-  options->set_force_tablespace_locality(yb_force_tablespace_locality);
-  options->set_force_tablespace_locality_oid(yb_force_tablespace_locality_oid);
+  options.set_force_global_transaction(yb_force_global_transaction);
+  options.set_force_tablespace_locality(yb_force_tablespace_locality);
+  options.set_force_tablespace_locality_oid(yb_force_tablespace_locality_oid);
   return Status::OK();
 }
 
@@ -869,7 +1102,7 @@ void PgTxnManager::IncTxnSerialNo() {
       pg_callbacks_.GetCatalogSnapshotReadPoint(
           0 /* table_oid*/, false /* create_if_not_exists */));
   active_sub_transaction_id_ = kMinSubTransactionId;
-  explicit_snapshot_read_time_.clear();
+  crosstxn_explicit_snapshot_read_time_.clear();
 }
 
 void PgTxnManager::DumpSessionState(YbcPgSessionState* session_data) {
@@ -884,8 +1117,7 @@ void PgTxnManager::DumpSessionState(YbcPgSessionState* session_data) {
 void PgTxnManager::RestoreSessionState(const YbcPgSessionState& session_data) {
   VLOG(2) << "RestoreSessionState: txn_serial_no=" << session_data.txn_serial_no
           << ", read_time_serial_no=" << session_data.read_time_serial_no;
-  serial_no_ =
-      SerialNo(session_data.txn_serial_no, session_data.read_time_serial_no);
+  serial_no_.Set(session_data.txn_serial_no, session_data.read_time_serial_no);
   active_sub_transaction_id_ = session_data.active_sub_transaction_id;
   VLOG_TXN_STATE(2);
 }
@@ -897,9 +1129,11 @@ YbcReadPointHandle PgTxnManager::GetCurrentReadPoint() const {
 YbcReadPointHandle PgTxnManager::GetMaxReadPoint() const { return serial_no_.max_read_time(); }
 
 TxnReadPoint PgTxnManager::GetCurrentReadPointState() const {
-  return TxnReadPoint{serial_no_.txn(), serial_no_.read_time(), clamp_uncertainty_window_};
+  return TxnReadPoint{serial_no_.txn(), serial_no_.read_time()};
 }
 
+// Requires that any pending buffered entities are flushed at
+// the current read point before restoring to read_point.
 Status PgTxnManager::RestoreReadPoint(YbcReadPointHandle read_point) {
   if (VLOG_IS_ON(2) || yb_debug_log_snapshot_mgmt) {
     LOG(INFO) << "Setting read time serial_no to : " << read_point
@@ -918,19 +1152,19 @@ Status PgTxnManager::RestoreReadPoint(const TxnReadPoint& saved_read_point) {
     }
     return Status::OK();
   }
-  clamp_uncertainty_window_ = saved_read_point.is_clamped;
   return RestoreReadPoint(saved_read_point.read_time_serial_no);
 }
 
 Result<YbcReadPointHandle> PgTxnManager::RegisterSnapshotReadTime(
     uint64_t read_time, bool use_read_time) {
-  RETURN_NOT_OK(CheckSnapshotTimeConflict());
+  RETURN_NOT_OK(CheckConflictWithCrossTxnSnapshotTime());
   const auto read_time_serial_no = serial_no_.read_time();
-  auto [it, inserted] = explicit_snapshot_read_time_.emplace(read_time_serial_no, read_time);
+  auto [it, inserted] =
+      crosstxn_explicit_snapshot_read_time_.emplace(read_time_serial_no, read_time);
   RSTATUS_DCHECK(
       inserted, IllegalState, "Current read point already has assigned snapshot read time");
   if (use_read_time) {
-    snapshot_read_time_is_used_ = true;
+    crosstxn_snapshot_read_time_is_used_ = true;
   }
   return it->first;
 }
@@ -938,25 +1172,28 @@ Result<YbcReadPointHandle> PgTxnManager::RegisterSnapshotReadTime(
 Result<std::string> PgTxnManager::ExportSnapshot(
     SetupPerformOptionsAccessorTag tag, const YbcPgTxnSnapshot& snapshot,
     std::optional<YbcReadPointHandle> explicit_read_time) {
-  RETURN_NOT_OK(CheckSnapshotTimeConflict());
+  RETURN_NOT_OK(CheckConflictWithCrossTxnSnapshotTime());
   tserver::PgExportTxnSnapshotRequestPB req;
   auto& snapshot_pb = *req.mutable_snapshot();
   snapshot_pb.set_db_oid(snapshot.db_id);
   snapshot_pb.set_isolation_level(snapshot.iso_level);
   snapshot_pb.set_read_only(snapshot.read_only);
-  std::optional<uint64_t> explicit_read_time_value;
+  std::optional<uint64_t> crosstxn_explicit_read_time_value;
   std::optional read_time_action{ReadTimeAction::ENSURE_IS_SET};
   if (explicit_read_time.has_value()) {
-    const auto i = explicit_snapshot_read_time_.find(*explicit_read_time);
-    RSTATUS_DCHECK(i != explicit_snapshot_read_time_.end(), IllegalState, "Bad read time handle");
-    explicit_read_time_value = i->second;
+    const auto i = crosstxn_explicit_snapshot_read_time_.find(*explicit_read_time);
+    RSTATUS_DCHECK(
+        i != crosstxn_explicit_snapshot_read_time_.end(), IllegalState, "Bad read time handle");
+    crosstxn_explicit_read_time_value = i->second;
     read_time_action.reset();
   }
   auto& options = *req.mutable_options();
-  RETURN_NOT_OK(SetupPerformOptions(tag, &options, read_time_action));
+  RETURN_NOT_OK(
+      SetupPerformOptions(tag, options, NonTransactionalWrites::kFalse, read_time_action));
 
-  if (explicit_read_time_value) {
-    ReadHybridTime::FromUint64(*explicit_read_time_value).ToPB(options.mutable_read_time());
+  if (crosstxn_explicit_read_time_value) {
+    ReadHybridTime::FromUint64(*crosstxn_explicit_read_time_value).ToPB(
+        options.mutable_read_time_options()->mutable_read_time());
   }
   auto res = client_->ExportTxnSnapshot(&req);
   if (res.ok()) {
@@ -967,11 +1204,11 @@ Result<std::string> PgTxnManager::ExportSnapshot(
 
 Result<YbcPgTxnSnapshot> PgTxnManager::ImportSnapshot(
     SetupPerformOptionsAccessorTag tag, std::string_view snapshot_id) {
-  RETURN_NOT_OK(CheckSnapshotTimeConflict());
+  RETURN_NOT_OK(CheckConflictWithCrossTxnSnapshotTime());
   tserver::PgPerformOptionsPB options;
-  RETURN_NOT_OK(SetupPerformOptions(tag, &options));
+  RETURN_NOT_OK(SetupPerformOptions(tag, options, NonTransactionalWrites::kFalse));
   const auto snapshot = VERIFY_RESULT(client_->ImportTxnSnapshot(snapshot_id, std::move(options)));
-  snapshot_read_time_is_used_ = true;
+  crosstxn_snapshot_read_time_is_used_ = true;
 
   return YbcPgTxnSnapshot{
       .db_id = snapshot.db_oid(),
@@ -979,9 +1216,11 @@ Result<YbcPgTxnSnapshot> PgTxnManager::ImportSnapshot(
       .read_only = snapshot.read_only()};
 }
 
-Status PgTxnManager::CheckSnapshotTimeConflict() const {
+Status PgTxnManager::CheckConflictWithCrossTxnSnapshotTime(
+    std::optional<ReadTimeAction> read_time_action,
+    NonTransactionalWrites ops_has_non_transactional_writes, bool has_read_time) const {
   SCHECK(
-      !read_time_for_follower_reads_, NotSupported,
+      !UsesFollowerReads(), NotSupported,
       "Cannot set both 'transaction snapshot' and 'yb_read_from_followers' in the same "
       "transaction.");
   SCHECK_EQ(
@@ -993,8 +1232,19 @@ Status PgTxnManager::CheckSnapshotTimeConflict() const {
       "transaction.");
   SCHECK(!IsDdlMode(), NotSupported, "Cannot run DDL with exported/imported snapshot.");
   SCHECK(
+      !IsSerializableIsolation(), NotSupported,
+      "Serializable transaction picks its own snapshot in the storage layer.");
+  SCHECK(
       !deferrable_,
       NotSupported, "Deferred read point can't be used with exported/imported snapshot.");
+  RSTATUS_DCHECK(
+      !read_restart_retry_in_progress_, IllegalState,
+      "Exported/imported snapshots must not be retried at a different read point.");
+  SCHECK(
+      !ShouldResetReadTime(read_time_action) && !ops_has_non_transactional_writes, NotSupported,
+      "Cannot pick a read time in the storage layer with exported/imported snapshot.");
+  SCHECK(
+      !has_read_time, NotSupported, "Cannot use a snapshot if a read time is already passed");
   return Status::OK();
 }
 
@@ -1009,17 +1259,18 @@ void PgTxnManager::ClearExportedTxnSnapshots() {
 
 Status PgTxnManager::RollbackToSubTransaction(
     SetupPerformOptionsAccessorTag tag, SubTransactionId id) {
+  held_object_locks_->EraseStartingFromSubTransaction(id);
   if (!txn_in_progress_) {
     VLOG_TXN_STATE(2) << "No transaction in progress, nothing to rollback.";
     return Status::OK();
   }
   if (isolation_level_ == IsolationLevel::NON_TRANSACTIONAL &&
-      !PREDICT_FALSE(IsTableLockingEnabledForCurrentTxn())) {
+      !UsingObjectLocksLocally()) {
     VLOG(4) << "This isn't a distributed transaction, so nothing to rollback.";
     return Status::OK();
   }
   tserver::PgPerformOptionsPB options;
-  RETURN_NOT_OK(SetupPerformOptions(tag, &options));
+  RETURN_NOT_OK(SetupPerformOptions(tag, options, NonTransactionalWrites::kFalse));
   return client_->RollbackToSubTransaction(id, &options);
 }
 
@@ -1032,10 +1283,16 @@ bool PgTxnManager::TryAcquireObjectLock(
     return false;
   }
 
+  if (IsObjectLockHeld(lock_id, lock_type)) {
+    DEBUG_ONLY(DEBUG_UpdateLastObjectLockingInfo());
+    return true;
+  }
+
   if (!client_->TryAcquireObjectLockInSharedMemory(
         active_sub_transaction_id_, lock_id, lock_type)) {
     return false;
   }
+  RecordObjectLockHeld(lock_id, lock_type);
   DEBUG_ONLY(DEBUG_UpdateLastObjectLockingInfo());
   return true;
 }
@@ -1050,11 +1307,56 @@ Status PgTxnManager::AcquireObjectLock(
       GetTxnPriorityRequirement(RowMarkType::ROW_MARK_ABSENT),
       IsLocalObjectLockOp(mode <= YbcObjectLockMode::YB_OBJECT_ROW_EXCLUSIVE_LOCK)));
   tserver::PgPerformOptionsPB options;
-  RETURN_NOT_OK(SetupPerformOptions(tag, &options));
+  RETURN_NOT_OK(SetupPerformOptions(
+      tag, options, NonTransactionalWrites::kFalse, /* read_time_action= */ {},
+      SkipReadTimeOptions::kTrue));
   RETURN_NOT_OK(client_->AcquireObjectLock(
       &options, lock_id, mode, is_session_lock, tablespace_oid));
+  // Session locks are released individually, and locks of a separate DDL transaction are released
+  // when that transaction ends, so only track transaction locks of the regular transaction.
+  if (!is_session_lock && !(IsDdlMode() && !IsDdlModeWithRegularTransactionBlock())) {
+    if (auto lock_type = docdb::MakeObjectLockFastpathLockType(TableLockType(mode))) {
+      RecordObjectLockHeld(lock_id, *lock_type);
+    }
+  }
   DEBUG_ONLY(DEBUG_UpdateLastObjectLockingInfo());
   return Status::OK();
+}
+
+bool PgTxnManager::IsObjectLockHeld(
+    const YbcObjectLockId& lock_id, docdb::ObjectLockFastpathLockType lock_type) {
+  if (held_object_locks_->empty()) {
+    return false;
+  }
+  // If the transaction was aborted on the DocDB side, the shared state is disabled and the locks
+  // recorded so far are no longer held.
+  if (!client_->IsObjectLockSharedStateEnabled()) {
+    VLOG_WITH_FUNC(2) << "Object lock shared state disabled, dropping "
+                      << held_object_locks_->size() << " held locks";
+    ClearHeldObjectLocks();
+    return false;
+  }
+  return held_object_locks_->Contains(lock_id, lock_type);
+}
+
+void PgTxnManager::RecordObjectLockHeld(
+    const YbcObjectLockId& lock_id, docdb::ObjectLockFastpathLockType lock_type) {
+  if (!client_->IsObjectLockSharedStateEnabled()) {
+    return;
+  }
+  held_object_locks_->Add({
+      .subtxn_id = active_sub_transaction_id_,
+      .database_oid = lock_id.db_oid,
+      .relation_oid = lock_id.relation_oid,
+      .object_oid = lock_id.object_oid,
+      .object_sub_oid = lock_id.object_sub_oid,
+      .lock_type = lock_type});
+}
+
+void PgTxnManager::ClearHeldObjectLocks() {
+  VLOG_IF_WITH_FUNC(2, !held_object_locks_->empty())
+      << "Clearing " << held_object_locks_->size() << " held object locks";
+  held_object_locks_->Clear();
 }
 
 void PgTxnManager::SetTransactionHasWrites() {
@@ -1080,17 +1382,24 @@ YbcTxnPriorityRequirement PgTxnManager::GetTxnPriorityRequirement(RowMarkType ro
     // catalog versions.
     //
     // We want ANALYZE DDLs spawned by auto-analyze to be pre-empted in case of such concurrent
-    // DDL conflicts. To achieve this, all regular DDL take a FOR KEY SHARE lock on the catalog
-    // version row with a high priority and ANALZYE spawned by auto-analyze takes a
-    // FOR UPDATE exclusive lock with a lower priority. Given DDLs run with fail-on-conflict
+    // DDL conflicts. To achieve this, all regular DDLs take a FOR KEY SHARE lock on the catalog
+    // version row with the highest priority and ANALYZE spawned by auto-analyze takes a
+    // FOR UPDATE exclusive lock with the lowest priority. Given DDLs run with fail-on-conflict
     // concurrency control, these priorities achieve the goal.
+    //
+    // The lowest priority is used for auto-analyze instead of the higher priority range because a
+    // DDL that joins an already started plain transaction block keeps the regular range priority
+    // picked by the first, non-DDL statement of that block, and would otherwise lose to
+    // auto-analyze.
+    //
+    // Regular DDLs keep the highest priority: since conflict resolution aborts the incoming
+    // transaction on a priority tie, a single priority shared by all DDLs makes concurrent DDL
+    // conflicts resolve in favour of the first writer, and keeps a plain user transaction from
+    // aborting a DDL.
     //
     // With object level locking, priorities are meaningless since DDLs don't rely on DocDB's
     // conflict resolution for concurrent DDLs.
-    if (!yb_use_internal_auto_analyze_service_conn)
-      return kHighestPriority;
-    else
-      return kHigherPriorityRange;
+    return yb_use_internal_auto_analyze_service_conn ? kLowestPriority : kHighestPriority;
   }
   if (GetPgIsolationLevel() == PgIsolationLevel::READ_COMMITTED) {
     return kHighestPriority;

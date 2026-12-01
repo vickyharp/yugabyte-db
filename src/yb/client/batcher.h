@@ -31,13 +31,23 @@
 //
 #pragma once
 
+#include <atomic>
+#include <optional>
+#include <map>
+#include <memory>
+#include <set>
+#include <string>
 #include <unordered_map>
 #include <vector>
+
+#include <boost/container/small_vector.hpp>
 
 #include "yb/ash/ash_fwd.h"
 
 #include "yb/client/async_rpc.h"
+#include "yb/client/client_utils.h"
 #include "yb/client/error_collector.h"
+#include "yb/client/request_id_allocator.h"
 #include "yb/client/transaction.h"
 
 #include "yb/common/consistent_read_point.h"
@@ -89,14 +99,6 @@ struct InFlightOpsGroupsWithMetadata {
   InFlightOpsTransactionMetadata metadata;
 };
 
-struct RequestDetails {
-  RetryableRequestId min_running_request_id;
-
-  explicit RequestDetails(RetryableRequestId min_running_request_id_) :
-      min_running_request_id(min_running_request_id_) {}
-};
-
-using BatcherRequestsMap = std::unordered_map<RetryableRequestId, RequestDetails>;
 
 class TxnBatcherIf {
  public:
@@ -109,6 +111,11 @@ class TxnBatcherIf {
       const internal::InFlightOps& ops,
       const std::optional<SubTransactionMetadataPB>& subtransaction_pb,
       const ReadHybridTime& used_read_time, const Status& status) = 0;
+
+  // Returns the flush failure that made this transaction abort itself, or an OK status if the
+  // transaction was not aborted this way. Operations that failed because of such an abort should
+  // report this status instead of their own kAborted error, which hides the actual failure reason.
+  virtual Status FlushAbortCause() = 0;
 
   // This function is used to init metadata of Write/Read request.
   // If we don't have enough information, then the function returns false and stores
@@ -125,8 +132,7 @@ class TxnBatcherIf {
 
 // Batcher state changes sequentially in the order listed below, with the exception that kAborted
 // could be reached from any state.
-YB_DEFINE_ENUM(
-    BatcherState,
+YB_DEFINE_ENUM(BatcherState,
     (kGatheringOps)       // Initial state, while we adding operations to the batcher.
     (kResolvingTablets)   // Flush was invoked on batcher, waiting until tablets for all operations
                           // are resolved and move to the next state.
@@ -216,6 +222,16 @@ class Batcher : public Runnable, public std::enable_shared_from_this<Batcher> {
   // associated transaction (if any) already expects them.
   void FlushAsync(StatusFunctor callback, IsWithinTransactionRetry is_within_transaction_retry);
 
+  // Lets local calls of this batcher time out at the deadline. holder keeps alive the data that
+  // the ops reference, apart from what the batcher owns.
+  void SetBuffersHolder(std::shared_ptr<void> holder) {
+    buffers_holder_ = std::move(holder);
+  }
+
+  const std::shared_ptr<void>& buffers_holder() const {
+    return buffers_holder_;
+  }
+
   CoarseTimePoint deadline() const {
     return deadline_;
   }
@@ -246,30 +262,19 @@ class Batcher : public Runnable, public std::enable_shared_from_this<Batcher> {
 
   const std::string& proxy_uuid() const;
 
-  const ClientId& client_id() const;
-
   MicrosTime rpcs_start_time_micros() const { return rpcs_start_time_micros_; }
 
   server::Clock* Clock() const;
 
-  std::pair<RetryableRequestId, RetryableRequestId> NextRequestIdAndMinRunningRequestId();
+  internal::RequestIdAllocation NextRequestIdAndMinRunningRequestId();
+
+  void RegisterRequest(const internal::RequestIdAllocation& request) {
+    retryable_requests_.insert(request);
+  }
 
   void RequestsFinished();
 
-  void RegisterRequest(
-      RetryableRequestId id, RetryableRequestId min_running_id) {
-    retryable_requests_.emplace(id, RequestDetails(min_running_id));
-  }
-
-  void MoveRequestDetailsFrom(const BatcherPtr& other, RetryableRequestId id);
-
-  const RequestDetails& GetRequestDetails(RetryableRequestId id) {
-    const auto it = retryable_requests_.find(id);
-    if (PREDICT_FALSE(it == retryable_requests_.end())) {
-      LOG(FATAL) << "Cannot find retryable request detail of id " << id;
-    }
-    return it->second;
-  }
+  void MoveRequestFrom(const BatcherPtr& other, const internal::RequestIdAllocation& request);
 
   void SetRejectionScoreSource(RejectionScoreSourcePtr rejection_score_source) {
     rejection_score_source_ = rejection_score_source;
@@ -332,7 +337,7 @@ class Batcher : public Runnable, public std::enable_shared_from_this<Batcher> {
 
   void FlushFinished();
   void AllLookupsDone();
-  std::shared_ptr<AsyncRpc> CreateRpc(
+  Result<std::shared_ptr<AsyncRpc>> CreateRpc(
       const BatcherPtr& self, RemoteTablet* tablet, const InFlightOpsGroup& group,
       bool allow_local_calls_in_curr_thread, bool need_consistent_read);
 
@@ -363,12 +368,18 @@ class Batcher : public Runnable, public std::enable_shared_from_this<Batcher> {
 
   void Run() override;
 
-  std::pair<std::map<PartitionKey, Status>, std::map<RetryableRequestId, Status>>
+  std::pair<std::map<PartitionKey, Status>, std::map<internal::RequestIdAllocation, Status>>
       CollectOpsErrors();
 
   void HandleAsyncWriteResponse(
       const LWOpIdPB& async_write_op_id, const RemoteTablet& tablet,
-      std::shared_ptr<tserver::TabletServerServiceProxy> ts_proxy);
+      const std::shared_ptr<const YBTable>& table, const ash::WaitStateInfoPtr& wait_state);
+
+  // Returns true if the operations in this batcher are configured to skip the intents DB.
+  // Because all operations within a single batch must share the exact same skip_intents
+  // behavior, this is efficiently determined by inspecting the protobuf request of just
+  // the first operation in the buffer.
+  bool SkipIntents() const;
 
   BatcherState state_ = BatcherState::kGatheringOps;
 
@@ -415,14 +426,9 @@ class Batcher : public Runnable, public std::enable_shared_from_this<Batcher> {
 
   RejectionScoreSourcePtr rejection_score_source_;
 
-  // Map to store retryable request ids used in current batcher.
-  // retryable_request_id => { min_running_request_id }
-  // When creating WriteRpc, new ids will be registered into this map.
-  // If the batcher has requests to be retried, request id is removed from current batcher
-  // and transmit to the retry batcher.
-  // At destruction of the batcher, all request ids in the map will be removed from the client
-  // running requests.
-  BatcherRequestsMap retryable_requests_;
+  // The retryable requests of the write RPCs of this batcher. A request moves to the retry
+  // batcher with the ops of a failed RPC, and the batcher finishes the ones left when destroyed.
+  std::set<internal::RequestIdAllocation> retryable_requests_;
 
   // Stores the time at which the read/write rpcs of this batcher are created. 'start_time_micros'
   // of launched WriteRpc/ReadRpc requests is set to this batcher's 'rpcs_start_time_micros_'.
@@ -434,6 +440,8 @@ class Batcher : public Runnable, public std::enable_shared_from_this<Batcher> {
 
   ThreadSafeArenaPtr arena_;
 
+  std::shared_ptr<void> buffers_holder_;
+
   // - For a session advisory lock request: the below points to
   //   the in-progress DocDB transaction, if any.
   // - For a transaction advisory lock request: the below points to
@@ -441,6 +449,9 @@ class Batcher : public Runnable, public std::enable_shared_from_this<Batcher> {
   std::optional<TransactionMetadata> background_transaction_meta_ = std::nullopt;
 
   std::optional<TransactionMetadata> object_locking_txn_meta_;
+
+  bool is_interested_in_single_rpc_used_read_time_{false};
+  std::optional<TabletReadTime> used_read_time_;
 
   DISALLOW_COPY_AND_ASSIGN(Batcher);
 };

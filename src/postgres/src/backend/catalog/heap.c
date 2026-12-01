@@ -1699,8 +1699,8 @@ heap_create_with_catalog(const char *relname,
 	 * while bootstrapping.
 	 *
 	 * YB NOTE:
-	 * For non-view system relations during YSQL upgrade, we do not need to do
-	 * anything.
+	 * For non-view/non-foreign-table system relations during YSQL upgrade,
+	 * we do not need to do anything.
 	 */
 	if (relkind != RELKIND_COMPOSITE_TYPE &&
 		relkind != RELKIND_TOASTVALUE &&
@@ -1710,7 +1710,8 @@ heap_create_with_catalog(const char *relname,
 					referenced;
 		ObjectAddresses *addrs;
 
-		if (!IsYsqlUpgrade || !is_system || relkind == RELKIND_VIEW)
+		if (!IsYsqlUpgrade || !is_system || relkind == RELKIND_VIEW ||
+			relkind == RELKIND_FOREIGN_TABLE)
 		{
 			ObjectAddressSet(myself, RelationRelationId, relid);
 
@@ -1996,29 +1997,9 @@ RemoveAttributeById(Oid relid, AttrNumber attnum)
 		/*
 		 * Change the column name to something that isn't likely to conflict
 		 */
-		if (IsYugaByteEnabled())
-		{
-			/*
-			 * TODO: Should be changed to CatalogTupleUpdate() when we are
-			 * able to update a row's primary key
-			 */
-
-			CatalogTupleDelete(attr_rel, tuple);
-
-			snprintf(newattname, sizeof(newattname),
-					 "........pg.dropped.%d........", attnum);
-			namestrcpy(&(attStruct->attname), newattname);
-
-			CatalogTupleInsert(attr_rel, tuple);
-		}
-		else
-		{
-			snprintf(newattname, sizeof(newattname),
-					 "........pg.dropped.%d........", attnum);
-			namestrcpy(&(attStruct->attname), newattname);
-
-			CatalogTupleUpdate(attr_rel, &tuple->t_self, tuple);
-		}
+		snprintf(newattname, sizeof(newattname),
+				 "........pg.dropped.%d........", attnum);
+		namestrcpy(&(attStruct->attname), newattname);
 
 		/* clear the missing value if any */
 		if (attStruct->atthasmissing)
@@ -2042,6 +2023,8 @@ RemoveAttributeById(Oid relid, AttrNumber attnum)
 			tuple = heap_modify_tuple(tuple, RelationGetDescr(attr_rel),
 									  valuesAtt, nullsAtt, replacesAtt);
 		}
+
+		CatalogTupleUpdate(attr_rel, &tuple->t_self, tuple);
 	}
 
 	/*

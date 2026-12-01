@@ -52,7 +52,6 @@ import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.UUID;
-import java.util.stream.Collectors;
 import lombok.extern.slf4j.Slf4j;
 import org.apache.commons.lang3.StringUtils;
 import org.yb.CommonTypes.TableType;
@@ -87,8 +86,7 @@ public class TableManager extends DevopsBase {
     Region region = Region.get(primaryCluster.userIntent.regionList.get(0));
     UserIntent userIntent = primaryCluster.userIntent;
     Provider provider = Provider.get(region.getProvider().getUuid());
-
-    String accessKeyCode = userIntent.accessKeyCode;
+    String accessKeyCode = userIntent.getAccessKeyCodeForProvider(provider.getUuid());
     AccessKey accessKey = AccessKey.get(region.getProvider().getUuid(), accessKeyCode);
     List<String> commandArgs = new ArrayList<>();
     Map<String, String> extraVars = CloudInfoInterface.fetchEnvVars(provider);
@@ -109,13 +107,12 @@ public class TableManager extends DevopsBase {
       // Populate the map so that we use the correct SSH Keys for the different
       // nodes in different clusters.
       for (Cluster cluster : universe.getUniverseDetails().clusters) {
-        UserIntent clusterUserIntent = cluster.userIntent;
-        Provider clusterProvider =
-            Provider.getOrBadRequest(UUID.fromString(clusterUserIntent.provider));
-        AccessKey accessKeyForCluster =
-            AccessKey.getOrBadRequest(clusterProvider.getUuid(), clusterUserIntent.accessKeyCode);
         Collection<NodeDetails> nodesInCluster = universe.getNodesInCluster(cluster.uuid);
         for (NodeDetails nodeInCluster : nodesInCluster) {
+          UUID providerUUID = cluster.getProviderUUIDForNode(nodeInCluster);
+          String nodeAccessKeyCode = cluster.userIntent.getAccessKeyCodeForProvider(providerUUID);
+          AccessKey accessKeyForCluster =
+              AccessKey.getOrBadRequest(providerUUID, nodeAccessKeyCode);
           if (nodeInCluster.cloudInfo.private_ip != null
               && !nodeInCluster.cloudInfo.private_ip.equals("null")) {
             ipToSshKeyPath.put(
@@ -126,17 +123,11 @@ public class TableManager extends DevopsBase {
     }
 
     List<NodeDetails> tservers = universe.getTServers();
-    // Verify if secondary IPs exist. If so, create map.
+    // Map secondary IPs to primary IPs, if the tservers have any.
     boolean legacyNet =
         universe.getConfig().getOrDefault(Universe.DUAL_NET_LEGACY, "true").equals("true");
-    if (tservers.get(0).cloudInfo.secondary_private_ip != null
-        && !tservers.get(0).cloudInfo.secondary_private_ip.equals("null")
-        && !legacyNet) {
-      secondaryToPrimaryIP =
-          tservers.stream()
-              .collect(
-                  Collectors.toMap(
-                      t -> t.cloudInfo.secondary_private_ip, t -> t.cloudInfo.private_ip));
+    if (!legacyNet) {
+      secondaryToPrimaryIP = Util.getSecondaryToPrivateIps(tservers);
     }
 
     commandArgs.add(PY_WRAPPER);

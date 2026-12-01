@@ -182,6 +182,7 @@ static char *pgdata_native;
 
 static char *yb_system_views_file;
 static char *yb_system_functions_file;
+static char *yb_global_views_file;
 
 /* defaults */
 static int	n_connections = 10;
@@ -1558,6 +1559,12 @@ setup_auth(FILE *cmdfd)
 		 * ensure passwords are not publicly visible.
 		 */
 		"REVOKE ALL ON pg_authid FROM public;\n\n",
+
+		/*
+		 * YB: The password history table stores password hashes
+		 * and must not be publicly readable.
+		 */
+		"REVOKE ALL ON pg_yb_password_history FROM public;\n\n",
 		NULL
 	};
 
@@ -2139,6 +2146,23 @@ make_system_platform(FILE *cmdfd)
 	};
 
 	for (line = system_platform_setup; *line; line++)
+		PG_CMD_PUTS(*line);
+}
+
+/*
+ * Create yb_system database used by LISTEN/NOTIFY infrastructure.
+ */
+static void
+make_yb_system(FILE *cmdfd)
+{
+	const char *const *line;
+	static const char *const yb_system_setup[] = {
+		"CREATE DATABASE yb_system;\n\n",
+		"COMMENT ON DATABASE yb_system IS 'system database for YugabyteDB internal use';\n\n",
+		NULL,
+	};
+
+	for (line = yb_system_setup; *line; line++)
 		PG_CMD_PUTS(*line);
 }
 
@@ -2761,6 +2785,7 @@ setup_data_file_paths(void)
 
 	set_input(&yb_system_functions_file, "yb_system_functions.sql");
 	set_input(&yb_system_views_file, "yb_system_views.sql");
+	set_input(&yb_global_views_file, "yb_global_views.sql");
 
 	if (show_setting || debug)
 	{
@@ -2793,6 +2818,7 @@ setup_data_file_paths(void)
 	{
 		check_input(yb_system_functions_file);
 		check_input(yb_system_views_file);
+		check_input(yb_global_views_file);
 	}
 }
 
@@ -3132,6 +3158,9 @@ initialize_data_directory(void)
 
 	enable_pg_stat_statements(cmdfd);
 
+	if (IsYugaByteGlobalClusterInitdb())
+		setup_run_file(cmdfd, yb_global_views_file);
+
 	/*
 	 * YB: we used to skip the call of vacuum_db() because we don't need
 	 * to vacuum in YB. As of 04/30/2024, we want to ANALYZE catalog tables
@@ -3163,6 +3192,7 @@ initialize_data_directory(void)
 		{
 			make_yugabyte(cmdfd);
 			make_system_platform(cmdfd);
+			make_yb_system(cmdfd);
 		}
 	}
 
@@ -3175,6 +3205,9 @@ initialize_data_directory(void)
 int
 main(int argc, char *argv[])
 {
+	/* YB: This should be done as the first thing after process start. */
+	YBSetParentDeathSignal();
+
 	if (IsYugaByteGlobalClusterInitdb() || IsYugaByteLocalNodeInitdb())
 		YBSetInitDbModeEnvVar();
 

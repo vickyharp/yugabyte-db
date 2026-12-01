@@ -46,6 +46,20 @@ vi.mock('react-i18next', () => ({
   }) => children ?? i18nKey ?? null
 }));
 
+vi.mock('../../helpers/utils', () => ({
+  useRuntimeConfigValues: () => ({
+    enablePrimaryRf9: false,
+    osPatchingEnabled: false,
+    useK8CustomResources: false,
+    maxVolumeCount: 32,
+    canUseSpotInstance: false,
+    ebsVolumeEnabled: false,
+    enableAzOverridesK8s: false,
+    isRuntimeConfigLoading: false,
+    isProviderRuntimeConfigLoading: false
+  })
+}));
+
 const mockMoveToNextPage = vi.fn();
 const mockSaveNodesAvailabilitySettings = vi.fn();
 const mockMoveToPreviousPage = vi.fn();
@@ -87,20 +101,20 @@ function makeAvailabilityZonesWithNodeCount(
   };
 }
 
-/** Three AZs, three nodes (RF1 AZ_LEVEL), preferred ranks 0,1,3 — gap at rank 2. */
+/** Three AZs, three nodes (RF1 AZ_LEVEL), preferred ranks 1,2,4 — gap at rank 3. */
 function makeAvailabilityZonesPreferredGapRf1NodeLevel(
   regionCode: string
 ): NodeAvailabilityProps['availabilityZones'] {
   return {
     [regionCode]: [
-      { name: 'Z0', uuid: 'u-0', nodeCount: 1, preffered: 0 },
-      { name: 'Z1', uuid: 'u-1', nodeCount: 1, preffered: 1 },
-      { name: 'Z2', uuid: 'u-2', nodeCount: 1, preffered: 3 }
+      { name: 'Z0', uuid: 'u-0', nodeCount: 1, preffered: 1 },
+      { name: 'Z1', uuid: 'u-1', nodeCount: 1, preffered: 2 },
+      { name: 'Z2', uuid: 'u-2', nodeCount: 1, preffered: 4 }
     ]
   };
 }
 
-/** Build valid availabilityZones for one region with contiguous preferred ranks (0, 1, ...). */
+/** Build valid availabilityZones for one region with contiguous preferred ranks (1, 2, ...). */
 function makeValidAvailabilityZonesForRegion(
   regionCode: string,
   zoneCount: number
@@ -110,7 +124,7 @@ function makeValidAvailabilityZonesForRegion(
       name: `Z${i}`,
       uuid: `u-${i}`,
       nodeCount: 1,
-      preffered: i
+      preffered: i + 1
     }))
   };
 }
@@ -118,9 +132,9 @@ function makeValidAvailabilityZonesForRegion(
 /** Three regions (each with one AZ named Z0, uuid u-0 per makeRegion), gap in preferred ranks. */
 function makeAvailabilityZonesThreeRegionsPreferredGap(): NodeAvailabilityProps['availabilityZones'] {
   return {
-    r0: [{ name: 'Z0', uuid: 'u-0', nodeCount: 1, preffered: 0 }],
-    r1: [{ name: 'Z0', uuid: 'u-0', nodeCount: 1, preffered: 1 }],
-    r2: [{ name: 'Z0', uuid: 'u-0', nodeCount: 1, preffered: 3 }]
+    r0: [{ name: 'Z0', uuid: 'u-0', nodeCount: 1, preffered: 1 }],
+    r1: [{ name: 'Z0', uuid: 'u-0', nodeCount: 1, preffered: 2 }],
+    r2: [{ name: 'Z0', uuid: 'u-0', nodeCount: 1, preffered: 4 }]
   };
 }
 
@@ -301,9 +315,9 @@ describe('NodesAvailabilitySchema', () => {
       schema.validateSync({
         availabilityZones: {
           r0: [
-            { name: 'Z0', uuid: 'u-0', nodeCount: 1, preffered: 0 },
-            { name: 'Z1', uuid: 'u-1', nodeCount: 1, preffered: 1 },
-            { name: 'Z2', uuid: 'u-2', nodeCount: 1, preffered: 2 }
+            { name: 'Z0', uuid: 'u-0', nodeCount: 1, preffered: 1 },
+            { name: 'Z1', uuid: 'u-1', nodeCount: 1, preffered: 2 },
+            { name: 'Z2', uuid: 'u-2', nodeCount: 1, preffered: 3 }
           ]
         },
 
@@ -332,9 +346,80 @@ describe('NodesAvailabilitySchema', () => {
       } as any)
     ).toThrow();
   });
+
+  const onPremContextLoaded = {
+    isOnPrem: true,
+    freeNodesByAzUuid: { 'u-0': 3 },
+    isOnPremNodesLoaded: true
+  };
+
+  const onPremNodeLevelResilience = {
+    ...minimalResilience,
+    [FAULT_TOLERANCE_TYPE]: FaultToleranceType.NODE_LEVEL,
+    [RESILIENCE_FACTOR]: 1,
+    [REGIONS_FIELD]: [{ code: 'r0', name: 'R0', uuid: 'R0', latitude: 0, longitude: 0, zones: [] }] as any
+  };
+
+  it('accepts on-prem guided placement when free nodes are sufficient', () => {
+    const schema = NodesAvailabilitySchema(onPremNodeLevelResilience, onPremContextLoaded);
+    expect(() =>
+      schema.validateSync({
+        availabilityZones: {
+          r0: [{ name: 'Z0', uuid: 'u-0', nodeCount: 3, preffered: 0 }]
+        },
+        useDedicatedNodes: false
+      } as any)
+    ).not.toThrow();
+  });
+
+  it('rejects on-prem guided placement when requested nodes exceed free nodes in an AZ', () => {
+    const schema = NodesAvailabilitySchema(onPremNodeLevelResilience, onPremContextLoaded);
+    expect(() =>
+      schema.validateSync({
+        availabilityZones: {
+          r0: [{ name: 'Z0', uuid: 'u-0', nodeCount: 4, preffered: 0 }]
+        },
+        useDedicatedNodes: false
+      } as any)
+    ).toThrow();
+  });
+
+  it('blocks on-prem validation while node list is loading', () => {
+    const schema = NodesAvailabilitySchema(onPremNodeLevelResilience, {
+      isOnPrem: true,
+      freeNodesByAzUuid: {},
+      isOnPremNodesLoaded: false
+    });
+    expect(() =>
+      schema.validateSync({
+        availabilityZones: {
+          r0: [{ name: 'Z0', uuid: 'u-0', nodeCount: 3, preffered: 0 }]
+        },
+        useDedicatedNodes: false
+      } as any)
+    ).toThrow();
+  });
 });
 
 describe('assignRegionsAZNodeByReplicationFactor', () => {
+  it('REGION_LEVEL puts exactly one AZ per region (nodes may stack on that AZ)', () => {
+    const availabilityZones = assignRegionsAZNodeByReplicationFactor({
+      [RESILIENCE_TYPE]: ResilienceType.REGULAR,
+      [RESILIENCE_FORM_MODE]: ResilienceFormMode.GUIDED,
+      [FAULT_TOLERANCE_TYPE]: FaultToleranceType.REGION_LEVEL,
+      [RESILIENCE_FACTOR]: 2, // needs 5 nodes across 3 regions → 2+2+1
+      [NODE_COUNT]: 1,
+      [REGIONS_FIELD]: [makeRegion('r0', 4), makeRegion('r1', 4), makeRegion('r2', 4)] as any
+    });
+
+    expect(availabilityZones.r0).toHaveLength(1);
+    expect(availabilityZones.r1).toHaveLength(1);
+    expect(availabilityZones.r2).toHaveLength(1);
+    expect(availabilityZones.r0[0].nodeCount).toBe(2);
+    expect(availabilityZones.r1[0].nodeCount).toBe(2);
+    expect(availabilityZones.r2[0].nodeCount).toBe(1);
+  });
+
   it('AZ_LEVEL RF1 with 2 regions splits 3 AZs as 2+1 (Figma guided defaults)', () => {
     const availabilityZones = assignRegionsAZNodeByReplicationFactor({
       [RESILIENCE_TYPE]: ResilienceType.REGULAR,
@@ -433,9 +518,9 @@ describe('NodesAvailability', () => {
           nodesAvailabilitySettings: {
             availabilityZones: {
               r0: [
-                { name: 'Z0', uuid: 'u0', nodeCount: 0, preffered: 0 },
-                { name: 'Z1', uuid: 'u1', nodeCount: 1, preffered: 1 },
-                { name: 'Z2', uuid: 'u2', nodeCount: 1, preffered: 2 }
+                { name: 'Z0', uuid: 'u0', nodeCount: 0, preffered: 1 },
+                { name: 'Z1', uuid: 'u1', nodeCount: 1, preffered: 2 },
+                { name: 'Z2', uuid: 'u2', nodeCount: 1, preffered: 3 }
               ]
             },
             useDedicatedNodes: false
@@ -713,10 +798,10 @@ describe('NodesAvailability', () => {
           regions: [makeRegion('r0', 3), makeRegion('r1', 3)],
           nodesAvailabilitySettings: {
             availabilityZones: {
-              r0: [{ name: 'Z0', uuid: 'u-0', nodeCount: 1, preffered: 0 }],
+              r0: [{ name: 'Z0', uuid: 'u-0', nodeCount: 1, preffered: 1 }],
               r1: [
-                { name: 'Z0', uuid: 'u-0', nodeCount: 1, preffered: 1 },
-                { name: 'Z1', uuid: 'u-1', nodeCount: 1, preffered: 2 }
+                { name: 'Z0', uuid: 'u-0', nodeCount: 1, preffered: 2 },
+                { name: 'Z1', uuid: 'u-1', nodeCount: 1, preffered: 3 }
               ]
             },
             useDedicatedNodes: false
@@ -802,8 +887,8 @@ describe('NodesAvailability', () => {
           nodesAvailabilitySettings: {
             availabilityZones: {
               r0: [
-                { name: 'Z0', uuid: 'u-0', nodeCount: 1, preffered: 0 },
-                { name: 'Z1', uuid: 'u-1', nodeCount: 1, preffered: 1 }
+                { name: 'Z0', uuid: 'u-0', nodeCount: 1, preffered: 1 },
+                { name: 'Z1', uuid: 'u-1', nodeCount: 1, preffered: 2 }
               ]
             },
             nodeCountPerAz: 1,
@@ -812,7 +897,7 @@ describe('NodesAvailability', () => {
         })
       );
 
-      const azSelects = screen.getAllByLabelText('Availability Zone');
+      const azSelects = screen.getAllByLabelText('availabilityZone');
       fireEvent.mouseDown(azSelects[1]);
 
       const listbox = await screen.findByRole('listbox');

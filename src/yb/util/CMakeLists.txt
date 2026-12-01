@@ -99,6 +99,7 @@ endif()
 
 set(UTIL_SRCS
   ${SEMAPHORE_CC}
+  abort_source.cc
   aggregate_stats.cc
   allocation_tracker.cc
   async_util.cc
@@ -109,8 +110,8 @@ set(UTIL_SRCS
   background_task.cc
   backoff_waiter.cc
   bitmap.cc
-  bitmap.cc
   bloom_filter.cc
+  byte_buffer.cc
   bytes_formatter.cc
   cache_metrics.cc
   cgroups.cc
@@ -120,12 +121,15 @@ set(UTIL_SRCS
   countdown_latch.cc
   crash_point.cc
   crc.cc
+  crc32c/crc32c_abseil.cc
+  crc32c/cpu_detect.cc
   cross_thread_mutex.cc
   crypt.cc
   csv_util.cc
   curl_util.cc
   date_time.cc
   debug-util.cc
+  dynamic_bitset.cc
   symbolize.cc
   libbacktrace_util.cc
   source_location.cc
@@ -136,7 +140,9 @@ set(UTIL_SRCS
   debug/trace_event_synthetic_delay.cc
   decimal.cc
   delayer.cc
+  disk_space_checker.cc
   dist_trace.cc
+  drive_io_stats.cc
   enums.cc
   env.cc
   env_posix.cc
@@ -153,6 +159,7 @@ set(UTIL_SRCS
   flags/flag_tags.cc
   flags/flags.cc
   flags/flags_callback.cc
+  format.cc
   hdr_histogram.cc
   hexdump.cc
   html_print_helper.cc
@@ -206,6 +213,7 @@ set(UTIL_SRCS
   rw_semaphore.cc
   rwc_lock.cc
   shared_mem.cc
+  shutdown_controller.cc
   signal_util.cc
   slice.cc
   slice_parts.cc
@@ -218,6 +226,7 @@ set(UTIL_SRCS
   status.cc
   status_callback.cc
   stol_utils.cc
+  storage_tier.cc
   strand.cc
   string_case.cc
   string_trim.cc
@@ -238,6 +247,8 @@ set(UTIL_SRCS
   timestamp.cc
   tostring.cc
   trace.cc
+  tsan_util.cc
+  two_group_mutex.cc
   ulimit.cc
   ulimit_util.cc
   url-coding.cc
@@ -255,6 +266,7 @@ set(OPENTELEMETRY_LIBRARIES
   opentelemetry_trace
   opentelemetry_exporter_otlp_http
   opentelemetry_resources
+  opentelemetry_common
   opentelemetry_proto)
 
 set(UTIL_LIBS
@@ -273,6 +285,7 @@ set(UTIL_LIBS
   libev
   pb_util_proto
   protobuf
+  unwind
   zlib
   ${OPENSSL_CRYPTO_LIBRARY}
   ${OPENSSL_SSL_LIBRARY}
@@ -288,7 +301,9 @@ endif()
 
 # We used to add tcmalloc as a dependency of yb_util here, but in D20382 we started linking tcmalloc
 # as a static library directy into each executable, to ensure that it is initialized earlier than
-# any shared library.
+# any shared library. On macOS tcmalloc is instead a shared library (it installs a malloc zone at
+# load time), and yb_util/yb_test_util link it explicitly below so their references to the tcmalloc
+# API (MallocExtension/MallocHook/HeapProfiler/ProfilerStart) resolve at link time.
 
 # We need libdl for accessing library load addresses.
 list(APPEND UTIL_LIBS curl dl)
@@ -330,8 +345,15 @@ ADD_YB_LIBRARY(yb_util_shmem
 ADD_YB_TEST_LIBRARY(
   yb_test_util
   SRCS logging_test_util.cc memory/memory_usage_test_util.cc test_util.cc
-       multi_drive_test_env.cc
+       multi_drive_test_env.cc power_loss_env.cc
   DEPS gflags glog gmock gtest yb_util yb_util_shmem)
+
+if(APPLE AND "${YB_TCMALLOC_ENABLED}" STREQUAL "1")
+  # See the comment above ADD_YB_LIBRARY(yb_util): on macOS tcmalloc/profiler are shared libraries
+  # linked here so the tcmalloc API symbols these libraries reference resolve at link time.
+  target_link_libraries(yb_util tcmalloc profiler)
+  target_link_libraries(yb_test_util tcmalloc profiler)
+endif()
 
 #######################################
 # yb_test_main
@@ -344,6 +366,14 @@ ADD_YB_TEST_LIBRARY(yb_test_main
 if(NOT APPLE)
   target_link_libraries(yb_test_main rt)
 endif()
+
+#######################################
+# yb_benchmark_main
+#######################################
+
+ADD_YB_TEST_LIBRARY(yb_benchmark_main
+                    SRCS benchmark_main.cc
+                    DEPS gbenchmark gflags glog yb_util)
 
 #######################################
 # Unit tests
@@ -367,12 +397,15 @@ endif()
 ADD_YB_TEST(callback_bind-test)
 ADD_YB_TEST(countdown_latch-test)
 ADD_YB_TEST(crash_point-test)
-ADD_YB_TEST(crc-test RUN_SERIAL true) # has a benchmark
-YB_TEST_TARGET_LINK_LIBRARIES(crc-test.cc rocksdb yb_ash)
+ADD_YB_TEST(crc-test)
+YB_TEST_TARGET_LINK_LIBRARIES(crc-test.cc yb_ash)
 ADD_YB_TEST(crypt-test)
 ADD_YB_TEST(date_time-test)
 ADD_YB_TEST(debug-util-test)
 ADD_YB_TEST(decimal-test)
+ADD_YB_TEST(disk_space_checker-test)
+ADD_YB_TEST(drive_io_stats-test)
+ADD_YB_TEST(dynamic_bitset-test)
 ADD_YB_TEST(env-test LABELS no_tsan)
 ADD_YB_TEST(errno-test)
 ADD_YB_TEST(failure_detector-test)
@@ -438,6 +471,7 @@ ADD_YB_TEST(shmem/annotations-test)
 ADD_YB_TEST(shmem/reserved_address_segment-test)
 ADD_YB_TEST(shmem/robust_hash_map-test)
 ADD_YB_TEST(shmem/robust_intrusive_list-test)
+ADD_YB_TEST(shmem/robust_lent_object-test)
 ADD_YB_TEST(shmem/robust_mutex-test)
 ADD_YB_TEST(shmem/shared_mem_allocator-test)
 ADD_YB_TEST(slice-test)
@@ -459,6 +493,7 @@ ADD_YB_TEST(thread_pool-test)
 ADD_YB_TEST(threadpool-test)
 ADD_YB_TEST(tostring-test)
 ADD_YB_TEST(trace-test)
+ADD_YB_TEST(two_group_mutex-test)
 ADD_YB_TEST(url-coding-test)
 ADD_YB_TEST(user-test)
 ADD_YB_TEST(uuid-test)
@@ -514,3 +549,10 @@ YB_TEST_TARGET_LINK_LIBRARIES(pb_util-test proto_container_test_proto)
 
 ADD_YB_TEST(uint_set-test)
 YB_TEST_TARGET_LINK_LIBRARIES(uint_set-test proto_container_test_proto)
+
+#######################################
+# Microbenchmarks
+#######################################
+
+ADD_YB_BENCHMARK(crc-benchmark)
+ADD_YB_BENCHMARK(mutex-benchmark DEPS absl)

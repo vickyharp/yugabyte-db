@@ -53,7 +53,6 @@
 
 #include "yb/gutil/casts.h"
 #include "yb/gutil/strings/join.h"
-#include "yb/gutil/strings/substitute.h"
 
 #include "yb/integration-tests/cluster_itest_util.h"
 #include "yb/integration-tests/external_mini_cluster.h"
@@ -67,6 +66,7 @@
 #include "yb/master/master_admin.proxy.h"
 #include "yb/master/master_client.pb.h"
 #include "yb/master/master_cluster.pb.h"
+#include "yb/master/master_cluster.proxy.h"
 #include "yb/master/master_ddl.pb.h"
 #include "yb/master/mini_master.h"
 #include "yb/master/object_lock_info_manager.h"
@@ -84,16 +84,19 @@
 #include "yb/tablet/tablet.h"
 #include "yb/tablet/tablet_metadata.h"
 #include "yb/tablet/tablet_peer.h"
+#include "yb/tablet/tablet_vector_indexes.h"
 #include "yb/tablet/transaction_participant.h"
 
 #include "yb/tserver/mini_tablet_server.h"
 #include "yb/tserver/tablet_server.h"
+#include "yb/tserver/ts_tablet_manager.h"
 #include "yb/tserver/tserver_flags.h"
 #include "yb/tserver/tserver_service.pb.h"
 #include "yb/tserver/tserver_service.proxy.h"
 
 #include "yb/util/backoff_waiter.h"
 #include "yb/util/debug/long_operation_tracker.h"
+#include "yb/util/env.h"
 #include "yb/util/flags.h"
 #include "yb/util/format.h"
 #include "yb/util/path_util.h"
@@ -112,7 +115,6 @@
 #include "yb/yql/pggate/util/pg_wire.h"
 
 using namespace std::literals;
-using strings::Substitute;
 
 DEFINE_NON_RUNTIME_string(mini_cluster_base_dir, "", "Directory for master/ts data");
 DEFINE_NON_RUNTIME_bool(mini_cluster_reuse_data, false, "Reuse data of mini cluster");
@@ -147,6 +149,10 @@ using master::GetMasterClusterConfigResponsePB;
 using master::ChangeMasterClusterConfigRequestPB;
 using master::ChangeMasterClusterConfigResponsePB;
 using master::SysClusterConfigEntryPB;
+
+Env* DefaultMiniClusterEnv() {
+  return Env::Default();
+}
 
 namespace {
 
@@ -251,11 +257,11 @@ Status MiniCluster::StartAsync(
   ANNOTATE_UNPROTECTED_WRITE(FLAGS_TEST_enable_ysql_operation_lease_expiry_check) = false;
 
   // This dictates the RF of newly created tables.
-  FLAGS_replication_factor = options_.num_tablet_servers >= 3 ? 3 : 1;
-  FLAGS_memstore_size_mb = 16;
+  ANNOTATE_UNPROTECTED_WRITE(FLAGS_replication_factor) = options_.num_tablet_servers >= 3 ? 3 : 1;
+  ANNOTATE_UNPROTECTED_WRITE(FLAGS_memstore_size_mb) = 16;
   // Default master args to make sure we don't wait to trigger new LB tasks upon master leader
   // failover.
-  FLAGS_load_balancer_initial_delay_secs = 0;
+  ANNOTATE_UNPROTECTED_WRITE(FLAGS_load_balancer_initial_delay_secs) = 0;
 
   // Unlike real deployments, minicluster tests have multiple master/tserver in one process. This
   // results in multiple reserved address segments needed in one process, which is likely enough to
@@ -268,7 +274,7 @@ Status MiniCluster::StartAsync(
 
   if (!extra_tserver_options.empty() &&
       extra_tserver_options.size() != options_.num_tablet_servers) {
-    return STATUS_SUBSTITUTE(InvalidArgument, "num tserver options: $0 doesn't match with num "
+    return STATUS_FORMAT(InvalidArgument, "num tserver options: $0 doesn't match with num "
         "tservers: $1", extra_tserver_options.size(), options_.num_tablet_servers);
   }
 
@@ -276,9 +282,9 @@ Status MiniCluster::StartAsync(
     for (size_t i = 0; i < options_.num_tablet_servers; i++) {
       if (!extra_tserver_options.empty()) {
         RETURN_NOT_OK_PREPEND(
-            AddTabletServer(extra_tserver_options[i], false), Substitute("Error adding TS $0", i));
+            AddTabletServer(extra_tserver_options[i], false), Format("Error adding TS $0", i));
       } else {
-        RETURN_NOT_OK_PREPEND(AddTabletServer(false), Substitute("Error adding TS $0", i));
+        RETURN_NOT_OK_PREPEND(AddTabletServer(false), Format("Error adding TS $0", i));
       }
     }
   } else {
@@ -335,6 +341,10 @@ Status MiniCluster::AddYbControllerServer(const std::shared_ptr<tserver::MiniTab
   return Status::OK();
 }
 
+std::vector<scoped_refptr<ExternalYbController>> MiniCluster::yb_controller_daemons() const {
+  return yb_controller_servers_;
+}
+
 Status MiniCluster::StartMasters() {
   CHECK_GE(master_rpc_ports_.size(), options_.num_masters);
   EnsurePortsAllocated();
@@ -359,7 +369,7 @@ Status MiniCluster::StartMasters() {
         options_.master_env, GetMasterFsRoot(i), master_rpc_ports_[i], master_web_ports_[i], i);
     auto status = mini_masters_[i]->StartDistributedMaster(master_rpc_ports_);
     LOG_IF(INFO, !status.ok()) << "Failed to start master: " << status;
-    RETURN_NOT_OK_PREPEND(status, Substitute("Couldn't start follower $0", i));
+    RETURN_NOT_OK_PREPEND(status, Format("Couldn't start follower $0", i));
     VLOG(1) << "Started MiniMaster with UUID " << mini_masters_[i]->permanent_uuid()
             << " at index " << i;
   }
@@ -369,7 +379,7 @@ Status MiniCluster::StartMasters() {
   for (const shared_ptr<MiniMaster>& master : mini_masters_) {
     LOG(INFO) << "Waiting to initialize catalog manager on master " << i;
     RETURN_NOT_OK_PREPEND(master->WaitForCatalogManagerInit(),
-                          Substitute("Could not initialize catalog manager on master $0", i));
+                          Format("Could not initialize catalog manager on master $0", i));
     master_addresses += string(i++ == 0 ? "" : ",") + master->bound_rpc_addr().ToString();
   }
 
@@ -389,6 +399,14 @@ Status MiniCluster::StartMasters() {
 Status MiniCluster::Start(const std::vector<tserver::TabletServerOptions>& extra_tserver_options) {
   RETURN_NOT_OK(StartAsync(extra_tserver_options));
   return WaitForAllTabletServers();
+}
+
+Status MiniCluster::StartAsync() {
+  return StartAsync(std::vector<tserver::TabletServerOptions>());
+}
+
+Status MiniCluster::Start() {
+  return Start(std::vector<tserver::TabletServerOptions>());
 }
 
 Status MiniCluster::RestartSync() {
@@ -443,11 +461,14 @@ Status MiniCluster::AddTabletServer(
           GetTabletServerFsRoot(new_idx), ts_rpc_port, extra_opts, new_idx);
   } else {
     std::vector<std::string> dirs;
+    auto opts = extra_opts;
     for (int i = 0; i < options_.num_drives; ++i) {
       dirs.push_back(GetTabletServerDrive(new_idx, i));
+      if (i < narrow_cast<int>(options_.ts_drive_storage_tiers.size())) {
+        opts.fs_opts.tier_by_path[dirs.back()] = options_.ts_drive_storage_tiers[i];
+      }
     }
-    tablet_server = std::make_shared<MiniTabletServer>(
-          dirs, dirs, ts_rpc_port, extra_opts, new_idx);
+    tablet_server = std::make_shared<MiniTabletServer>(dirs, dirs, ts_rpc_port, opts, new_idx);
   }
 
   // set the master addresses
@@ -517,6 +538,14 @@ Status MiniCluster::AddTServerToBlacklist(const MiniTabletServer& ts) {
             << " was added to the blacklist";
 
   return Status::OK();
+}
+
+Status MiniCluster::AddTServerToBlacklist(size_t idx) {
+  return AddTServerToBlacklist(*mini_tablet_server(idx));
+}
+
+Status MiniCluster::AddTServerToLeaderBlacklist(size_t idx) {
+  return AddTServerToLeaderBlacklist(*mini_tablet_server(idx));
 }
 
 Status MiniCluster::AddTServerToLeaderBlacklist(const MiniTabletServer& ts) {
@@ -616,6 +645,40 @@ Result<TabletServerId> MiniCluster::StepDownMasterLeader(const std::string& new_
   return actual_new_leader_uuid;
 }
 
+Status MiniCluster::StepDownMasterLeaderAndWaitForNewLeader(
+    const TabletServerId& new_leader_uuid, MonoDelta timeout) {
+  const auto old_leader_uuid = VERIFY_RESULT(GetLeaderMiniMaster())->permanent_uuid();
+  if (old_leader_uuid == new_leader_uuid) {
+    return Status::OK();
+  }
+  auto leader_moved = [&]() -> Result<bool> {
+    const auto leader_uuid = VERIFY_RESULT(GetLeaderMiniMaster())->permanent_uuid();
+    return new_leader_uuid.empty() ? leader_uuid != old_leader_uuid
+                                   : leader_uuid == new_leader_uuid;
+  };
+  return WaitFor([&]() -> Result<bool> {
+    if (VERIFY_RESULT(leader_moved())) {
+      return true;
+    }
+    const auto stepped_down_uuid = VERIFY_RESULT(GetLeaderMiniMaster())->permanent_uuid();
+    auto result = StepDownMasterLeader(new_leader_uuid);
+    if (!result.ok()) {
+      LOG(INFO) << "Master leader step down failed, retrying: " << result.status();
+      return false;
+    }
+    // Transfer is asynchronous; wait only until leadership leaves the stepped down master, the
+    // outer loop retries if another master won.
+    auto status = WaitFor([&]() -> Result<bool> {
+      return VERIFY_RESULT(GetLeaderMiniMaster())->permanent_uuid() != stepped_down_uuid;
+    }, 10s * kTimeMultiplier, "Wait for master leader to move");
+    if (!status.ok()) {
+      LOG(INFO) << status;
+      return false;
+    }
+    return leader_moved();
+  }, timeout, Format("Step down master leader to $0", new_leader_uuid));
+}
+
 
 void MiniCluster::StopSync() {
   if (!running_) {
@@ -675,7 +738,10 @@ void MiniCluster::Shutdown() {
   }
   yb_controller_servers_.clear();
 
-  messenger_->Shutdown();
+  // The messenger is created last in Start, so it is missing when startup failed before that.
+  if (messenger_) {
+    messenger_->Shutdown();
+  }
 
   running_ = false;
 }
@@ -740,22 +806,22 @@ MiniTabletServer* MiniCluster::find_tablet_server(const std::string& uuid) {
 }
 
 string MiniCluster::GetMasterFsRoot(size_t idx) {
-  return JoinPathSegments(fs_root_, Substitute("master-$0-root", idx + 1));
+  return JoinPathSegments(fs_root_, Format("master-$0-root", idx + 1));
 }
 
 string MiniCluster::GetTabletServerFsRoot(size_t idx) {
-  return JoinPathSegments(fs_root_, Substitute("ts-$0-root", idx + 1));
+  return JoinPathSegments(fs_root_, Format("ts-$0-root", idx + 1));
 }
 
 string MiniCluster::GetYbControllerServerFsRoot(size_t idx) {
-  return JoinPathSegments(fs_root_, Substitute("ybc-$0-root", idx + 1));
+  return JoinPathSegments(fs_root_, Format("ybc-$0-root", idx + 1));
 }
 
 string MiniCluster::GetTabletServerDrive(size_t idx, int drive_index) {
   if (options_.num_drives == 1) {
     return GetTabletServerFsRoot(idx);
   }
-  return JoinPathSegments(fs_root_, Substitute("ts-$0-drive-$1", idx + 1, drive_index + 1));
+  return JoinPathSegments(fs_root_, Format("ts-$0-drive-$1", idx + 1, drive_index + 1));
 }
 
 tserver::TSTabletManager* MiniCluster::GetTabletManager(size_t idx) {
@@ -814,8 +880,8 @@ Status MiniCluster::WaitForReplicaCount(const TableId& tablet_id,
 
     SleepFor(MonoDelta::FromMilliseconds(1));
   }
-  return STATUS(TimedOut, Substitute("Tablet $0 never reached expected replica count $1",
-                                     tablet_id, expected_count));
+  return STATUS(TimedOut, Format("Tablet $0 never reached expected replica count $1",
+                                 tablet_id, expected_count));
 }
 
 Status MiniCluster::WaitForAllTabletServers() {
@@ -866,7 +932,7 @@ Result<std::vector<std::shared_ptr<master::TSDescriptor>>> MiniCluster::WaitForT
 
     SleepFor(MonoDelta::FromMilliseconds(1));
   }
-  return STATUS(TimedOut, Substitute("$0 TS(s) never registered with master", count));
+  return STATUS(TimedOut, Format("$0 TS(s) never registered with master", count));
 }
 
 Status MiniCluster::WaitForTabletServerToRegister(const std::string& uuid, MonoDelta timeout) {
@@ -907,6 +973,14 @@ void MiniCluster::ConfigureClientBuilder(YBClientBuilder* builder) {
 
 Result<HostPort> MiniCluster::DoGetLeaderMasterBoundRpcAddr() {
   return VERIFY_RESULT(GetLeaderMiniMaster())->bound_rpc_addr();
+}
+
+HostPort MiniCluster::GetMasterBoundRpcAddr() {
+  return mini_master()->bound_rpc_addr();
+}
+
+HostPort MiniCluster::GetTServerBoundRpcAddr(size_t i) {
+  return HostPort(mini_tablet_server(i)->bound_rpc_addr());
 }
 
 void MiniCluster::AllocatePortsForDaemonType(
@@ -1030,13 +1104,14 @@ std::vector<server::SkewedClockDeltaChanger> JumpClocks(
 }
 
 void StepDownAllTablets(MiniCluster* cluster) {
-  for (size_t i = 0; i != cluster->num_tablet_servers(); ++i) {
-    for (const auto& peer : cluster->GetTabletPeers(i)) {
-      consensus::LeaderStepDownRequestPB req;
-      req.set_tablet_id(peer->tablet_id());
-      consensus::LeaderStepDownResponsePB resp;
-      ASSERT_OK(ASSERT_RESULT(peer->GetConsensus())->StepDown(&req, &resp));
-    }
+  // Snapshot leaders first, so a leader elected by an earlier step down in this loop is not
+  // stepped down again before it acquires a lease.
+  auto leaders = ListTabletPeers(cluster, ListPeersFilter::kLeaders, UserTabletsOnly::kFalse);
+  for (const auto& peer : leaders) {
+    consensus::LeaderStepDownRequestPB req;
+    req.set_tablet_id(peer->tablet_id());
+    consensus::LeaderStepDownResponsePB resp;
+    ASSERT_OK(ASSERT_RESULT(peer->GetConsensus())->StepDown(&req, &resp));
   }
 }
 
@@ -1159,6 +1234,23 @@ Result<std::vector<tablet::TabletPeerPtr>> ListTabletActivePeers(
   });
 }
 
+std::vector<docdb::DocVectorIndexPtr> ListVectorIndexes(
+    MiniCluster* cluster, ListPeersFilter filter) {
+  std::vector<docdb::DocVectorIndexPtr> result;
+  for (const auto& peer : ListTabletPeers(cluster, filter)) {
+    auto tablet = peer->shared_tablet_maybe_null();
+    if (!tablet) {
+      continue;
+    }
+    auto list = tablet->vector_indexes().List();
+    if (!list) {
+      continue;
+    }
+    result.insert(result.end(), list->begin(), list->end());
+  }
+  return result;
+}
+
 std::vector<tablet::TabletPeerPtr> ListTableActiveTabletLeadersPeers(
     MiniCluster* cluster, const TableId& table_id) {
   return ListTabletPeers(cluster, [&table_id](const auto& peer) {
@@ -1181,6 +1273,17 @@ Result<std::vector<tablet::TabletPeerPtr>> ListTabletPeersForTableName(
     MiniCluster* cluster, const std::string& table_name, ListPeersFilter filter) {
   return ListTableTabletPeers(
       cluster, VERIFY_RESULT(FindTableId(cluster, table_name)), filter);
+}
+
+Result<std::vector<tablet::TabletPeerPtr>> WaitForTableNumPeers(
+    MiniCluster* cluster, const std::string& table_name, size_t num_peers, MonoDelta timeout,
+    ListPeersFilter filter) {
+  std::vector<tablet::TabletPeerPtr> peers;
+  RETURN_NOT_OK(WaitFor([&]() -> Result<bool> {
+    peers = VERIFY_RESULT(ListTabletPeersForTableName(cluster, table_name, filter));
+    return peers.size() == num_peers;
+  }, timeout, Format("Table $0 has $1 peers", table_name, num_peers)));
+  return peers;
 }
 
 Result<std::vector<tablet::TabletPtr>> ListTabletsForTableName(
@@ -1656,7 +1759,7 @@ Result<size_t> ServerWithLeaders(MiniCluster* cluster) {
 void SetCompactFlushRateLimitBytesPerSec(MiniCluster* cluster, const size_t bytes_per_sec) {
   LOG(INFO) << "Setting FLAGS_rocksdb_compact_flush_rate_limit_bytes_per_sec to: " << bytes_per_sec
             << " and updating compact/flush rate in existing tablets";
-  FLAGS_rocksdb_compact_flush_rate_limit_bytes_per_sec = bytes_per_sec;
+  ANNOTATE_UNPROTECTED_WRITE(FLAGS_rocksdb_compact_flush_rate_limit_bytes_per_sec) = bytes_per_sec;
   for (auto& tablet_peer : ListTabletPeers(cluster, ListPeersFilter::kAll)) {
     auto tablet_result = tablet_peer->shared_tablet();
     if (!tablet_result.ok()) {
@@ -1734,32 +1837,53 @@ Status InvokeSplitTabletRpcAndWaitForDataCompacted(
 }
 
 Status WaitAllReplicasSynchronizedWithLeader(
-    MiniCluster* cluster, CoarseTimePoint deadline) {
-  auto leaders = ListTabletPeers(cluster, ListPeersFilter::kLeaders);
-  std::unordered_map<TabletId, int64_t> last_committed_idx;
-  for (const auto& peer : leaders) {
-    auto idx = VERIFY_RESULT(peer->GetConsensus())->GetLastCommittedOpId().index;
-    last_committed_idx.emplace(peer->tablet_id(), idx);
-    LOG(INFO) << "Committed op id for " << peer->tablet_id() << ": " << idx;
+    MiniCluster* cluster, CoarseTimePoint deadline,
+    RequireLeaderIsReady require_leader_is_ready, WaitForApplied wait_for_applied) {
+  std::unordered_map<TabletId, std::vector<tablet::TabletPeerPtr>> tablet_peers;
+  for (auto& peer : ListTabletPeers(cluster, ListPeersFilter::kAll)) {
+    tablet_peers[peer->tablet_id()].push_back(std::move(peer));
   }
-  auto non_leaders = ListTabletPeers(cluster, ListPeersFilter::kNonLeaders);
-  for (const auto& peer : non_leaders) {
-    auto it = last_committed_idx.find(peer->tablet_id());
-    if (it == last_committed_idx.end()) {
-      return STATUS_FORMAT(IllegalState, "Unknown committed op id for $0", peer->tablet_id());
-    }
+  for (const auto& [tablet_id, peers] : tablet_peers) {
+    int64_t committed_idx = -1;
     RETURN_NOT_OK(Wait(
-        [idx = it->second, peer]() -> Result<bool> {
-          return VERIFY_RESULT(peer->GetConsensus())->GetLastCommittedOpId().index >= idx;
+        [&peers, &committed_idx, require_leader_is_ready]() -> Result<bool> {
+          // Two peers may match during a leader change; take the higher index.
+          for (const auto& peer : peers) {
+            auto peer_consensus = VERIFY_RESULT(peer->GetConsensus());
+            const auto leader_status = peer_consensus->GetLeaderStatus();
+            if (require_leader_is_ready
+                    ? leader_status == consensus::LeaderStatus::LEADER_AND_READY
+                    : leader_status != consensus::LeaderStatus::NOT_LEADER) {
+              committed_idx =
+                  std::max(committed_idx, peer_consensus->GetLastCommittedOpId().index);
+            }
+          }
+          return committed_idx >= 0;
         },
-        deadline,
-        Format("Wait T $0 P $1 commit $2", peer->tablet_id(), peer->permanent_uuid(), it->second)));
+        deadline, Format("Wait leader of $0", tablet_id)));
+    LOG(INFO) << "Committed op id for " << tablet_id << ": " << committed_idx;
+    const char* const action = wait_for_applied ? "apply" : "commit";
+    for (const auto& peer : peers) {
+      RETURN_NOT_OK(Wait(
+          [committed_idx, &peer, wait_for_applied]() -> Result<bool> {
+            auto peer_consensus = VERIFY_RESULT(peer->GetConsensus());
+            const auto idx = wait_for_applied ? peer_consensus->GetLastAppliedOpId().index
+                                              : peer_consensus->GetLastCommittedOpId().index;
+            return idx >= committed_idx;
+          },
+          deadline,
+          Format("Wait T $0 P $1 $2 $3", tablet_id, peer->permanent_uuid(), action,
+                 committed_idx)));
+    }
   }
   return Status::OK();
 }
 
-Status WaitAllReplicasSynchronizedWithLeader(MiniCluster* cluster, CoarseDuration timeout) {
-  return WaitAllReplicasSynchronizedWithLeader(cluster, CoarseMonoClock::Now() + timeout);
+Status WaitAllReplicasSynchronizedWithLeader(
+    MiniCluster* cluster, CoarseDuration timeout, RequireLeaderIsReady require_leader_is_ready,
+    WaitForApplied wait_for_applied) {
+  return WaitAllReplicasSynchronizedWithLeader(
+      cluster, CoarseMonoClock::Now() + timeout, require_leader_is_ready, wait_for_applied);
 }
 
 Status WaitForAnySstFiles(tablet::TabletPeerPtr peer, MonoDelta timeout) {
@@ -1792,23 +1916,20 @@ Status WaitForPeersPostSplitCompacted(
   std::stringstream description;
   description << "Waiting for peers [" << CollectionToString(ids) << "] are post split compacted.";
 
-  const auto s = LoggedWaitFor([&peers, &ids](){
-    for (size_t n = 0; n < peers.size(); ++n) {
-      const auto peer = peers[n];
-      if (!peer) {
-        continue;
-      }
-      if (peer->tablet_metadata()->parent_data_compacted()) {
-        ids.erase(peer->tablet_id());
-        peers[n] = nullptr;
-      }
-    }
-    return ids.empty();
+  // Every listed replica must be compacted. Erasing a tablet id on the first finished replica
+  // would return while followers of the same tablet are still compacting.
+  const auto s = LoggedWaitFor([&peers]() {
+    std::erase_if(peers, [](const auto& peer) {
+      auto tablet = peer->shared_tablet_maybe_null();
+      return tablet && !tablet->MayHaveOrphanedPostSplitData();
+    });
+    return peers.empty();
   }, timeout, description.str());
 
-  if (!s.ok() && !ids.empty()) {
-    LOG(ERROR) <<
-      "Failed to wait for peers [" << CollectionToString(ids) << "] are post split compacted.";
+  if (!s.ok() && !peers.empty()) {
+    LOG(ERROR) << "Failed to wait for peers ["
+               << CollectionToString(peers, [](const auto& p) { return p->tablet_id(); })
+               << "] are post split compacted.";
   }
   return s;
 }
@@ -1868,15 +1989,8 @@ std::vector<std::string> DumpDocDBToStrings(MiniCluster* cluster, ListPeersFilte
 void DisableFlushOnShutdown(MiniCluster& cluster, bool disable) {
   for (const auto& peer : ListTabletPeers(&cluster, ListPeersFilter::kAll)) {
     auto tablet = peer->shared_tablet_maybe_null();
-    if (!tablet) {
-      continue;
-    }
-    auto doc_db = tablet->doc_db();
-    if (doc_db.regular) {
-      doc_db.regular->SetDisableFlushOnShutdown(disable);
-    }
-    if (doc_db.intents) {
-      doc_db.intents->SetDisableFlushOnShutdown(disable);
+    if (tablet) {
+      tablet->TEST_SetDisableFlushOnShutdown(disable);
     }
   }
 }

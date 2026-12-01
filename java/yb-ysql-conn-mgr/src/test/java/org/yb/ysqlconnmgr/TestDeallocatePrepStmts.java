@@ -15,22 +15,27 @@ package org.yb.ysqlconnmgr;
 
 import static org.yb.AssertionWrappers.assertEquals;
 import static org.yb.AssertionWrappers.assertFalse;
-import static org.yb.AssertionWrappers.assertNotEquals;
 import static org.yb.AssertionWrappers.assertNotNull;
 import static org.yb.AssertionWrappers.assertNull;
+import static org.yb.AssertionWrappers.assertTrue;
 import static org.yb.AssertionWrappers.fail;
 
 import java.sql.*;
+import java.util.Collections;
 import java.util.Properties;
 import org.junit.Test;
 import org.junit.runner.RunWith;
+import org.yb.YBTestRunner;
+import org.yb.util.RequiresLinux;
 import org.yb.minicluster.MiniYBClusterBuilder;
 import org.yb.pgsql.ConnectionEndpoint;
 
-@RunWith(value = YBTestRunnerYsqlConnMgr.class)
+@RequiresLinux
+@RunWith(value = YBTestRunner.class)
 public class TestDeallocatePrepStmts extends BaseYsqlConnMgr {
 
   private static final int IDLE_TIME = 1;
+  private static final int SOCKET_TIMEOUT_MS = 10000;
   private static final String QUERY_ALL_PREP_STMTS =
     "SELECT name, statement FROM pg_prepared_statements";
   private static final String CREATE_TABLE_QUERY =
@@ -48,11 +53,6 @@ public class TestDeallocatePrepStmts extends BaseYsqlConnMgr {
   @Override
   protected void customizeMiniClusterBuilder(MiniYBClusterBuilder builder) {
     super.customizeMiniClusterBuilder(builder);
-    // Deallocate support has been added only in optimized
-    // extended query protocol mode.
-    // GH: #30412 Adds the support in unoptimized mode as well.
-    builder.addCommonTServerFlag(
-      "ysql_conn_mgr_optimized_extended_query_protocol", "true");
     builder.addCommonTServerFlag("ysql_conn_mgr_log_settings",
     "log_query,log_debug");
     builder.addCommonTServerFlag("ysql_conn_mgr_idle_time",
@@ -82,13 +82,16 @@ public class TestDeallocatePrepStmts extends BaseYsqlConnMgr {
   }
 
   @Test
-  public void testClosePacket() throws Exception {
+  public void testCloseNeverDeallocates() throws Exception {
     // The following test, tests behaviour of CLOSE packet with conn mgr.
-    // It tests if:
+    // CLOSE is a no-op on the backend (conn mgr does drop the name from its
+    // client map): the client gets CloseComplete and the backend
+    // retains the prepared statement whether its plan is valid or not;
+    // reclamation happens only via LRU trim at detach. It tests if:
     // 1. CLOSE packet sent for valid prepared statement then DB doesn't
     // deallocate the prepared statement.
-    // 2. CLOSE packet sent for invalid prepared statement then DB
-    // deallocates the prepared statement.
+    // 2. CLOSE packet sent for invalid prepared statement doesn't deallocate
+    // it either.
     // 3. CLOSE packet is sent on backend where entry does not exist, it should
     // be no-op similar to PG.
 
@@ -153,25 +156,30 @@ public class TestDeallocatePrepStmts extends BaseYsqlConnMgr {
         try {
           pstmt.execute();
           LOG.info("JDBC internally retried after getting cache plan error");
-          // JDBC must have sent CLOSE packet on getting cache plan error.
-          // The invalid prepared statement must have been deallocated & conn mgr would have
-          // removed it's entry from server hashmap.
-          // The followed PARSE must have succeeded by creating a new cache plan on server.
+          // JDBC must have sent CLOSE packet on getting cache plan error,
+          // followed by a PARSE under a new name which succeeded by creating
+          // a new cache plan on server.
         }
         catch (Exception e) {
           LOG.error("Got an unexpected error while executing prepared statement: ", e);
           fail("Got an unexpected error while executing prepared statement: " + e.getMessage());
         }
 
+        // The CLOSE sent during the retry is a no-op, so the invalidated
+        // prepared statement is retained on the backend alongside the two
+        // valid ones (first prepare + retry's re-prepare).
         rs = stmt.executeQuery(queryPgPreparedStatements);
+        int rowCount = 0;
+        boolean invalidStmtRetained = false;
         while (rs.next()) {
-          assertNotEquals("Prepared statement " + rs.getString("name") +
-                      " should have been deallocated",
-                      secondPrepareTime, rs.getString("prepare_time"));
+          rowCount++;
+          if (secondPrepareTime.equals(rs.getString("prepare_time"))) {
+            invalidStmtRetained = true;
+          }
         }
-
-        // This ensures after ALTER TABLE, the prepared statement became invalid and
-        // got deallocated.
+        assertEquals(3, rowCount);
+        assertTrue("Invalidated prepared statement should be retained on the backend",
+                   invalidStmtRetained);
 
         // Wait for single backend to get expired out.
         Thread.sleep(4 * IDLE_TIME * 1000);
@@ -188,6 +196,62 @@ public class TestDeallocatePrepStmts extends BaseYsqlConnMgr {
         stmt.close();
 
       }
+  }
+
+  // Regression test: protocol-level Close ('C') message must not crash when
+  // the search-path cache has been invalidated since the last transaction.
+  //   1. Client prepares + executes a named statement. The Sync after Execute
+  //      runs CommitTransaction(), which sets CurrentResourceOwner = NULL and
+  //      tears down TopTransactionResourceOwner.
+  //   2. Client sends SET search_path which tries to invalidate the cache.
+  //   3. Client sends Close 'S' on the prepared statement which would make
+  //      request to check the validity of the prepared statement.
+  //
+  // Conn mgr answers the Close itself, so only the direct PG connection reaches
+  // the lookup that used to crash.
+  @Test
+  public void testClosePacketAfterSearchPathChange() throws Exception {
+    closePacketAfterSearchPathChange(ConnectionEndpoint.YSQL_CONN_MGR);
+    closePacketAfterSearchPathChange(ConnectionEndpoint.POSTGRES);
+  }
+
+  private void closePacketAfterSearchPathChange(ConnectionEndpoint endpoint)
+      throws Exception {
+    Properties props = new Properties();
+    // Force named extended-protocol prepared statements so JDBC sends Parse +
+    // Bind + Execute as separate messages.
+    props.setProperty("prepareThreshold", "1");
+    // Disable the driver-side prepared statement cache so pstmt.close()
+    // actually emits a Close 'S' message instead of returning the statement
+    // to the cache silently.
+    props.setProperty("preparedStatementCacheQueries", "0");
+    setUpTestTableAndCleanBackends();
+    try (Connection conn = getConnectionBuilder()
+            .withConnectionEndpoint(endpoint)
+            .withUser("yugabyte")
+            .withPassword("yugabyte")
+            .connect(props)) {
+      Statement stmt = conn.createStatement();
+
+      PreparedStatement pstmt = conn.prepareStatement(SELECT_QUERY1);
+      pstmt.execute();
+
+      // Dirty the search-path cache. assign_search_path() flips
+      // baseSearchPathValid to false; recomputeNamespacePath() will need to
+      // walk pg_authid (for $user) the next time it's called.
+      stmt.execute("SET search_path TO public");
+
+      // Without the fix, this Close 'S' segfaults inside the catcache lookup
+      // because the 'C' message handler never started a transaction and
+      // CurrentResourceOwner is NULL.
+      pstmt.close();
+
+      // Connection must still be usable -- a backend crash would have
+      // dropped it.
+      ResultSet rs = stmt.executeQuery("SELECT 1");
+      assertEquals(true, rs.next());
+      assertEquals(1, rs.getInt(1));
+    }
   }
 
   @Test
@@ -269,28 +333,28 @@ public class TestDeallocatePrepStmts extends BaseYsqlConnMgr {
         stmt.execute("PREPARE testPlan AS SELECT 123");
         stmt.execute("EXECUTE testPlan");
 
-        verifySessionParameterValue(stmt,
-          "ysql_conn_mgr_sticky_object_count", "1");
+        waitForStickyConnections(1);
 
         stmt.execute("DEALLOCATE ALL");
         rs = stmt.executeQuery(QUERY_ALL_PREP_STMTS);
         matchCount = 0;
+        boolean sqlStmtFound = false;
         while (rs.next()) {
           String name = rs.getString("name");
           String statement = rs.getString("statement");
           LOG.info("name: {}, statement: {}", name, statement);
           if (statement.equals(SELECT_QUERY1) ||
               statement.equals(SELECT_QUERY2) ||
-              statement.equals(SELECT_QUERY3) ||
-              name.equals("testplan")) matchCount++;
+              statement.equals(SELECT_QUERY3)) matchCount++;
+          if (name.equals("testplan")) sqlStmtFound = true;
         }
-        assertEquals("Expected all of the prepared statements to be " +
-                      "deallocated since connection is sticky",
-                      0, matchCount);
+        assertEquals("Expected protocol-level prepared statements to be " +
+                      "retained by DEALLOCATE ALL even on a sticky connection",
+                      3, matchCount);
+        assertFalse("Expected SQL-level prepared statement to be dropped " +
+                      "by DEALLOCATE ALL", sqlStmtFound);
+        waitForStickyConnections(0);
 
-        // Make sure conn mgr server hashmaps are updated.
-        // JDBC send CLOSE followed by PARSE with new name, so prev statements
-        // has been evicted from server hashmaps can't be verified here.
         pstmt1.execute();
         pstmt2.execute();
         pstmt3.execute();
@@ -316,8 +380,7 @@ public class TestDeallocatePrepStmts extends BaseYsqlConnMgr {
       rs.next();
       assertEquals(123, rs.getInt(1));
 
-      verifySessionParameterValue(stmt,
-        "ysql_conn_mgr_sticky_object_count", "1");
+      waitForStickyConnections(1);
 
       rs = stmt.executeQuery(queryPgPreparedStatements);
       rs.next();
@@ -353,12 +416,12 @@ public class TestDeallocatePrepStmts extends BaseYsqlConnMgr {
     pstmt3.execute();
   }
 
-  // Verifies that DEALLOCATE drops all invalid protocol-level prepared
-  // statements and preserves valid ones across four plan-invalidation
-  // triggers. Each round follows the same pattern: confirm DEALLOCATE of an
-  // unknown name is a no-op while plans are valid, trigger invalidation,
-  // then confirm DEALLOCATE drops the now-invalid plans and re-execution
-  // re-creates them.
+  // Verifies that DEALLOCATE of a name the backend doesn't know is a silent
+  // no-op for conn mgr clients (vanilla PG raises "prepared statement does
+  // not exist"), and that protocol-level prepared statements survive it
+  // regardless of plan validity. Each round triggers a plan invalidation,
+  // confirms DEALLOCATE still retains the (now-invalid) statements, and
+  // confirms re-execution succeeds via Bind-time replan.
   //
   // Invalidation triggers tested (in order):
   //   1. CREATE TEMP TABLE: adds pg_temp to the effective search_path.
@@ -368,7 +431,7 @@ public class TestDeallocatePrepStmts extends BaseYsqlConnMgr {
   //   4. DROP SCHEMA: removes a schema from the effective search_path,
   //                    detected by OverrideSearchPathMatchesCurrent.
   @Test
-  public void testDeallocateDueToPlanInvalidation() throws Exception {
+  public void testDeallocateNoOpAcrossPlanInvalidation() throws Exception {
 
     Properties props = new Properties();
     props.setProperty("prepareThreshold", "1");
@@ -393,11 +456,11 @@ public class TestDeallocatePrepStmts extends BaseYsqlConnMgr {
       // Round 1: CREATE TEMP TABLE adds pg_temp to search_path.
       stmt.execute("CREATE TEMP TABLE test_table(id int)");
       stmt.execute("DEALLOCATE RandomName");
-      assertEquals("Plans should be dropped after CREATE TEMP TABLE", 0,
+      assertEquals("Plans should be retained after CREATE TEMP TABLE", 3,
                     countMatchingPrepStmts(stmt));
 
       reExecutePrepStmts(pstmt1, pstmt2, pstmt3);
-      assertEquals("Plans should be re-created after re-execution", 3,
+      assertEquals("Plans should be retained after re-execution", 3,
                     countMatchingPrepStmts(stmt));
     }
 
@@ -415,28 +478,263 @@ public class TestDeallocatePrepStmts extends BaseYsqlConnMgr {
 
       stmt.execute("CREATE SCHEMA test_schema");
       stmt.execute("DEALLOCATE RandomName");
-      assertEquals("Plans should be dropped after CREATE SCHEMA", 0,
+      assertEquals("Plans should be retained after CREATE SCHEMA", 3,
                     countMatchingPrepStmts(stmt));
 
       reExecutePrepStmts(pstmt1, pstmt2, pstmt3);
-      assertEquals("Plans should be re-created after re-execution", 3,
+      assertEquals("Plans should be retained after re-execution", 3,
                     countMatchingPrepStmts(stmt));
 
-      // Round 3: SET search_path changes the effective namespace path.
-      stmt.execute("SET search_path TO test_schema, public");
+      // Round 3: changing search_path changes the effective namespace path.
+      // Use set_config instead of a literal SET statement: pgjdbc detects
+      // "SET search_path" and invalidates its client-side statement cache,
+      // which would re-prepare everything under new names.
+      stmt.execute(
+          "SELECT set_config('search_path', 'test_schema, public', false)");
       stmt.execute("DEALLOCATE RandomName");
-      assertEquals("Plans should be dropped after SET search_path", 0,
+      assertEquals("Plans should be retained after search_path change", 3,
                     countMatchingPrepStmts(stmt));
 
       reExecutePrepStmts(pstmt1, pstmt2, pstmt3);
-      assertEquals("Plans should be re-created after re-execution", 3,
+      assertEquals("Plans should be retained after re-execution", 3,
                     countMatchingPrepStmts(stmt));
 
       // Round 4: DROP SCHEMA removes a schema from the effective path.
       stmt.execute("DROP SCHEMA test_schema CASCADE");
       stmt.execute("DEALLOCATE RandomName");
-      assertEquals("Plans should be dropped after DROP SCHEMA", 0,
+      assertEquals("Plans should be retained after DROP SCHEMA", 3,
                     countMatchingPrepStmts(stmt));
+
+      reExecutePrepStmts(pstmt1, pstmt2, pstmt3);
+      assertEquals("Plans should be retained after re-execution", 3,
+                    countMatchingPrepStmts(stmt));
+    }
+  }
+
+  // Verifies Close and re-prepare of same name prepared statement before SYNC
+  // is a successful operation with connection manager, including when the
+  // statement's cached plan has been invalidated (the re-Parse is forwarded
+  // as a ForceParse, which drops the invalid plan and recreates the
+  // statement), and including when an error occurs mid-pipeline.
+  //
+  // Wire sequence:
+  //   Pipeline 1: Parse(s1, "SELECT 1") + Bind(s1) + Execute + Sync
+  //   Pipeline 2: Close(s1) + Parse(s1, "SELECT 1") + Bind(s1) + Execute + Sync
+  //   Pipeline 3: Bind(s1) + Execute + Sync
+  //   Pipeline 4: Close(s1) + Parse(bad SQL) + Parse(s1) + Sync
+  //   Bind(s1) + Execute + Sync                      -> 26000
+  //   Pipeline 5: Parse(s1) + Bind(s1) + Execute + Sync
+  //
+  // Close removes s1 from the client map; pipeline 3 works because the
+  // re-Parse in pipeline 2 registered it again.
+  @Test
+  public void testCloseThenReparseSameStmt() throws Exception {
+    restartClusterWithAdditionalFlags(Collections.emptyMap(), NO_WARMUP_FLAGS);
+
+    try (WireConn c = rawConnBuilder().socketTimeoutMs(SOCKET_TIMEOUT_MS).connect()) {
+      // Pipeline 1: prime s1 on the backend.
+      c.createPipeline()
+       .parse("s1", "SELECT 1").bind("s1").execute().row("1")
+       .sync()
+       .run();
+
+      // Invalidate s1's cached plan via a search_path change, so the
+      // ForceParse in pipeline 2 exercises its drop-if-invalid path.
+      c.createPipeline()
+       .query("SET search_path TO pg_catalog, public")
+       .run();
+
+      // Pipeline 2: Close(s1) + re-Parse(s1) + Bind(s1) + Execute + Sync.
+      // Close is a no-op returning CloseComplete. The re-Parse is forwarded
+      // as a ForceParse: the backend drops the invalidated plan and recreates
+      // the statement, then acks with YbParseComplete which re-records it in
+      // the server hashmap.
+      c.createPipeline()
+       .closeStmt("s1")
+       .parse("s1", "SELECT 1").bind("s1").execute().row("1")
+       .sync()
+       .run();
+
+      // Pipeline 3: Bind(s1) + Execute + Sync.
+      // The Close in pipeline 2 was a no-op on the backend and the re-Parse's
+      // ack re-recorded s1 in both the client map and the server hashmap.
+      c.createPipeline()
+       .bind("s1").execute().row("1")
+       .sync()
+       .run();
+
+      // Invalidate s1's cached plan again before pipeline 4.
+      c.createPipeline()
+       .query("SET search_path TO public, pg_catalog")
+       .run();
+
+      // Pipeline 4: Close(s1) + Parse(bad SQL) + Parse(s1) + Sync.
+      // Close(s1): no-op, backend sends CloseComplete.
+      // Parse(bad SQL): backend returns ErrorResponse; so all subsequent messages
+      //                   are discarded by the backend until Sync. The discarded
+      //                   Parse(s1) never acks, so its undo leaves s1
+      //                   unregistered -- the Close before it was processed.
+      c.createPipeline()
+       .closeStmt("s1")
+       .parse("bad_stmt", "THIS IS NOT VALID SQL $$$$").expectError("syntax error")
+       .parse("s1", "SELECT 1")
+       .sync()
+       .run();
+
+      c.createPipeline()
+       .bind("s1")
+           .expectConnMgrError("26000", "prepared statement \"s1\" does not exist")
+       .execute()
+       .sync()
+       .run();
+
+      // Pipeline 5: Parse(s1) + Bind(s1) + Execute + Sync.
+      c.createPipeline()
+       .parse("s1", "SELECT 1").bind("s1").execute().row("1")
+       .sync()
+       .run();
+    }
+  }
+
+  // Verifies DEALLOCATE ALL (a protocol-level-statement no-op under conn mgr)
+  // followed by re-prepare of the same name before SYNC is a successful
+  // operation with connection manager, and that a bare Bind in the next
+  // pipeline still finds the statement. The re-Parse of a name the client
+  // already registered must overwrite it rather than raise 42P05.
+  // Wire sequence:
+  //   Pipeline 1 : Parse(s1,"SELECT 1") + Bind(s1) + Execute + Sync
+  //   SET search_path (invalidates s1's cached plan)
+  //   Pipeline 2 : Parse(d,"DEALLOCATE ALL") + Bind(d) + Execute
+  //              + Parse(s1,"SELECT 1") + Bind(s1) + Execute + Sync
+  //   Pipeline 3 : Bind(s1) + Execute + Sync
+  @Test
+  public void testDeallocateAllThenReparseSameStmt() throws Exception {
+    restartClusterWithAdditionalFlags(Collections.emptyMap(), NO_WARMUP_FLAGS);
+
+    try (WireConn c = rawConnBuilder().socketTimeoutMs(SOCKET_TIMEOUT_MS).connect()) {
+      // Pipeline 1: prime s1 on the backend.
+      c.createPipeline()
+       .parse("s1", "SELECT 1").bind("s1").execute().row("1")
+       .sync()
+       .run();
+
+      // Invalidate s1's cached plan so that the re-Parse in pipeline 2
+      // exercises ForceParse's drop-if-invalid path (DEALLOCATE ALL itself
+      // retains the statement).
+      c.createPipeline()
+       .query("SET search_path TO pg_catalog, public")
+       .run();
+
+      // Pipeline 2: DEALLOCATE ALL (via extended protocol) followed immediately
+      // by a re-Parse and re-Bind+Execute of s1 in the same pipeline.
+      c.createPipeline()
+       .parse("d", "DEALLOCATE ALL").bind("d").execute().rowCount(0)
+       .parse("s1", "SELECT 1").bind("s1").execute().row("1")
+       .sync()
+       .run();
+
+      // Pipeline 3: Bind(s1) + Execute + Sync.
+      // s1 was re-created in pipeline 2, so a bare Bind must succeed without
+      // any prior Parse in this pipeline.
+      c.createPipeline()
+       .bind("s1").execute().row("1")
+       .sync()
+       .run();
+    }
+  }
+
+  // The conn mgr retain semantics must not leak to regular PG clients: on a
+  // direct PG connection, DEALLOCATE keeps vanilla behavior for
+  // protocol-level prepared statements.
+  @Test
+  public void testVanillaDeallocateOnDirectPgConnection() throws Exception {
+    Properties props = new Properties();
+    // Make sure to use named prepared statements.
+    props.setProperty("prepareThreshold", "1");
+    String queryPgPreparedStatements =
+        "SELECT name FROM pg_prepared_statements WHERE statement = '" +
+        SELECT_QUERY1 + "'";
+    setUpTestTableAndCleanBackends();
+    try (Connection conn = getConnectionBuilder()
+            .withConnectionEndpoint(ConnectionEndpoint.POSTGRES)
+            .connect(props);
+        Statement stmt = conn.createStatement()) {
+
+      PreparedStatement pstmt = conn.prepareStatement(SELECT_QUERY1);
+      pstmt.execute();
+      ResultSet rs = stmt.executeQuery(queryPgPreparedStatements);
+      assertTrue("Expected the protocol-level prepared statement to exist",
+          rs.next());
+      String name = rs.getString("name");
+      assertFalse(rs.next());
+
+      // DEALLOCATE <name> of a protocol-level prepared statement drops it.
+      stmt.execute(String.format("DEALLOCATE \"%s\"", name));
+      rs = stmt.executeQuery(queryPgPreparedStatements);
+      assertFalse("Expected DEALLOCATE to drop the protocol-level prepared " +
+          "statement on a direct PG connection", rs.next());
+
+      // DEALLOCATE of a nonexistent statement raises an error.
+      try {
+        stmt.execute("DEALLOCATE RandomName");
+        fail("Expected DEALLOCATE of a nonexistent prepared statement to " +
+            "fail on a direct PG connection");
+      } catch (SQLException e) {
+        assertTrue("Unexpected error: " + e.getMessage(),
+            e.getMessage().contains(
+                "prepared statement \"randomname\" does not exist"));
+      }
+
+      // DEALLOCATE ALL drops protocol-level prepared statements. Count only
+      // the statements this test created: with prepareThreshold=1 the
+      // verification query itself gets server-prepared before executing and
+      // would otherwise see itself.
+      PreparedStatement pstmt2 = conn.prepareStatement(SELECT_QUERY2);
+      pstmt2.execute();
+      stmt.execute("DEALLOCATE ALL");
+      rs = stmt.executeQuery(QUERY_ALL_PREP_STMTS);
+      while (rs.next()) {
+        String statement = rs.getString("statement");
+        assertFalse("Expected DEALLOCATE ALL to drop \"" + statement +
+            "\" on a direct PG connection",
+            statement.equals(SELECT_QUERY1) || statement.equals(SELECT_QUERY2));
+      }
+    }
+  }
+
+  // A Bind of a statement whose only Parse failed gets 26000 instead of
+  // tearing down the connection: the failed Parse's undo record unregistered
+  // the name. The name remains reusable afterwards.
+  //
+  // Wire sequence:
+  //   Pipeline 1: Parse(s2, bad SQL) + Sync             -> Error + RFQ
+  //   Pipeline 2: Bind(s2) + Execute + Sync             -> Error + RFQ
+  //   Pipeline 3: Parse(s2, "SELECT 1") + Bind(s2) + Execute + Sync
+  @Test
+  public void testBindAfterFailedParse() throws Exception {
+    restartClusterWithAdditionalFlags(Collections.emptyMap(), NO_WARMUP_FLAGS);
+
+    try (WireConn c = rawConnBuilder().socketTimeoutMs(SOCKET_TIMEOUT_MS).connect()) {
+      // Pipeline 1: the only Parse of s2 fails.
+      c.createPipeline()
+       .parse("s2", "THIS IS NOT VALID SQL $$$$").expectError("syntax error")
+       .sync()
+       .run();
+
+      // Pipeline 2: bare Bind of s2, which the undo of the failed Parse
+      // unregistered.
+      c.createPipeline()
+       .bind("s2")
+           .expectConnMgrError("26000", "prepared statement \"s2\" does not exist")
+       .execute()
+       .sync()
+       .run();
+
+      // Pipeline 3: the name is reusable with a valid query.
+      c.createPipeline()
+       .parse("s2", "SELECT 1").bind("s2").execute().row("1")
+       .sync()
+       .run();
     }
   }
 }

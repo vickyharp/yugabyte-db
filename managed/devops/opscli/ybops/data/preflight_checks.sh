@@ -14,6 +14,7 @@ install_node_exporter=false
 skip_ntp_check=false
 mount_points=""
 yb_home_dir="/home/yugabyte"
+yb_user_home="/home/yugabyte"
 # This should be a comma separated key-value list. Associative arrays were add in bash 4.0 so
 # they might not exist in the provided instance depending on how old it is.
 result_kvs=""
@@ -55,7 +56,7 @@ preflight_provision_check() {
     PORT=443
 
     for i in 1 2 3; do
-      timeout 3 bash -c "cat < /dev/null > /dev/tcp/${HOST}/${PORT}" --preserve-status && break
+      timeout --preserve-status 3 bash -c "cat < /dev/null > /dev/tcp/${HOST}/${PORT}" && break
     done
     update_result_json_with_rc "Internet Connection" "$?"
   fi
@@ -162,12 +163,13 @@ preflight_all_checks() {
 
   # Check whether files in home directory are cleaned up if exists.
   # Finds all files including the .yugabytedb folder and ignores other dot files, node-agent files.
+  # An empty bin/ is clean: on SLES, useradd copies /etc/skel/bin into the new home.
   yb_home_dir_clean=true
   if [[ -e "$yb_home_dir" ]]; then
     if [[ "$check_type" == "provision" ]]; then
-      files=$(sudo find "$yb_home_dir" -maxdepth 1 -mindepth 1  -name "bin" -o -name ".yugabytedb" -o -name "controller" -o -name "master" -o -name "tserver")
+      files=$(sudo find "$yb_home_dir" -maxdepth 1 -mindepth 1  -name "bin" ! -empty -o -name ".yugabytedb" -o -name "controller" -o -name "master" -o -name "tserver")
     else
-      files=$(find "$yb_home_dir" -maxdepth 1 -mindepth 1  -name "bin" -o -name ".yugabytedb" -o -name "controller" -o -name "master" -o -name "tserver")
+      files=$(find "$yb_home_dir" -maxdepth 1 -mindepth 1  -name "bin" ! -empty -o -name ".yugabytedb" -o -name "controller" -o -name "master" -o -name "tserver")
     fi
     if [[ -n "$files" ]]; then
       yb_home_dir_clean=false
@@ -225,7 +227,7 @@ check_yugabyte_user_home_if_exists() {
       update_result_json "Home Directory Exists" true
       # Normalize path.
       actual_home_dir=$(readlink -m "$actual_home_dir" 2>&1)
-      if [[ "$actual_home_dir" != "$yb_home_dir" ]]; then
+      if [[ "$actual_home_dir" != "$yb_user_home" ]]; then
         update_result_json "Home Directory Matches" false
       else
         update_result_json "Home Directory Matches" true
@@ -360,9 +362,9 @@ Options:
   --mount_points MOUNT_POINTS
     Commas separated list of mount paths to check permissions of.
   --yb_home_dir HOME_DIR
-    Home directory of yugabyte user.
-  --sudo_pass_file
-    Bash file containing the sudo password variable.
+    Yugabyte software home directory.
+  --yb_user_home HOME_DIR
+    Home directory of the yugabyte OS user (defaults to --yb_home_dir if unset).
   --ports_to_check PORTS_TO_CHECK
     Comma-separated list of ports to check availability
   --tmp_dir TMP_DIRECTORY
@@ -418,17 +420,12 @@ while [[ $# -gt 0 ]]; do
       yb_home_dir=$(readlink -m "$yb_home_dir" 2>&1)
       shift
     ;;
-    --tmp_dir)
-      tmp_dir="$2"
+    --yb_user_home)
+      yb_user_home="$2"
       shift
     ;;
-    --sudo_pass_file)
-      if [ -f $2 ]; then
-        . $2
-        rm -rf "$2"
-      else
-        err_msg "Failed to find sudo_pass_file: $2"
-      fi
+    --tmp_dir)
+      tmp_dir="$2"
       shift
     ;;
     --cleanup)
@@ -445,6 +442,18 @@ while [[ $# -gt 0 ]]; do
   esac
   shift
 done
+
+if id "yugabyte" &>/dev/null; then
+  # Set to the current user's home directory.
+  # This is the behavior in YNP precheck.
+  yb_user_home=$(getent passwd "yugabyte" | cut -d: -f6)
+  echo "Overriding yb_user_home to $yb_user_home from user's home directory" >&2
+else
+  yb_user_home="$yb_home_dir"
+  echo "Using yb_home_dir as yb_user_home: $yb_user_home" >&2
+fi
+
+yb_user_home=$(readlink -m "$yb_user_home" 2>&1)
 
 set_linux_os_name
 preflight_all_checks > /dev/null 2>&1

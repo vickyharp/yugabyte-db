@@ -7,12 +7,28 @@ import {
 import { getValidationMetrics, validateCommonRules } from './validation/common';
 import { validateExpertRules } from './validation/expert';
 import { validateGuidedRules } from './validation/guided';
+import { OnPremValidationContext } from './validation/onPrem';
+import { AVAILABILITY_ZONES_BY_PROVIDER } from '../../fields/FieldNames';
+import { flattenAvailabilityZonesByProvider } from '../../helpers/nodesByProvider';
 
-export const NodesAvailabilitySchema = (resilienceAndRegionsProps?: ResilienceAndRegionsProps) => {
+function resolveAvailabilityZones(parent: NodeAvailabilityProps) {
+  const byProvider = parent[AVAILABILITY_ZONES_BY_PROVIDER];
+  if (byProvider && Object.keys(byProvider).length > 0) {
+    return flattenAvailabilityZonesByProvider(byProvider);
+  }
+  return parent.availabilityZones ?? {};
+}
+
+export const NodesAvailabilitySchema = (
+  resilienceAndRegionsProps?: ResilienceAndRegionsProps,
+  onPremContext?: OnPremValidationContext
+) => {
   return Yup.object<NodeAvailabilityProps>({
     lesserNodes: Yup.number().test('availabilityZones', 'Error', function () {
       const { path, createError } = this;
-      const { availabilityZones, useDedicatedNodes } = this.parent;
+      const parent = this.parent as NodeAvailabilityProps;
+      const { useDedicatedNodes } = parent;
+      const availabilityZones = resolveAvailabilityZones(parent);
       const metrics = getValidationMetrics(availabilityZones, resilienceAndRegionsProps);
       const fieldErrors: Yup.ValidationError[] = [];
 
@@ -21,6 +37,7 @@ export const NodesAvailabilitySchema = (resilienceAndRegionsProps?: ResilienceAn
           availabilityZones,
           path,
           createError,
+          onPremContext,
           resilienceAndRegionsProps
         })
       );
@@ -31,10 +48,11 @@ export const NodesAvailabilitySchema = (resilienceAndRegionsProps?: ResilienceAn
             availabilityZones,
             path,
             createError,
+            onPremContext,
             resilienceAndRegionsProps,
             metrics,
             replicationFactor:
-              (this.parent as NodeAvailabilityProps).replicationFactor ??
+              parent.replicationFactor ??
               resilienceAndRegionsProps?.resilienceFactor ??
               1
           })
@@ -45,6 +63,7 @@ export const NodesAvailabilitySchema = (resilienceAndRegionsProps?: ResilienceAn
             availabilityZones,
             path,
             createError,
+            onPremContext,
             resilienceAndRegionsProps,
             metrics,
             useDedicatedNodes

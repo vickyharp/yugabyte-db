@@ -17,6 +17,7 @@
 #include "yb/common/read_hybrid_time.h"
 
 #include "yb/docdb/bounded_rocksdb_iterator.h"
+#include "yb/docdb/docdb_fwd.h"
 #include "yb/docdb/iter_util.h"
 #include "yb/docdb/transaction_status_cache.h"
 
@@ -97,12 +98,12 @@ class IntentAwareIterator final {
       const DocDB& doc_db, const rocksdb::ReadOptions& read_opts,
       const ReadOperationData& read_operation_data,
       const TransactionOperationContext& txn_op_context,
-      FastBackwardScan use_fast_backward_scan = FastBackwardScan::kFalse,
-      AvoidUselessNextInsteadOfSeek avoid_useless_next_instead_of_seek =
-          AvoidUselessNextInsteadOfSeek::kFalse);
+      IntentAwareIteratorFlags flags = {});
 
   IntentAwareIterator(const IntentAwareIterator& other) = delete;
   void operator=(const IntentAwareIterator& other) = delete;
+
+  ~IntentAwareIterator();
 
   void Revalidate(SeekFilter seek_filter);
 
@@ -154,9 +155,11 @@ class IntentAwareIterator final {
   // Utility function to execute Next and retrieve result via Fetch in one call.
   Result<const FetchedEntry&> FetchNext();
 
-  // Directly fetch value from underlying iterator for specified key. Returns empty slice
-  // when entry not found.
-  Result<Slice> FetchValue(Slice key);
+  // Directly fetches the value from the underlying iterator for the specified key. Returns an
+  // empty slice when the entry is not found. If `update_filter_key` is true, the key must remain
+  // alive until the next filter-key update is performed. The latter only makes sense if the
+  // iterator was created with a variable bloom filter.
+  Result<Slice> FetchValue(Slice key, UpdateFilterKey update_filter_key = UpdateFilterKey::kFalse);
 
   const ReadHybridTime& read_time() const {
     return read_time_;
@@ -322,6 +325,11 @@ class IntentAwareIterator final {
   // Does initial steps for prev doc key/sub doc key seek.
   // Returns true if prepare succeed.
   bool PreparePrev(Slice key);
+
+  // Positions the intent iterator on the latest suitable intent before the given key with a real
+  // seek, whatever its current position. Returns false on error. The intent iterator must be
+  // initialized.
+  bool IntentSeekBeforeKey(Slice key);
 
   bool SatisfyBounds(Slice slice);
 

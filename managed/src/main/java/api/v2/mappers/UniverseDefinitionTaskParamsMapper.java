@@ -11,7 +11,9 @@ import api.v2.models.NodeDetails.MasterStateEnum;
 import api.v2.models.UniverseCreateSpec;
 import api.v2.models.UniverseEditSpec;
 import api.v2.models.UniverseInfo;
+import api.v2.models.UniverseSettings;
 import api.v2.models.UniverseSpec;
+import api.v2.models.XClusterInfo;
 import api.v2.models.YCQLSpec;
 import api.v2.models.YSQLSpec;
 import api.v2.models.YbSoftwareDetails;
@@ -19,11 +21,13 @@ import com.yugabyte.yw.cloud.PublicCloudConstants.Architecture;
 import com.yugabyte.yw.common.gflags.GFlagGroup.GroupName;
 import com.yugabyte.yw.forms.CertsRotateParams;
 import com.yugabyte.yw.forms.EncryptionAtRestConfig;
+import com.yugabyte.yw.forms.ExportTelemetryConfigParams;
 import com.yugabyte.yw.forms.FinalizeUpgradeParams;
 import com.yugabyte.yw.forms.GFlagsUpgradeParams;
 import com.yugabyte.yw.forms.KubernetesGFlagsUpgradeParams;
 import com.yugabyte.yw.forms.KubernetesOverridesUpgradeParams;
 import com.yugabyte.yw.forms.MetricsExportConfigParams;
+import com.yugabyte.yw.forms.ProxyConfigUpdateParams;
 import com.yugabyte.yw.forms.QueryLogConfigParams;
 import com.yugabyte.yw.forms.ResizeNodeParams;
 import com.yugabyte.yw.forms.RestartTaskParams;
@@ -36,6 +40,7 @@ import com.yugabyte.yw.forms.UniverseConfigureTaskParams;
 import com.yugabyte.yw.forms.UniverseDefinitionTaskParams;
 import com.yugabyte.yw.forms.UniverseDefinitionTaskParams.UserIntent;
 import com.yugabyte.yw.forms.UpgradeTaskParams;
+import com.yugabyte.yw.forms.VMImageUpgradeParams;
 import com.yugabyte.yw.models.helpers.NodeDetails.MasterState;
 import com.yugabyte.yw.models.helpers.TaskType;
 import java.util.List;
@@ -58,13 +63,21 @@ import play.mvc.Http.Request;
 @Mapper(
     config = CentralConfig.class,
     mappingControl = DeepClone.class,
-    uses = {ClusterMapper.class, UserMapper.class})
+    uses = {
+      ClusterMapper.class,
+      UserMapper.class,
+      DateTimeMapper.class,
+      CommunicationPortsMapper.class
+    })
 public interface UniverseDefinitionTaskParamsMapper {
   public static UniverseDefinitionTaskParamsMapper INSTANCE =
       Mappers.getMapper(UniverseDefinitionTaskParamsMapper.class);
 
   @Mapping(target = "allProviderUUIDs", ignore = true)
   @Mapping(target = "allCloudTypes", ignore = true)
+  @Mapping(target = "allImageBundles", ignore = true)
+  @Mapping(target = "providerProxyConfigs", ignore = true)
+  @Mapping(target = "AZProxyConfigMap", ignore = true)
   public UniverseDefinitionTaskParams.UserIntent userIntentToUserIntent(
       UniverseDefinitionTaskParams.UserIntent userIntent, @Context Request request);
 
@@ -129,7 +142,19 @@ public interface UniverseDefinitionTaskParamsMapper {
       UniverseDefinitionTaskParams source, @Context Request request);
 
   @InheritConfiguration(name = "defaultMapping")
+  public ExportTelemetryConfigParams toExportTelemetryConfigParams(
+      UniverseDefinitionTaskParams source, @Context Request request);
+
+  @InheritConfiguration(name = "defaultMapping")
   public ResizeNodeParams toResizeNodeParams(
+      UniverseDefinitionTaskParams source, @Context Request request);
+
+  @InheritConfiguration(name = "defaultMapping")
+  public ProxyConfigUpdateParams toProxyConfigUpdateParams(
+      UniverseDefinitionTaskParams source, @Context Request request);
+
+  @InheritConfiguration(name = "defaultMapping")
+  public VMImageUpgradeParams toVMImageUpgradeParams(
       UniverseDefinitionTaskParams source, @Context Request request);
 
   @Mapping(target = "spec", source = ".")
@@ -139,6 +164,7 @@ public interface UniverseDefinitionTaskParamsMapper {
   @Mapping(target = "encryptionAtRestSpec", source = "encryptionAtRestConfig")
   @Mapping(target = "encryptionInTransitSpec", source = ".")
   @Mapping(target = "networkingSpec.communicationPorts", source = "communicationPorts")
+  @Mapping(target = "universeSettings", source = "universeSettings")
   @Mapping(target = "ysql", source = ".")
   @Mapping(target = "ycql", source = ".")
   UniverseSpec toV2UniverseSpec(UniverseDefinitionTaskParams v1UniverseTaskParams);
@@ -152,6 +178,7 @@ public interface UniverseDefinitionTaskParamsMapper {
   UniverseDefinitionTaskParams toV1UniverseDefinitionTaskParamsFromCreateSpec(
       UniverseCreateSpec universeCreateSpec);
 
+  @Mapping(target = "universeSettings", source = "universeSettings")
   UniverseDefinitionTaskParams toV1UniverseDefinitionTaskParamsFromEditSpec(
       UniverseEditSpec universeEditSpec,
       @MappingTarget UniverseDefinitionTaskParams v1UniverseDefinitionTaskParams);
@@ -165,6 +192,22 @@ public interface UniverseDefinitionTaskParamsMapper {
   UniverseInfo toV2UniverseInfo(UniverseDefinitionTaskParams v1UniverseTaskParams);
 
   // below methods are used implicitly to generate other mapping
+
+  // These fields are computable, so omitting them in mapper.
+  @Mapping(target = "sourceXClusterConfigs", ignore = true)
+  @Mapping(target = "targetXClusterConfigs", ignore = true)
+  UniverseDefinitionTaskParams.XClusterInfo toXClusterInfo(
+      UniverseDefinitionTaskParams.XClusterInfo source, @Context Request request);
+
+  @Mapping(target = "sourceXClusterConfigs", ignore = true)
+  @Mapping(target = "targetXClusterConfigs", ignore = true)
+  XClusterInfo toV2XClusterInfo(UniverseDefinitionTaskParams.XClusterInfo source);
+
+  UniverseSettings toV2UniverseSettings(
+      UniverseDefinitionTaskParams.UniverseSettings universeSettings);
+
+  UniverseDefinitionTaskParams.UniverseSettings toV1UniverseSettings(
+      UniverseSettings universeSettings);
 
   @ValueMappings({
     @ValueMapping(target = "X86_64", source = "x86_64"),
@@ -208,8 +251,10 @@ public interface UniverseDefinitionTaskParamsMapper {
     return new EncryptionInTransitSpec()
         .enableNodeToNodeEncrypt(primaryUserIntent.enableNodeToNodeEncrypt)
         .enableClientToNodeEncrypt(primaryUserIntent.enableClientToNodeEncrypt)
+        .useNodeToNodeClientCerts(primaryUserIntent.useNodeToNodeClientCerts)
         .rootCa(universeDetails.rootCA)
-        .clientRootCa(universeDetails.getClientRootCA());
+        .clientRootCa(universeDetails.getClientRootCA())
+        .rootAndClientRootCaSame(universeDetails.rootAndClientRootCASame);
   }
 
   default YSQLSpec toV2YsqlSpec(UniverseDefinitionTaskParams universeDetails) {

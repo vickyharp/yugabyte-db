@@ -4,9 +4,13 @@ import org.junit.Test;
 import org.junit.runner.RunWith;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
+import org.yb.YBTestRunner;
 import org.yb.client.TestUtils;
 import org.yb.minicluster.MiniYBDaemon;
-import org.yb.util.YBTestRunnerNonSanOrAArch64Mac;
+import org.yb.util.RequiresLinux;
+import org.yb.util.SkipOnAArch64;
+import org.yb.util.SkipOnASAN;
+import org.yb.util.SkipOnTSAN;
 
 import java.io.BufferedReader;
 import java.io.InputStreamReader;
@@ -23,7 +27,11 @@ import static org.yb.AssertionWrappers.assertEquals;
  * Verify that the freed memory allocated by a query is released to OS.
  * Skip verifying for override threshold for non Linux distribution as Mac doesn't use TCmalloc
  */
-@RunWith(value = YBTestRunnerNonSanOrAArch64Mac.class)
+@SkipOnTSAN
+@SkipOnASAN
+@RequiresLinux
+@SkipOnAArch64
+@RunWith(value = YBTestRunner.class)
 public class TestPgMemoryGC extends BasePgSQLTest {
   private static final Logger LOG = LoggerFactory.getLogger(TestPgMemoryGC.class);
 
@@ -115,8 +123,16 @@ public class TestPgMemoryGC extends BasePgSQLTest {
   }
 
   private int getWebserverPid() throws Exception {
-    Process p = Runtime.getRuntime().exec(
-      new String[] {"/bin/sh", "-c", "pgrep -f 'YSQL webserver'"});
+    // Restrict to children of this cluster's postmaster: concurrently running tests have their
+    // own YSQL webservers.
+    int backendPid;
+    try (Statement stmt = connection.createStatement()) {
+      ResultSet rs = stmt.executeQuery("SELECT pg_backend_pid()");
+      rs.next();
+      backendPid = rs.getInt(1);
+    }
+    Process p = Runtime.getRuntime().exec(new String[] {"/bin/sh", "-c", String.format(
+        "pgrep -P $(ps -o ppid= -p %d) -f 'YSQL webserver'", backendPid)});
     BufferedReader input = new BufferedReader(new InputStreamReader(p.getInputStream()));
     String line = input.readLine();
     return Integer.parseInt(line);

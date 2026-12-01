@@ -45,7 +45,8 @@ const dropdownColKeys = {
   },
   'Total Time': {
     value: 'total_time',
-    type: 'number'
+    type: 'number',
+    display: 'Total Time (ms)'
   },
   Rows: {
     value: 'rows',
@@ -412,7 +413,9 @@ const SlowQueriesComponent = () => {
                 )}
               </Box>
             ) : (
-              <>Enable query monitoring to see slow queries.</>
+              <div className="slow-queries__empty">
+                Enable query monitoring to see slow queries.
+              </div>
             )}
           </div>
         }

@@ -15,10 +15,15 @@
 
 #include <algorithm>
 #include <future>
+#include <memory>
 #include <ranges>
+#include <tuple>
 #include <type_traits>
+#include <unordered_set>
 
 #include "yb/gutil/stl_util.h"
+
+#include "yb/util/concepts.h"
 
 // Implementation of std functions we want to use, but cannot until we switch to newer C++.
 
@@ -145,5 +150,39 @@ void AddIfMissing(Container& container, T&& value) {
     EmplaceIntoContainer(container, std::forward<T>(value));
   }
 }
+
+template <MoveOnlyType... Args>
+[[nodiscard]] auto MakeSharedFromMoveOnly(Args&&... args) {
+  if constexpr (sizeof...(Args) == 1) {
+    return std::make_shared<Args...>(std::forward<Args>(args)...);
+  } else {
+    static_assert(sizeof...(Args) > 1);
+    return std::make_shared<decltype(std::make_tuple(std::forward<Args>(args)...))>(
+        std::forward<Args>(args)...);
+  }
+}
+
+namespace std_util_internal {
+
+struct TransparentPointerHash {
+  using is_transparent = void;
+  constexpr size_t operator()(const auto& p) const {
+    auto* address = std::to_address(p);
+    return std::hash<decltype(address)>{}(address);
+  }
+};
+
+struct TransparentPointerKeyEqual {
+  using is_transparent = void;
+  bool operator()(const auto& lhs, const auto& rhs) const {
+    return std::to_address(lhs) == std::to_address(rhs);
+  }
+};
+
+} // namespace std_util_internal
+
+template<typename P>
+using PointerUnorderedSet = std::unordered_set<
+    P, std_util_internal::TransparentPointerHash, std_util_internal::TransparentPointerKeyEqual>;
 
 } // namespace yb

@@ -59,6 +59,7 @@
 
 #include "yb/util/stats/perf_step_timer.h"
 #include "yb/util/faststring.h"
+#include "yb/util/status_log.h"
 
 namespace rocksdb {
 
@@ -215,6 +216,12 @@ WriteBatch& WriteBatch::operator=(WriteBatch&& src) {
 }
 
 WriteBatch::~WriteBatch() {}
+
+void WriteBatch::Applied(const Status& status) {
+  if (status.ok() && direct_writer_) {
+    direct_writer_->WriteApplied();
+  }
+}
 
 WriteBatch::Handler::~Handler() { }
 

@@ -15,7 +15,7 @@
 
 #include <stddef.h>
 
-#include "yb/rocksdb/status.h"
+#include "yb/rocksdb/status_fwd.h"
 #include "yb/rocksdb/table/block.h"
 #include "yb/rocksdb/table/two_level_iterator.h"
 
@@ -254,6 +254,10 @@ class MultiLevelIndexReader : public IndexReader {
     return top_level_index_block_->NumRestarts();
   }
 
+  const Block& TEST_GetTopLevelBlock() const {
+    return *top_level_index_block_;
+  }
+
  private:
   size_t size() const override { return top_level_index_block_->size(); }
 
@@ -268,5 +272,10 @@ class MultiLevelIndexReader : public IndexReader {
   const uint32_t num_levels_;
   const std::unique_ptr<Block> top_level_index_block_;
 };
+
+// Test-only: number of DoSeek calls performed by `iter`, which must be a MultiLevelIterator (as
+// returned by MultiLevelIndexReader::NewDataBlockAwareIterator for a multi-level index).
+uint64_t TEST_MultiLevelIndexIteratorNumDoSeekCalls(
+    const DataBlockAwareIndexInternalIterator* iter);
 
 } // namespace rocksdb

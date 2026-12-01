@@ -16,9 +16,12 @@
 #include <boost/range/iterator_range_core.hpp>
 #include <boost/version.hpp>
 
+#include "yb/ash/ash_fwd.h"
+
 #include "yb/client/in_flight_op.h"
 #include "yb/client/tablet_rpc.h"
 
+#include "yb/common/common_fwd.h"
 #include "yb/common/common_types.pb.h"
 #include "yb/common/opid.h"
 #include "yb/common/read_hybrid_time.h"
@@ -54,6 +57,7 @@ struct AsyncRpcMetrics {
   scoped_refptr<EventStats> time_to_send;
   scoped_refptr<Counter> consistent_prefix_successful_reads;
   scoped_refptr<Counter> consistent_prefix_failed_reads;
+  scoped_refptr<Counter> skip_intents_writes;
 };
 
 using InFlightOps = boost::iterator_range<std::vector<InFlightOp>::iterator>;
@@ -63,11 +67,16 @@ struct AsyncRpcData {
   RemoteTablet* tablet = nullptr;
   bool allow_local_calls_in_curr_thread = false;
   bool need_consistent_read = false;
+  bool skip_intents = false;
+  // Read this RPC's ops at in_txn_limit instead of the transaction read time.
+  bool read_at_in_txn_limit = false;
+  // Serve this RPC's reads as snapshot reads even in a SERIALIZABLE transaction.
+  bool force_snapshot_read = false;
   ThreadSafeArenaPtr arena;
   InFlightOps ops;
   bool need_metadata = false;
   bool use_async_write = false;
-  int64_t leader_term = OpId::kUnknownTerm;
+  OpIds pending_async_write_op_ids = {};
 };
 
 struct FlushExtraResult {
@@ -99,7 +108,13 @@ class AsyncRpc : public rpc::Rpc, public TabletRpc {
   const RemoteTablet& tablet() const { return *tablet_invoker_.tablet(); }
   const InFlightOps& ops() const { return ops_; }
 
+  const ash::WaitStateInfoPtr& wait_state() const { return wait_state_; }
+
   std::shared_ptr<tserver::TabletServerServiceProxy> ts_proxy() const { return ts_proxy_; }
+
+  // Whether the call got a response. If not, the response must not be read: the handler of a timed
+  // out local call could still be filling it.
+  bool HasResponse() const;
 
  protected:
   void Finished(const Status& status) override;
@@ -124,6 +139,8 @@ class AsyncRpc : public rpc::Rpc, public TabletRpc {
   // Is this a local call?
   bool IsLocalCall() const;
 
+  rpc::RpcController* PrepareController() override;
+
   Status CheckResponseCount(
       const char* op, const char* name, size_t found, size_t expected);
 
@@ -146,6 +163,9 @@ class AsyncRpc : public rpc::Rpc, public TabletRpc {
   rpc::RpcCommandPtr retained_self_;
 
   std::shared_ptr<tserver::TabletServerServiceProxy> ts_proxy_;
+
+  // Wait state captured at AsyncRpc construction
+  ash::WaitStateInfoPtr wait_state_;
 };
 
 template <class Req, class Resp>
@@ -160,6 +180,8 @@ class AsyncRpcBase : public AsyncRpc {
   bool RefreshMetaCacheWithResponse() override;
 
   void SetRequestRaftConfigOpidIndex(int64_t opid_index) override;
+
+  bool AppliedBeforeReplication() const override { return req_.use_async_write(); }
 
   virtual std::string GetRpcName() = 0;
 
@@ -207,6 +229,8 @@ class ReadRpc : public AsyncRpcBase<tserver::LWReadRequestPB, tserver::LWReadRes
 
   std::string GetRpcName() override { return "Read"; }
 
+  bool AppliedBeforeReplication() const override;
+
  private:
   Status SwapResponses(RefCntBuffer data_holder) override;
   void CallRemoteMethod() override;
@@ -215,9 +239,12 @@ class ReadRpc : public AsyncRpcBase<tserver::LWReadRequestPB, tserver::LWReadRes
 
 class WaitForAsyncWriteRpc : public rpc::Rpc, public TabletRpc {
  public:
+  // Uses partition_key to handle potential tablet splits. tracking_tablet_id always points to the
+  // original parent for tracking purposes.
   WaitForAsyncWriteRpc(
-      const BatcherPtr& batcher, const TabletId& tablet_id,
-      std::shared_ptr<tserver::TabletServerServiceProxy> ts_proxy, const OpId& op_id);
+      const BatcherPtr& batcher, TabletId tracking_tablet_id, PartitionKey partition_key,
+      const std::shared_ptr<const YBTable>& table, const OpId& op_id,
+      const ash::WaitStateInfoPtr& issuing_wait_state);
 
   ~WaitForAsyncWriteRpc() = default;
 
@@ -236,12 +263,20 @@ class WaitForAsyncWriteRpc : public rpc::Rpc, public TabletRpc {
   void Failed(const Status& status) override;
 
  private:
-  const TabletId tablet_id_;
+  void OnKeyLookup(const Result<internal::RemoteTabletPtr>& result);
+  void FinishOrRetry(Status&& status, bool allow_retry = true);
+
+  const TabletId tracking_tablet_id_;
+  const PartitionKey partition_key_;
   const OpId op_id_;
   BatcherPtr batcher_;
-  std::shared_ptr<tserver::TabletServerServiceProxy> ts_proxy_;
+  const std::shared_ptr<const YBTable> table_;
+  TabletInvoker tablet_invoker_;
   tserver::WaitForAsyncWriteRequestPB req_;
   tserver::WaitForAsyncWriteResponsePB resp_;
+
+  // Owns a copy of the issuing statement's ASH metadata, so we can adopt it when we send this RPC.
+  ash::WaitStateInfoPtr wait_state_;
 
   rpc::RpcCommandPtr retained_self_;
 };

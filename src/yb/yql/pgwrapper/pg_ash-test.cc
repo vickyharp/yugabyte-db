@@ -12,6 +12,7 @@
 
 #include "yb/ash/wait_state.h"
 
+#include "yb/common/ddl_mode-test-util.h"
 #include "yb/util/backoff_waiter.h"
 #include "yb/util/debug.h"
 #include "yb/util/test_thread_holder.h"
@@ -104,8 +105,8 @@ class PgAshTest : public LibPqTestBase {
 class PgAshMasterMetadataSerializerTest : public PgAshTest {
  public:
   void UpdateMiniClusterOptions(ExternalMiniClusterOptions* options) override {
-    options->extra_tserver_flags.push_back("--enable_object_locking_for_table_locks=true");
-    options->extra_tserver_flags.push_back("--ysql_yb_ddl_transaction_block_enabled=true");
+    ToggleDDLMode(options->extra_tserver_flags, /* use_legacy = */ false);
+    ToggleDDLMode(options->extra_master_flags, /* use_legacy = */ false);
     PgAshTest::UpdateMiniClusterOptions(options);
   }
 };
@@ -123,6 +124,64 @@ class PgAshSingleNode : public PgAshTest {
 
   int GetNumTabletServers() const override {
     return 1;
+  }
+};
+
+class PgAshVectorIndexTest : public PgAshSingleNode {
+ public:
+  void UpdateMiniClusterOptions(ExternalMiniClusterOptions* options) override {
+    PgAshSingleNode::UpdateMiniClusterOptions(options);
+    // A vector index search is fast, so it is unlikely to be in-flight when the sampler runs.
+    // Force it to linger in the wait state long enough for the sampler to catch it reliably.
+    options->extra_tserver_flags.push_back(Format(
+        "--TEST_yb_ash_wait_code_to_sleep_at=$0",
+        std::to_underlying(ash::WaitStateCode::kVectorIndex_Search)));
+    options->extra_tserver_flags.push_back(Format(
+        "--TEST_yb_ash_sleep_at_wait_state_ms=$0", 2 * kSamplingIntervalMs));
+  }
+};
+
+class PgAshRelationOidTest : public PgAshSingleNode {
+ public:
+  void UpdateMiniClusterOptions(ExternalMiniClusterOptions* options) override {
+    PgAshSingleNode::UpdateMiniClusterOptions(options);
+    // A read is fast, so it is unlikely to be in-flight when the sampler runs. Force it to
+    // linger in the wait state long enough for the sampler to catch it reliably.
+    options->extra_tserver_flags.push_back(Format(
+        "--TEST_yb_ash_wait_code_to_sleep_at=$0,$1,$2",
+        std::to_underlying(ash::WaitStateCode::kCatalogRead),
+        std::to_underlying(ash::WaitStateCode::kTableRead),
+        std::to_underlying(ash::WaitStateCode::kStorageFlush)));
+    options->extra_tserver_flags.push_back(Format(
+        "--TEST_yb_ash_sleep_at_wait_state_ms=$0", 2 * kSamplingIntervalMs));
+  }
+};
+
+class PgAshMinRunningHybridTimeTest : public PgAshSingleNode {
+ public:
+  void UpdateMiniClusterOptions(ExternalMiniClusterOptions* options) override {
+    PgAshSingleNode::UpdateMiniClusterOptions(options);
+    options->extra_tserver_flags.push_back("--transaction_min_running_check_delay_ms=0");
+    options->extra_tserver_flags.push_back("--transaction_min_running_check_interval_ms=50");
+    options->extra_tserver_flags.push_back(Format(
+        "--TEST_inject_txn_get_status_delay_ms=$0", 4 * kTimeMultiplier * kSamplingIntervalMs));
+    options->extra_tserver_flags.push_back(
+      "--ysql_yb_disable_wait_for_backends_catalog_version=true");
+    options->extra_tserver_flags.push_back("--index_backfill_wait_for_old_txns_ms=30000");
+  }
+};
+
+class PgAshWritePipeliningTest : public PgAshTest {
+ public:
+  void UpdateMiniClusterOptions(ExternalMiniClusterOptions* options) override {
+    PgAshTest::UpdateMiniClusterOptions(options);
+    options->extra_tserver_flags.push_back(
+        "--allowed_preview_flags_csv=ysql_enable_write_pipelining");
+    options->extra_tserver_flags.push_back("--ysql_enable_write_pipelining=true");
+    // Slow the follower ack so the WaitForAsyncWrite RPC actually parks; otherwise the write is
+    // usually replicated before it even arrives.
+    options->extra_tserver_flags.push_back(Format(
+        "--TEST_delay_update_consensus_requests_ms=$0", 2 * kTimeMultiplier * kSamplingIntervalMs));
   }
 };
 
@@ -156,7 +215,7 @@ class PgWaitEventAuxTest : public PgAshSingleNode {
 
   void UpdateMiniClusterOptions(ExternalMiniClusterOptions* options) override {
     options->extra_tserver_flags.push_back(Format("--TEST_yb_ash_sleep_at_wait_state_ms=$0",
-        4 * kTimeMultiplier * kSamplingIntervalMs));
+        2 * kTimeMultiplier * kSamplingIntervalMs));
 
     options->extra_tserver_flags.push_back(Format(
         "--TEST_yb_test_wait_event_aux_to_sleep_at_csv=$0", ConvertToCSV(rpc_list_)));
@@ -197,6 +256,15 @@ class PgBgWorkersTest : public PgAshSingleNode {
     // Disable auto analyze because it changes the query plan of test: ValidateBgWorkers.
     options->extra_tserver_flags.push_back("--ysql_enable_auto_analyze=false");
     PgAshSingleNode::UpdateMiniClusterOptions(options);
+  }
+};
+
+class PgWaitOnConflictAshTest : public PgAshSingleNode {
+ public:
+  void UpdateMiniClusterOptions(ExternalMiniClusterOptions* options) override {
+    PgAshSingleNode::UpdateMiniClusterOptions(options);
+    // Short refresh so several wait-queue refresh retries fire during the test window.
+    options->extra_tserver_flags.push_back("--refresh_waiter_timeout_ms=200");
   }
 };
 
@@ -241,8 +309,13 @@ const Configuration kIndexRPCs{
     ash::PggateRPC::kGetIndexBackfillProgress,
     ash::PggateRPC::kWaitForBackendsCatalogVersion},
   .tserver_flags = {
-    "--ysql_yb_test_block_index_phase=postbackfill",
-    "--ysql_disable_index_backfill=false"}};
+    "--ysql_yb_test_block_index_phase=indisvalid",
+    "--ysql_disable_index_backfill=false",
+    "--enable_object_locking_for_table_locks=false",
+    "--ysql_yb_ddl_transaction_block_enabled=false",
+    "--ysql_yb_enable_ddl_savepoint_support=false",
+    "--ysql_yb_enable_new_relation_fastpath_write_in_txn_blocks=false",
+    "--ysql_enable_concurrent_ddl=false"}};
 
 // Test for RPCs which are fired with queries related to replication slots
 const Configuration kReplicationRPCs{
@@ -300,6 +373,10 @@ const Configuration kParallelRPCs{
 const Configuration kTabletSplitRPCs{
   .rpc_list = {
     ash::PggateRPC::kGetTablePartitionList},
+  // The harness default of 0 lets the child's post-split compaction move its history cutoff past
+  // the read time of a concurrent SELECT, which then fails with "Snapshot too old".
+  .tserver_flags = {
+    "--timestamp_history_retention_interval_sec=3600"},
   .master_flags = {
     "--enable_automatic_tablet_splitting=true",
     "--tablet_split_low_phase_shard_count_per_node=2",
@@ -706,6 +783,10 @@ TEST_F_EX(PgWaitEventAuxTest, PgCDCServiceRPCs, PgCDCWaitEventAux) {
   static constexpr auto kTableName = "test_table";
   static constexpr auto kSlotName = "test_slot";
 
+  // A slot streams the bootstrap's DDL if it commits after slot creation, and pg_recvlogical then
+  // reaches its end position before the walsender check below.
+  ASSERT_OK(WaitForListenNotifyBootstrap());
+
   ASSERT_OK(conn_->ExecuteFormat("CREATE TABLE $0 (k INT PRIMARY KEY)", kTableName));
   auto res = ASSERT_RESULT(conn_->FetchFormat(
       "SELECT * FROM pg_create_logical_replication_slot('$0', 'test_decoding')", kSlotName));
@@ -713,8 +794,10 @@ TEST_F_EX(PgWaitEventAuxTest, PgCDCServiceRPCs, PgCDCWaitEventAux) {
   // Create a new table after slot creation so that UpdatePublicationTableListRPC is called.
   ASSERT_OK(conn_->Execute("CREATE TABLE test_table_2 (k INT PRIMARY KEY)"));
 
+  const auto txn_ddl = ASSERT_RESULT(cluster_->GetFlag(
+      pg_ts, "ysql_yb_enable_replication_slot_transactional_ddl")) == "true";
   TestThreadHolder thread_holder;
-  thread_holder.AddThreadFunctor([this]() {
+  thread_holder.AddThreadFunctor([this, txn_ddl]() {
     std::vector<std::string> argv = {
         GetPgToolPath("pg_recvlogical"),
         "--dbname=yugabyte",
@@ -722,7 +805,9 @@ TEST_F_EX(PgWaitEventAuxTest, PgCDCServiceRPCs, PgCDCWaitEventAux) {
         Format("--host=$0", pg_ts->bind_host()),
         Format("--port=$0", pg_ts->ysql_port()),
         Format("--slot=$0", kSlotName),
-        "--endpos=0/6", // so that the replication stops after 2 commits
+        // With transactional DDL, DDL records also take LSN values. Therefore, adjust endpos
+        // accordingly so that both the commits are streamed.
+        Format("--endpos=0/$0", txn_ddl ? "11" : "6"),
         "--file=-",
         "--start"
     };
@@ -985,6 +1070,42 @@ TEST_F(PgAshTest, TestTServerMetadataSerializer) {
     ASSERT_GT(count, 0);
   }
   LOG_WITH_FUNC(INFO) << "done";
+}
+
+TEST_F(PgAshMinRunningHybridTimeTest, TestMinRunningHybridTimeWaitEventHasTabletId) {
+  static constexpr auto kTableName = "min_running_ash_test";
+
+  ASSERT_OK(conn_->ExecuteFormat(
+      "CREATE TABLE $0 (k INT PRIMARY KEY, v INT) SPLIT INTO 1 TABLETS", kTableName));
+  ASSERT_OK(conn_->ExecuteFormat("INSERT INTO $0 VALUES (1, 1)", kTableName));
+
+  const auto tablet_id = ASSERT_RESULT(conn_->FetchRow<std::string>(Format(
+      "SELECT tablet_id FROM yb_local_tablets WHERE table_name = '$0'", kTableName)));
+
+  ASSERT_OK(conn_->StartTransaction(IsolationLevel::SNAPSHOT_ISOLATION));
+  ASSERT_OK(conn_->ExecuteFormat("UPDATE $0 SET v = 2 WHERE k = 1", kTableName));
+
+  TestThreadHolder index_backfill_thread;
+  index_backfill_thread.AddThreadFunctor([this] {
+    auto conn = ASSERT_RESULT(Connect());
+    ASSERT_OK(conn.Execute("CREATE INDEX idx_min_running_ash_test ON min_running_ash_test (v)"));
+  });
+
+  const auto min_running_query_id =
+      std::to_underlying(ash::FixedQueryId::kQueryIdForMinRunningHybridTime);
+  const auto ash_query = Format(
+      "SELECT COUNT(*) FROM yb_active_session_history "
+      "WHERE query_id = $0 "
+      "AND wait_event = 'TransactionStatusCache_DoGetCommitData' "
+      "AND wait_event_component = 'TServer' "
+      "AND wait_event_aux = SUBSTRING('$1', 1, 15)",
+      min_running_query_id, tablet_id);
+
+  ASSERT_OK(WaitFor([&]() -> Result<bool> {
+    return VERIFY_RESULT(conn_->FetchRow<int64_t>(ash_query)) > 0;
+  }, 30s * kTimeMultiplier, "wait for MinRunningHybridTime ASH sample"));
+
+  ASSERT_OK(conn_->RollbackTransaction());
 }
 
 TEST_F(PgAshMasterMetadataSerializerTest, TestMasterMetadataSerializer) {
@@ -1307,9 +1428,9 @@ class PgTransactionWaitEventTest : public PgAshSingleNode {
   }
 
   void UpdateMiniClusterOptions(ExternalMiniClusterOptions* options) override {
-    // Sleep for 4 * kSamplingIntervalMs to ensure ASH captures the wait events
+    // Sleep for 2 * kSamplingIntervalMs to ensure ASH captures the wait events
     options->extra_tserver_flags.push_back(Format("--TEST_yb_ash_sleep_at_wait_state_ms=$0",
-        4 * kTimeMultiplier * kSamplingIntervalMs));
+        2 * kTimeMultiplier * kSamplingIntervalMs));
     // Set the specific wait code to sleep at
     options->extra_tserver_flags.push_back(Format("--TEST_yb_ash_wait_code_to_sleep_at=$0",
         std::to_underlying(WaitEvent)));
@@ -1498,6 +1619,252 @@ TEST_P(YbAshV2TestWithCircularBufferSize, TestYbAshFunctionAndViewReturnSameSamp
              "AND sample_time < '$2'", kView, start_time, end_time),
       Format("SELECT sample_time, query_id FROM $0('$1', '$2')",
              kView, start_time, end_time)}));
+}
+
+TEST_P(YbAshV2TestWithCircularBufferSize, TestTimeBoundsBetweenSamples) {
+  constexpr auto kView = "yb_active_session_history";
+  // A single sleeping session gives one sample per sampling round, so with the 1 KiB buffer
+  // there is a time gap between the last slot and slot 0.
+  auto conn = ASSERT_RESULT(Connect());
+  ASSERT_OK(conn.Fetch("SELECT pg_sleep(2)"));
+  ASSERT_OK(StopAshSampling());
+
+  // Bounds: every sample time, every midpoint between consecutive sample times, one point on
+  // each side of the buffer's time range, and times at and before 2000-01-01, where
+  // timestamptz is 0. The view filtered on sample_time is the expected result.
+  const auto [num_sample_times, bad_start_bounds, bad_end_bounds, bad_empty_ranges] =
+      ASSERT_RESULT((conn_->FetchRow<int64_t, int64_t, int64_t, int64_t>(Format(R"#(
+          WITH times AS (SELECT DISTINCT sample_time AS ts FROM $0),
+               bounds AS (SELECT ts FROM times
+                          UNION
+                          SELECT ts + (LEAD(ts) OVER (ORDER BY ts) - ts) / 2 FROM times
+                          UNION
+                          SELECT MIN(ts) - INTERVAL '1 ms' FROM times
+                          UNION
+                          SELECT MAX(ts) + INTERVAL '1 ms' FROM times
+                          UNION
+                          SELECT '2000-01-01 00:00:00+00'
+                          UNION
+                          SELECT '1999-12-31 00:00:00+00'),
+               results AS (
+                 SELECT
+                   ARRAY(SELECT sample_time FROM $0 WHERE sample_time >= b.ts ORDER BY 1)
+                     = ARRAY(SELECT sample_time FROM $0(b.ts) ORDER BY 1) AS start_ok,
+                   ARRAY(SELECT sample_time FROM $0 WHERE sample_time < b.ts ORDER BY 1)
+                     = ARRAY(SELECT sample_time FROM $0(NULL, b.ts) ORDER BY 1) AS end_ok,
+                   (SELECT COUNT(*) FROM $0(b.ts, b.ts)) = 0 AS empty_ok
+                 FROM bounds b WHERE b.ts IS NOT NULL)
+          SELECT (SELECT COUNT(*) FROM times),
+                 COUNT(*) FILTER (WHERE NOT start_ok),
+                 COUNT(*) FILTER (WHERE NOT end_ok),
+                 COUNT(*) FILTER (WHERE NOT empty_ok)
+          FROM results
+      )#", kView))));
+  // At least one gap between samples, or the checks below compare empty results.
+  ASSERT_GE(num_sample_times, 2);
+  EXPECT_EQ(bad_start_bounds, 0);
+  EXPECT_EQ(bad_end_bounds, 0);
+  EXPECT_EQ(bad_empty_ranges, 0);
+}
+
+// Regression test: ASH samples for ConflictResolution_WaitOnConflictingTxns must carry the user's
+// query_id across wait-queue refresh retries. The wait queue refreshes a stalled waiter every
+// refresh_waiter_timeout_ms; the waiter's Write RPC times out and is re-sent by RpcRetrier on a
+// reactor thread. AsyncRpc::SendRpc re-adopts the caller's wait state so the new
+// LocalYBInboundCall's CallStateListener::UpdateInfo can copy the user's query_id from
+// CurrentWaitState() (rpc_wait_state.cc, is_local_call branch). Without that re-adopt, every
+// refresh creates a fresh wait state with query_id=0 and ASH attributes the conflict-wait time to
+// no query.
+TEST_F_EX(PgAshTest, ConflictWaitPropagatesQueryIdAcrossRefresh, PgWaitOnConflictAshTest) {
+  ASSERT_OK(conn_->Execute("CREATE TABLE toto (id INT)"));
+  ASSERT_OK(conn_->Execute("INSERT INTO toto VALUES (1)"));
+
+  // Session 1: hold the row's intent lock open in a transaction.
+  auto conn1 = ASSERT_RESULT(Connect());
+  ASSERT_OK(conn1.StartTransaction(IsolationLevel::SNAPSHOT_ISOLATION));
+  ASSERT_OK(conn1.Execute("UPDATE toto SET id = 2"));
+
+  // Session 2: conflicting UPDATE that will wait in the conflict wait queue.
+  auto conn2 = ASSERT_RESULT(Connect());
+  ASSERT_OK(conn2.StartTransaction(IsolationLevel::SNAPSHOT_ISOLATION));
+
+  TestThreadHolder thread_holder;
+  Status update_status;
+  thread_holder.AddThreadFunctor([&conn2, &update_status] {
+    update_status = conn2.Execute("UPDATE toto SET id = 3");
+  });
+
+  // Span multiple refresh_waiter_timeout_ms intervals so the buggy retry path fires several
+  // times.
+  SleepFor(1s);
+
+  // Release session 1 so session 2 unblocks.
+  ASSERT_OK(conn1.Execute("COMMIT"));
+  thread_holder.JoinAll();
+  ASSERT_OK(update_status);
+
+  const auto ash_query =  "SELECT COUNT(*) FROM yb_active_session_history "
+      "WHERE wait_event = 'ConflictResolution_WaitOnConflictingTxns'";
+
+  // Confirm the conflict-wait path was actually exercised.
+  const auto total_conflict_samples = ASSERT_RESULT(conn_->FetchRow<int64_t>(ash_query));
+
+  ASSERT_GT(total_conflict_samples, 0)
+      << "ASH did not record any ConflictResolution_WaitOnConflictingTxns samples; the "
+      << "conflict-wait path was not exercised.";
+
+  // No sample for this wait event should have query_id=0; every one should carry the UPDATE's
+  // query_id.
+  const auto zero_query_id_samples = ASSERT_RESULT(conn_->FetchRow<int64_t>(Format(
+      "$0 AND query_id = 0", ash_query)));
+
+  ASSERT_EQ(zero_query_id_samples, 0)
+      << "Found " << zero_query_id_samples << "ConflictResolution_WaitOnConflictingTxns "
+      << "samples with query_id=0. Wait-queue refresh retries are dropping the user's wait "
+      << "state when AsyncRpc::SendRpc runs on the reactor thread.";
+}
+
+// Verifies that a YSQL vector index (pgvector / ybhnsw) search shows up in ASH as the
+// VectorIndex_Search wait event, attributed to the originating query. The search runs under a
+// tserver Read RPC, so the sample carries the query's query_id and is not filtered by the sampler.
+TEST_F_EX(PgAshTest, VectorIndexSearch, PgAshVectorIndexTest) {
+  constexpr int kNumRows = 1000;
+
+  ASSERT_OK(conn_->Execute("CREATE EXTENSION IF NOT EXISTS vector"));
+  ASSERT_OK(conn_->Execute("CREATE TABLE vectors (id int PRIMARY KEY, embedding vector(3))"));
+  ASSERT_OK(conn_->ExecuteFormat(
+      "INSERT INTO vectors SELECT i, format('[%s,%s,%s]', i, i + 1, i + 2)::vector "
+      "FROM generate_series(1, $0) i", kNumRows));
+  ASSERT_OK(conn_->Execute(
+      "CREATE INDEX ON vectors USING ybhnsw (embedding vector_l2_ops)"));
+
+  const std::string search_query =
+      "SELECT id FROM vectors ORDER BY embedding <-> '[1, 2, 3]' LIMIT 5";
+
+  // Drive searches continuously so the sampler observes the (deliberately slowed) search.
+  thread_holder_.AddThreadFunctor(
+      [this, &stop = thread_holder_.stop_flag(), search_query] {
+    auto conn = ASSERT_RESULT(Connect());
+    while (!stop) {
+      ASSERT_RESULT(conn.FetchRows<int32_t>(search_query));
+    }
+  });
+
+  // Let ASH take several samples.
+  SleepFor(kSamplingIntervalMs * 40ms * kTimeMultiplier);
+  thread_holder_.Stop();
+
+  const auto query_id = ASSERT_RESULT(conn_->FetchRow<int64_t>(
+      "SELECT queryid FROM pg_stat_statements "
+      "WHERE query LIKE 'SELECT id FROM vectors ORDER BY%'"));
+
+  const auto count = ASSERT_RESULT(conn_->FetchRow<int64_t>(Format(
+      "SELECT COUNT(*) FROM yb_active_session_history "
+      "WHERE wait_event = 'VectorIndex_Search' AND query_id = $0", query_id)));
+  ASSERT_GT(count, 0)
+      << "ASH recorded no VectorIndex_Search samples carrying the search query_id; the wait "
+      << "event was either not entered or not attributed to the originating query.";
+}
+
+// The wait event aux of a read is the OID of the relation which is read, and the aux of a flush
+// of buffered writes is the OID of the relation they belong to when they all belong to one.
+TEST_F_EX(PgAshTest, ReadsReportRelationOid, PgAshRelationOidTest) {
+  static constexpr auto kCatalogRelName = "pg_statistic_ext_data";
+  static constexpr auto kTableName = "ash_relation_oid_test";
+  static constexpr auto kRowsPerInsert = 100;
+
+  ASSERT_OK(conn_->ExecuteFormat("CREATE TABLE $0 (k INT PRIMARY KEY, v INT)", kTableName));
+  ASSERT_OK(conn_->ExecuteFormat("INSERT INTO $0 VALUES (0, 0)", kTableName));
+
+  // Read both relations continuously so the sampler observes the (deliberately slowed) reads.
+  thread_holder_.AddThreadFunctor([this, &stop = thread_holder_.stop_flag()] {
+    auto conn = ASSERT_RESULT(Connect());
+    while (!stop) {
+      ASSERT_RESULT(conn.FetchRow<int64_t>(Format("SELECT COUNT(*) FROM $0", kCatalogRelName)));
+      ASSERT_RESULT(conn.FetchRow<int64_t>(Format("SELECT COUNT(*) FROM $0", kTableName)));
+    }
+  });
+
+  // A multi row insert buffers its writes and flushes them in one request. The table has no
+  // secondary index, so the flushed operations all belong to it and the flush reports its OID.
+  thread_holder_.AddThreadFunctor([this, &stop = thread_holder_.stop_flag()] {
+    auto conn = ASSERT_RESULT(Connect());
+    for (int i = 0; !stop; ++i) {
+      ASSERT_OK(conn.ExecuteFormat(
+          "INSERT INTO $0 SELECT i, i FROM generate_series($1, $2) i",
+          kTableName, i * kRowsPerInsert + 1, (i + 1) * kRowsPerInsert));
+    }
+  });
+
+  const auto ash_query = Format(
+      "SELECT COUNT(*) FILTER (WHERE wait_event = 'CatalogRead' "
+      "  AND wait_event_aux = '$0'::regclass::oid::text) > 0 "
+      "AND COUNT(*) FILTER (WHERE wait_event = 'TableRead' "
+      "  AND wait_event_aux = '$1'::regclass::oid::text) > 0 "
+      "AND COUNT(*) FILTER (WHERE wait_event = 'StorageFlush' "
+      "  AND wait_event_aux = '$1'::regclass::oid::text) > 0 "
+      "FROM yb_active_session_history",
+      kCatalogRelName, kTableName);
+  const auto status = WaitFor([this, &ash_query]() -> Result<bool> {
+    return conn_->FetchRow<bool>(ash_query);
+  }, 60s * kTimeMultiplier,
+     "wait for CatalogRead, TableRead and StorageFlush samples with their relation OID");
+  thread_holder_.Stop();
+  ASSERT_OK(status);
+}
+
+// With write pipelining the write is acked before Raft replication. Check that the tracking
+// WaitForAsyncWrite RPC and the deferred commit both attribute their waits to the issuing
+// statement instead of landing at query_id 0.
+TEST_F_EX(PgAshTest, WritePipeliningWaitAttributedToStatement, PgAshWritePipeliningTest) {
+  static constexpr auto kTableName = "pipelined_tbl";
+  ASSERT_OK(conn_->ExecuteFormat("CREATE TABLE $0 (k INT PRIMARY KEY, v INT)", kTableName));
+
+  thread_holder_.AddThreadFunctor([this, &stop = thread_holder_.stop_flag()] {
+    auto conn = ASSERT_RESULT(Connect());
+    for (int i = 0; !stop; i += 2) {
+      ASSERT_OK(conn.StartTransaction(IsolationLevel::SNAPSHOT_ISOLATION));
+      ASSERT_OK(conn.ExecuteFormat(
+          "INSERT INTO $0 VALUES ($1, 0), ($2, 0)", kTableName, i, i + 1));
+      ASSERT_OK(conn.CommitTransaction());
+    }
+  });
+
+  // Let ASH take several samples.
+  SleepFor(kSamplingIntervalMs * 40ms * kTimeMultiplier);
+  thread_holder_.Stop();
+
+  const auto query_id = ASSERT_RESULT(conn_->FetchRow<int64_t>(Format(
+      "SELECT queryid FROM pg_stat_statements WHERE query LIKE 'INSERT INTO $0%'", kTableName)));
+
+  // yb_active_session_history is node-local, so aggregate across all tservers.
+  int64_t attributed = 0;
+  int64_t drained = 0;
+  for (auto* ts : cluster_->tserver_daemons()) {
+    auto conn = ASSERT_RESULT(ConnectToTs(*ts));
+    attributed += ASSERT_RESULT(conn.FetchRow<int64_t>(Format(
+        "SELECT COUNT(*) FROM yb_active_session_history "
+        "WHERE wait_event = 'Raft_WaitingForPipelinedReplication' AND query_id = $0", query_id)));
+    // Also make sure we aren't seeing any unattributed Raft_WaitingForReplication events.
+    const auto unattributed = ASSERT_RESULT((conn.FetchRows<std::string, int64_t>(
+        "SELECT wait_event, COUNT(*) FROM yb_active_session_history "
+        "WHERE query_id = 0 AND wait_event IN "
+        "('Raft_WaitingForPipelinedReplication', 'YBClient_WaitingForPipelinedWrites', "
+        "'Raft_WaitingForReplication') "
+        "GROUP BY 1 ORDER BY 2 DESC")));
+    for (const auto& [event, count] : unattributed) {
+      ADD_FAILURE() << count << " " << event << " samples with query_id=0 on tserver "
+                    << ts->uuid() << "; pipelining is dropping ASH metadata.";
+    }
+    drained += ASSERT_RESULT(conn.FetchRow<int64_t>(
+        "SELECT COUNT(*) FROM yb_active_session_history "
+        "WHERE wait_event = 'YBClient_WaitingForPipelinedWrites' AND query_id != 0"));
+  }
+  ASSERT_GT(attributed, 0) << "No Raft_WaitingForPipelinedReplication samples carrying the "
+                           << "INSERT's query_id; not entered, or not attributed.";
+  ASSERT_GT(drained, 0) << "No attributed YBClient_WaitingForPipelinedWrites samples; the commit "
+                        << "was not deferred behind the async writes, or the drain is not "
+                        << "instrumented.";
 }
 
 } // namespace yb::pgwrapper

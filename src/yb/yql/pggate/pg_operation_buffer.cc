@@ -174,18 +174,26 @@ void EnsureCapacity(InFlightOps* in_flight_ops, BufferingSettings buffering_sett
 } // namespace
 
 void BufferableOperations::Add(PgsqlOpPtr&& op, const PgTableDesc& table) {
+  DCHECK(operations_.empty() || SkipIntents(*operations_.front()) == SkipIntents(*op))
+      << "All operations within BufferableOperations must have the same skip_intents state.";
+  const auto relation = table.pg_table_id();
+  // single_relation_oid_ should only be set if all ops belong to the same oid
+  single_relation_oid_ = operations_.empty() || single_relation_oid_ == relation.object_oid
+      ? relation.object_oid : kPgInvalidOid;
   operations_.push_back(std::move(op));
-  relations_.push_back(table.pg_table_id());
+  relations_.push_back(relation);
 }
 
 void BufferableOperations::Swap(BufferableOperations* rhs) {
   operations_.swap(rhs->operations_);
   relations_.swap(rhs->relations_);
+  std::swap(single_relation_oid_, rhs->single_relation_oid_);
 }
 
 void BufferableOperations::Clear() {
   operations_.clear();
   relations_.clear();
+  single_relation_oid_ = kPgInvalidOid;
 }
 
 void BufferableOperations::Reserve(size_t capacity) {
@@ -204,6 +212,7 @@ size_t BufferableOperations::Size() const {
 void BufferableOperations::MoveTo(PgsqlOps& operations, PgObjectIds& relations) && {
   operations = std::move(operations_);
   relations = std::move(relations_);
+  single_relation_oid_ = kPgInvalidOid;
 }
 
 std::pair<BufferableOperations, BufferableOperations> Split(
@@ -225,6 +234,15 @@ std::pair<BufferableOperations, BufferableOperations> Split(
   }
   operations.resize(index);
   relations.resize(index);
+
+  if (ops.single_relation_oid_ != kPgInvalidOid) {
+    tail.single_relation_oid_ = ops.single_relation_oid_;
+  } else {
+    // Recompute single_relation_oid_ as split ops may now end up belonging to the same oid
+    const auto oid_of = [](const PgObjectId& relation) { return relation.object_oid; };
+    ops.single_relation_oid_ = SingleRelationOid(relations, oid_of);
+    tail.single_relation_oid_ = SingleRelationOid(tail.relations_, oid_of);
+  }
   return {std::move(ops), std::move(tail)};
 }
 
@@ -377,12 +395,10 @@ class PgOperationBuffer::Impl {
   }
 
   Status DoAdd(const PgTableDesc& table, PgsqlWriteOpPtr op, bool transactional) {
-    // Check for buffered operation related to same row.
-    // If multiple operations are performed in context of single RPC second operation will not
-    // see the results of first operation on DocDB side.
-    // Multiple operations on same row must be performed in context of different RPC.
-    // Flush is required in this case.
     auto& target = transactional ? txn_ops_ : ops_;
+    if (!target.Empty() && SkipIntents(*op) != SkipIntents(*target.operations().front())) {
+      RETURN_NOT_OK(Flush(PgFlushDebugContext::SwitchSkipIntentsMode()));
+    }
     if (target.Empty()) {
       target.Reserve(buffering_settings_.max_batch_size);
     }
@@ -408,6 +424,11 @@ class PgOperationBuffer::Impl {
       RETURN_NOT_OK(SendBuffer(PgFlushDebugContext::BufferFull(total_bytes_in_buffer_ + payload)));
     }
 
+    // Check for buffered operation related to same row.
+    // If multiple operations are performed in context of single RPC second operation will not
+    // see the results of first operation on DocDB side.
+    // Multiple operations on same row must be performed in context of different RPC.
+    // Flush is required in this case.
     if (!packed_rows.empty()) {
       // Optimistically assume that we don't have conflicts with existing operations.
       bool has_conflict = false;
@@ -490,17 +511,9 @@ class PgOperationBuffer::Impl {
   }
 
   Status EnsureCompleted(size_t count) {
-    while (count > 0 && !in_flight_ops_.empty()) {
-      // Move the operation out of the queue into a local variable.
-      // This ensures this specific operation is removed from the in-flight list
-      // regardless of whether Get() succeeds or fails, even if Get() throws an
-      // exception.
-      auto op = std::move(in_flight_ops_.front());
+    for (; count && !in_flight_ops_.empty(); --count) {
+      RETURN_NOT_OK(in_flight_ops_.front().future.Get());
       in_flight_ops_.pop_front();
-      --count;
-
-      Status status = op.future.Get();
-      RETURN_NOT_OK(status);
     }
     return Status::OK();
   }

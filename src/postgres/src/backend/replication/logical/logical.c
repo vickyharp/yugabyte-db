@@ -337,6 +337,7 @@ StartupDecodingContext(List *output_plugin_options,
 			hash_create("yb_needs_relcache_invalidation table",
 						32,		/* start small and extend */
 						&ctl, HASH_ELEM | HASH_BLOBS);
+		ctx->yb_inval_catalog_on_decode_commit = false;
 	}
 
 	MemoryContextSwitchTo(old_context);
@@ -783,6 +784,13 @@ YBValidateOutputPlugin(char *plugin)
 {
 	OutputPluginCallbacks *callbacks;
 
+	/*
+	 * The sentinel YB_GRPC_STREAM_INDICATOR marks a slot as a gRPC stream slot.
+	 * gRPC streams have no output plugin, so skip the load attempt.
+	 */
+	if (strcmp(plugin, YB_GRPC_STREAM_INDICATOR) == 0)
+		return;
+
 	callbacks = palloc(sizeof(OutputPluginCallbacks));
 	LoadOutputPlugin(callbacks, plugin);
 	pfree(callbacks);
@@ -791,17 +799,17 @@ YBValidateOutputPlugin(char *plugin)
 void
 YBValidateLsnType(char *lsn_type)
 {
-	if (!(strcmp(lsn_type, LSN_TYPE_SEQUENCE) == 0
-		  || strcmp(lsn_type, LSN_TYPE_HYBRID_TIME) == 0))
+	if (!(pg_strcasecmp(lsn_type, LSN_TYPE_SEQUENCE) == 0
+		  || pg_strcasecmp(lsn_type, LSN_TYPE_HYBRID_TIME) == 0))
 		elog(ERROR, "lsn type can only be SEQUENCE or HYBRID_TIME");
 }
 
 YbCRSLsnType
 YBParseLsnType(char *lsn_type)
 {
-	if (strcmp(lsn_type, LSN_TYPE_SEQUENCE) == 0)
+	if (pg_strcasecmp(lsn_type, LSN_TYPE_SEQUENCE) == 0)
 		return CRS_SEQUENCE;
-	else if (strcmp(lsn_type, LSN_TYPE_HYBRID_TIME) == 0)
+	else if (pg_strcasecmp(lsn_type, LSN_TYPE_HYBRID_TIME) == 0)
 		return CRS_HYBRID_TIME;
 	else
 		elog(ERROR, "invalid lsn type provided");
@@ -810,17 +818,17 @@ YBParseLsnType(char *lsn_type)
 void
 YBValidateOrderingMode(char *ordering_mode)
 {
-	if (!(strcmp(ordering_mode, ORDERING_MODE_ROW) == 0
-		  || strcmp(ordering_mode, ORDERING_MODE_TRANSACTION) == 0))
+	if (!(pg_strcasecmp(ordering_mode, ORDERING_MODE_ROW) == 0
+		  || pg_strcasecmp(ordering_mode, ORDERING_MODE_TRANSACTION) == 0))
 		elog(ERROR, "ordering mode can only be ROW or TRANSACTION");
 }
 
 YbCRSOrderingMode
 YBParseOrderingMode(char *ordering_mode)
 {
-	if (strcmp(ordering_mode, ORDERING_MODE_ROW) == 0)
+	if (pg_strcasecmp(ordering_mode, ORDERING_MODE_ROW) == 0)
 		return YB_CRS_ROW;
-	else if (strcmp(ordering_mode, ORDERING_MODE_TRANSACTION) == 0)
+	else if (pg_strcasecmp(ordering_mode, ORDERING_MODE_TRANSACTION) == 0)
 		return YB_CRS_TRANSACTION;
 	else
 		elog(ERROR, "invalid ordering mode provided");

@@ -2,9 +2,11 @@
 
 package com.yugabyte.yw.models;
 
+import static com.yugabyte.yw.models.helpers.CommonUtils.appendInClause;
 import static io.swagger.annotations.ApiModelProperty.AccessMode.READ_ONLY;
 import static play.mvc.Http.Status.BAD_REQUEST;
 
+import com.fasterxml.jackson.annotation.JsonEnumDefaultValue;
 import com.fasterxml.jackson.annotation.JsonFormat;
 import com.fasterxml.jackson.annotation.JsonIgnore;
 import com.google.api.client.util.Strings;
@@ -14,8 +16,9 @@ import com.google.common.collect.ImmutableSet;
 import com.yugabyte.yw.common.PlatformServiceException;
 import com.yugabyte.yw.common.Util;
 import com.yugabyte.yw.common.logging.LogUtil;
-import com.yugabyte.yw.forms.UniverseDefinitionTaskParams;
+import com.yugabyte.yw.models.filters.TaskFilter;
 import io.ebean.Expr;
+import io.ebean.ExpressionList;
 import io.ebean.Finder;
 import io.ebean.Model;
 import io.ebean.annotation.EnumValue;
@@ -185,6 +188,12 @@ public class CustomerTask extends Model {
     @EnumValue("RollbackUpgrade")
     RollbackUpgrade,
 
+    @EnumValue("RollbackEditUniverse")
+    RollbackEditUniverse,
+
+    @EnumValue("RollbackAddNodeToUniverse")
+    RollbackAddNodeToUniverse,
+
     @EnumValue("GFlagsUpgrade")
     GFlagsUpgrade,
 
@@ -193,6 +202,9 @@ public class CustomerTask extends Model {
 
     @EnumValue("EditKubernetesUniverse")
     EditKubernetesUniverse,
+
+    @EnumValue("RollbackEditKubernetesUniverse")
+    RollbackEditKubernetesUniverse,
 
     @EnumValue("CertsRotate")
     CertsRotate,
@@ -219,6 +231,9 @@ public class CustomerTask extends Model {
 
     @EnumValue("ResizeNode")
     ResizeNode,
+
+    @EnumValue("RollbackResizeNode")
+    RollbackResizeNode,
 
     @Deprecated
     @EnumValue("UpdateCert")
@@ -330,6 +345,9 @@ public class CustomerTask extends Model {
     @EnumValue("CreateSupportBundle")
     CreateSupportBundle,
 
+    @EnumValue("CreateSupportBundleV2")
+    CreateSupportBundleV2,
+
     @EnumValue("CreateTableSpaces")
     CreateTableSpaces,
 
@@ -420,6 +438,9 @@ public class CustomerTask extends Model {
     @EnumValue("EnableNodeAgent")
     EnableNodeAgent,
 
+    @EnumValue("ManageCrossCloudFederation")
+    ManageCrossCloudFederation,
+
     @EnumValue("Decommission")
     Decommission,
 
@@ -448,7 +469,13 @@ public class CustomerTask extends Model {
     RegisterWithPACollector,
 
     @EnumValue("UnregisterFromPACollector")
-    UnregisterFromPACollector;
+    UnregisterFromPACollector,
+
+    @EnumValue("Validate")
+    Validate,
+
+    @JsonEnumDefaultValue
+    Unknown;
 
     public String toString(boolean completed) {
       switch (this) {
@@ -469,6 +496,8 @@ public class CustomerTask extends Model {
           return completed ? "Decommissioned" : "Decommissioning";
         case ResizeNode:
           return completed ? "Resized Node" : "Resizing Node";
+        case RollbackResizeNode:
+          return completed ? "Rolled back node resize" : "Rolling back node resize";
         case Replace:
           return completed ? "Replaced Node" : "Replacing Node";
         case Resume:
@@ -481,6 +510,8 @@ public class CustomerTask extends Model {
           return completed ? "Updated" : "Updating";
         case Delete:
           return completed ? "Deleted" : "Deleting";
+        case Validate:
+          return completed ? "Validated" : "Validating";
         case Edit:
           return completed ? "Edited" : "Editing";
         case Sync:
@@ -497,6 +528,10 @@ public class CustomerTask extends Model {
           return completed ? "Finalized Upgrade" : "Finalizing Upgrade";
         case RollbackUpgrade:
           return completed ? "Rolled back upgrade" : "Rolling back upgrade";
+        case RollbackEditUniverse:
+          return completed ? "Rolled back edit universe" : "Rolling back edit universe";
+        case RollbackAddNodeToUniverse:
+          return completed ? "Rolled back add node" : "Rolling back add node";
         case SystemdUpgrade:
           return completed ? "Upgraded to Systemd" : "Upgrading to Systemd";
         case GFlagsUpgrade:
@@ -505,6 +540,10 @@ public class CustomerTask extends Model {
           return completed ? "Upgraded Kubernetes Overrides" : "Upgrading Kubernetes Overrides";
         case EditKubernetesUniverse:
           return completed ? "Edited Kubernetes Universe" : "Editing Kubernetes Universe";
+        case RollbackEditKubernetesUniverse:
+          return completed
+              ? "Rolled back edit Kubernetes universe"
+              : "Rolling back edit Kubernetes universe";
         case CertsRotate:
           return completed ? "Updated Certificates" : "Updating Certificates";
         case TlsToggle:
@@ -578,6 +617,8 @@ public class CustomerTask extends Model {
           return completed ? "Task aborted" : "Aborting task";
         case CreateSupportBundle:
           return completed ? "Created Support Bundle in" : "Creating Support Bundle in";
+        case CreateSupportBundleV2:
+          return completed ? "Created Support Bundle in" : "Creating Support Bundle in";
         case ThirdpartySoftwareUpgrade:
           return completed
               ? "Upgraded third-party software for"
@@ -649,6 +690,10 @@ public class CustomerTask extends Model {
           return completed ? "Restored continuous YBA backup" : "Restoring continuous YBA backup";
         case EnableNodeAgent:
           return completed ? "Enabled node agent on" : "Enabling node agent on";
+        case ManageCrossCloudFederation:
+          return completed
+              ? "Updated cross-cloud federated access on"
+              : "Updating cross-cloud federated access on";
         case CloneNamespace:
           return completed ? "Cloned Namespace" : "Cloning Namespace";
         case UpdateOOMServiceState:
@@ -669,6 +714,8 @@ public class CustomerTask extends Model {
               : "Updating PA Collector registration for";
         case UnregisterFromPACollector:
           return completed ? "Disabled PA Collector for" : "Disabling PA Collector for";
+        case Unknown:
+          return "Unknown";
         default:
           return null;
       }
@@ -680,7 +727,8 @@ public class CustomerTask extends Model {
               value -> {
                 try {
                   Field field = TaskType.class.getField(value.name());
-                  return !field.isAnnotationPresent(Deprecated.class);
+                  return !field.isAnnotationPresent(Deprecated.class)
+                      && !field.isAnnotationPresent(JsonEnumDefaultValue.class);
                 } catch (Exception e) {
                   return false;
                 }
@@ -700,6 +748,8 @@ public class CustomerTask extends Model {
           return "Restart";
         case ReprovisionNode:
           return "Re-provision";
+        case ManageCrossCloudFederation:
+          return "Update Cross-Cloud Federated Access";
         default:
           return toFriendlyTypeName();
       }
@@ -1074,27 +1124,23 @@ public class CustomerTask extends Model {
         .orElse("Unknown");
   }
 
+  /**
+   * Target-local deletion rules. Ownership by any universe (updatingTaskUUID,
+   * placementModificationTaskUuid, retry/rollback chain) is checked by
+   * CustomerTaskDeletionValidator, which calls this.
+   */
   @JsonIgnore
   public boolean isDeletable() {
-    if (targetType.isUniverseTarget()) {
-      Optional<Universe> optional = Universe.maybeGet(targetUUID);
-      if (!optional.isPresent()) {
-        return true;
-      }
-      if (upgradeCustomerTasksSet.contains(type)) {
-        LOG.debug("Universe task {} is not deletable as it is an upgrade task.", targetUUID);
-        return false;
-      }
-      UniverseDefinitionTaskParams taskParams = optional.get().getUniverseDetails();
-      if (taskUUID.equals(taskParams.updatingTaskUUID)) {
-        LOG.debug("Universe task {} is not deletable", targetUUID);
-        return false;
-      }
-      if (taskUUID.equals(taskParams.placementModificationTaskUuid)) {
-        LOG.debug("Universe task {} is not deletable", targetUUID);
-        return false;
-      }
-    } else if (targetType == TargetType.Provider) {
+    // The UI reads the latest upgrade, finalize and rollback task of a universe, and a successful
+    // upgrade can stay in PreFinalize longer than the task retention period. Once the universe is
+    // gone, nothing reads it.
+    if (upgradeCustomerTasksSet.contains(type)
+        && Universe.maybeGet(targetUUID).isPresent()
+        && isLatestOfTypeForTarget()) {
+      LOG.debug("Universe task {} is not deletable as it is the latest {} task.", taskUUID, type);
+      return false;
+    }
+    if (targetType == TargetType.Provider) {
       Optional<Provider> optional = Provider.maybeGet(targetUUID);
       if (!optional.isPresent()) {
         return true;
@@ -1112,6 +1158,18 @@ public class CustomerTask extends Model {
     return true;
   }
 
+  private boolean isLatestOfTypeForTarget() {
+    return find.query()
+        .where()
+        .eq("target_uuid", targetUUID)
+        .eq("type", type)
+        .orderBy("create_time desc")
+        .setMaxRows(1)
+        .findOneOrEmpty()
+        .map(latest -> latest.getTaskUUID().equals(taskUUID))
+        .orElse(true);
+  }
+
   public static List<CustomerTask> findByTargetUUIDsAndTypesSince(
       List<UUID> targetUUIDs, TargetType targetType, List<TaskType> taskTypes, Date since) {
     return find.query()
@@ -1122,5 +1180,53 @@ public class CustomerTask extends Model {
         .or(Expr.ge("completion_time", since), Expr.ge("create_time", since))
         .orderBy("completion_time desc")
         .findList();
+  }
+
+  public static ExpressionList<CustomerTask> createQueryByFilter(TaskFilter filter) {
+    ExpressionList<CustomerTask> query =
+        find.query().where().eq("customer_uuid", filter.getCustomerUUID());
+
+    if (!CollectionUtils.isEmpty(filter.getTargetList())) {
+      appendInClause(query, "target_type", filter.getTargetList());
+    }
+
+    if (!CollectionUtils.isEmpty(filter.getTargetUUIDList())) {
+      appendInClause(query, "target_uuid", filter.getTargetUUIDList());
+    }
+
+    if (!CollectionUtils.isEmpty(filter.getTypeList())) {
+      appendInClause(query, "type", filter.getTypeList());
+    }
+
+    if (!CollectionUtils.isEmpty(filter.getTypeNameList())) {
+      appendInClause(query, "custom_type_name", filter.getTypeNameList());
+    }
+
+    // Use entity property paths so Ebean qualifies columns as t0.* - raw "create_time" is
+    // ambiguous once status filtering joins task_info (which also has create_time).
+    // Each bound is independent: omit a side to leave that end open-ended.
+    if (filter.getDateRangeStart() != null) {
+      query.ge("createTime", filter.getDateRangeStart());
+    }
+
+    if (filter.getDateRangeEnd() != null) {
+      query.le("createTime", filter.getDateRangeEnd());
+    }
+
+    // Rows with null completion_time (in-progress) do not match ge/le and are excluded whenever
+    // either completion bound is set.
+    if (filter.getCompletionDateRangeStart() != null) {
+      query.ge("completionTime", filter.getCompletionDateRangeStart());
+    }
+
+    if (filter.getCompletionDateRangeEnd() != null) {
+      query.le("completionTime", filter.getCompletionDateRangeEnd());
+    }
+
+    if (!CollectionUtils.isEmpty(filter.getStatus())) {
+      appendInClause(query, "taskInfo.taskState", filter.getStatus());
+    }
+
+    return query;
   }
 }

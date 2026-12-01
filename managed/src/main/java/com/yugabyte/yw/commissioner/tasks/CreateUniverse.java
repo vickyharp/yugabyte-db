@@ -16,7 +16,6 @@ import com.google.common.cache.Cache;
 import com.google.common.cache.CacheBuilder;
 import com.google.common.collect.ImmutableMap;
 import com.yugabyte.yw.commissioner.BaseTaskDependencies;
-import com.yugabyte.yw.commissioner.Common.CloudType;
 import com.yugabyte.yw.commissioner.ITask.Abortable;
 import com.yugabyte.yw.commissioner.ITask.Retryable;
 import com.yugabyte.yw.commissioner.UserTaskDetails.SubTaskGroupType;
@@ -24,6 +23,7 @@ import com.yugabyte.yw.common.PlacementInfoUtil;
 import com.yugabyte.yw.common.PlatformServiceException;
 import com.yugabyte.yw.common.config.CustomerConfKeys;
 import com.yugabyte.yw.common.gflags.GFlagsUtil;
+import com.yugabyte.yw.common.pa.PerfAdvisorService;
 import com.yugabyte.yw.common.utils.CapacityReservationUtil;
 import com.yugabyte.yw.forms.UniverseDefinitionTaskParams.Cluster;
 import com.yugabyte.yw.models.Customer;
@@ -45,9 +45,13 @@ import lombok.extern.slf4j.Slf4j;
 @Retryable
 public class CreateUniverse extends UniverseDefinitionTaskBase {
 
+  private final PerfAdvisorService perfAdvisorService;
+
   @Inject
-  protected CreateUniverse(BaseTaskDependencies baseTaskDependencies) {
+  protected CreateUniverse(
+      BaseTaskDependencies baseTaskDependencies, PerfAdvisorService perfAdvisorService) {
     super(baseTaskDependencies);
+    this.perfAdvisorService = perfAdvisorService;
   }
 
   // In-memory password store for ysqlPassword and ycqlPassword.
@@ -66,9 +70,10 @@ public class CreateUniverse extends UniverseDefinitionTaskBase {
     if (isFirstTry) {
       // Verify the task params.
       verifyParams(UniverseOpType.CREATE);
+
       for (Cluster cluster : taskParams().clusters) {
         // Local provider can still use cron.
-        if (!cluster.userIntent.useSystemd && cluster.userIntent.providerType != CloudType.local) {
+        if (!cluster.userIntent.useSystemd) {
           log.warn(
               "cron based universe cannot be created with YNP, will fallback to ansible "
                   + "provisioning");
@@ -105,13 +110,19 @@ public class CreateUniverse extends UniverseDefinitionTaskBase {
                       "Error while checking preview flags on cluster: " + cluster.uuid);
                 }
               });
+      // If PA auto-registration is enabled for the customer, make sure there is enough free YBA
+      // memory before we start creating the universe (registration runs as a subtask later in
+      // the flow and would otherwise leave the universe up but unregistered).
+      perfAdvisorService.validateAutoRegistrationMemory(universe);
     }
   }
 
   // This is invoked only on first try.
   protected void configureTaskParams(Universe universe) {
     // Select master nodes and apply isMaster flags immediately.
-    selectAndApplyMasters();
+    PlacementInfoUtil.SelectMastersResult selectMastersResult = selectAndApplyMasters();
+    // Verifying that RF number of masters was selected.
+    verifyMastersSelection(selectMastersResult);
     // Set all the in-memory node names.
     setNodeNames(universe);
     // Set non on-prem node UUIDs.
@@ -223,9 +234,11 @@ public class CreateUniverse extends UniverseDefinitionTaskBase {
 
       createPersistUseClockboundTask();
 
-      createInstanceExistsCheckTasks(universe.getUniverseUUID(), taskParams(), universe.getNodes());
-
       createPersistCpuCgroupConfiguredTask(universe);
+
+      for (Cluster cluster : taskParams().clusters) {
+        createEnsureManagedLoadBalancerTasks(cluster);
+      }
 
       boolean deleteCapacityReservation =
           createCapacityReservationsIfNeeded(
@@ -249,6 +262,8 @@ public class CreateUniverse extends UniverseDefinitionTaskBase {
             gFlagsParams.resetMasterState = true;
             gFlagsParams.masterJoinExistingCluster = false;
           });
+      // Every node is new, so the universe's node_exporter scheme can be decided once for all.
+      createUpdateNodeExporterTlsTask(universe);
 
       if (deleteCapacityReservation) {
         createDeleteCapacityReservationTask();
@@ -303,8 +318,27 @@ public class CreateUniverse extends UniverseDefinitionTaskBase {
             .setSubTaskGroupType(SubTaskGroupType.ConfigureUniverse);
       }
 
+      // Configure cross-cloud federated IAM if the universe is set up for it. The flag is set on
+      // the UserIntent by the create handler (like certs), so create keys off it the same way
+      // edit/add-node/replace do.
+      if (isUniverseFederationConfigured()) {
+        for (Cluster cluster : taskParams().clusters) {
+          createConfigureCloudFederationTasks(
+              cluster.userIntent, taskParams().getNodesInCluster(cluster.uuid), true);
+        }
+      }
+
       // Marks the update of this universe as a success only if all the tasks before it succeeded.
+      // This also flips universeDetails.creationSucceeded to true (see UniverseUpdateSucceeded)
+      // which is what gates health checks and alert definition creation for this universe.
       createMarkUniverseUpdateSuccessTasks()
+          .setSubTaskGroupType(SubTaskGroupType.ConfigureUniverse);
+      // Alert definitions are created only after the universe is fully up and marked as
+      // successfully created. Running this earlier would either produce definitions for
+      // universes whose creation later fails, or need the creationSucceeded flag flipped too
+      // early. Any exception here still fails the task, but the universe itself is already up
+      // and the operator can retry to reconcile the missing definitions.
+      createUnivCreateAlertDefinitionsTask()
           .setSubTaskGroupType(SubTaskGroupType.ConfigureUniverse);
       // Run all the tasks.
       getRunnableTask().runSubTasks();

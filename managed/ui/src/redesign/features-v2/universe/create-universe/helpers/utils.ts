@@ -1,7 +1,10 @@
+import { useMemo } from 'react';
 import { useQuery } from 'react-query';
 import { useSelector } from 'react-redux';
 import { api, QUERY_KEY } from '@app/redesign/features/universe/universe-form/utils/api';
 import { RunTimeConfigEntry } from '@app/redesign/features/universe/universe-form/utils/dto';
+import { getDevUserTags } from '@app/redesign/features/universe/universe-form/utils/helpers';
+import { RuntimeConfigKey } from '@app/redesign/helpers/constants';
 
 export const useRuntimeConfigValues = (providerUUID?: string) => {
   const currentCustomer = useSelector((state: any) => state.customer.currentCustomer);
@@ -28,9 +31,26 @@ export const useRuntimeConfigValues = (providerUUID?: string) => {
 
   const canUseSpotInstance = getConfigValue('yb.use_spot_instances') === 'true';
 
-  const maxVolumeCount = Number(getConfigValue('yb.max_volume_count') ?? 0);
+  const parsedMaxVolumeCount = Number(getConfigValue('yb.max_volume_count') ?? 0);
+
+  const maxVolumeCount =
+    Number.isFinite(parsedMaxVolumeCount) && parsedMaxVolumeCount > 0 ? parsedMaxVolumeCount : 32;
 
   const ebsVolumeEnabled = getConfigValue('yb.universe.allow_cloud_volume_encryption') === 'true';
+
+  const enableAzOverridesK8s = getConfigValue(RuntimeConfigKey.ENABLE_AZ_OVERRIDES_K8S) === 'true';
+
+  const enablePrimaryRf9 = getConfigValue(RuntimeConfigKey.ENABLE_PRIMARY_RF_9) === 'true';
+
+  // Memoized so effects depending on it run only when the config changes.
+  const devUserTags = useMemo(
+    () =>
+      getDevUserTags(
+        getConfigValue(RuntimeConfigKey.IS_TAGS_ENFORCED),
+        getConfigValue(RuntimeConfigKey.DEFAULT_DEV_TAGS)
+      ),
+    [runtimeConfigs]
+  );
 
   return {
     runtimeConfigs,
@@ -41,6 +61,9 @@ export const useRuntimeConfigValues = (providerUUID?: string) => {
     useK8CustomResources,
     maxVolumeCount,
     canUseSpotInstance,
-    ebsVolumeEnabled
+    ebsVolumeEnabled,
+    enableAzOverridesK8s,
+    enablePrimaryRf9,
+    devUserTags
   };
 };

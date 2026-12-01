@@ -43,8 +43,10 @@
 #include "yb/client/session.h"
 #include "yb/client/table_creator.h"
 
+#include "yb/common/opid.h"
 #include "yb/common/wire_protocol-test-util.h"
 
+#include "yb/consensus/consensus.messages.h"
 #include "yb/consensus/consensus.proxy.h"
 #include "yb/consensus/log.h"
 #include "yb/consensus/raft_consensus.h"
@@ -52,7 +54,6 @@
 #include "yb/fs/fs_manager.h"
 
 #include "yb/gutil/stl_util.h"
-#include "yb/gutil/strings/substitute.h"
 
 #include "yb/integration-tests/cluster_itest_util.h"
 #include "yb/integration-tests/cluster_verifier.h"
@@ -70,6 +71,8 @@
 #include "yb/master/master_fwd.h"
 #include "yb/master/mini_master.h"
 
+#include "yb/rpc/rpc_controller.h"
+
 #include "yb/tablet/tablet_bootstrap_if.h"
 #include "yb/tablet/tablet_metadata.h"
 #include "yb/tablet/tablet.h"
@@ -84,6 +87,7 @@
 #include "yb/tserver/tserver_service.proxy.h"
 
 #include "yb/util/backoff_waiter.h"
+#include "yb/util/memory/arena.h"
 #include "yb/util/metrics.h"
 #include "yb/util/pb_util.h"
 #include "yb/util/pstack_watcher.h"
@@ -236,8 +240,27 @@ class RemoteBootstrapITest : public CreateTableITestBase {
                                                            const MonoDelta& timeout,
                                                            vector<string>* tablet_ids);
 
-  void AddNewPeerWithDiskspaceCheck(const int num_tablet_servers);
-  void ReplacePeerWithDiskspaceCheck(const int num_tablet_servers);
+  // How the target tserver is made to report that it has run out of disk space.
+  enum class DiskFullMode {
+    // For trips rbs_data_size_to_disk_space_ratio_threshold
+    kDataToFreeSpaceRatio,
+    // For reject_writes_min_disk_space_pct
+    kMinDiskSpacePct,
+    // For reject_writes_min_disk_space_mb
+    kMinDiskSpaceMb,
+  };
+
+  struct DiskFullFlags {
+    // Flags that make the target tserver report insufficient disk space.
+    std::vector<std::pair<std::string, std::string>> to_set;
+    // Flag change that clears the condition.
+    std::pair<std::string, std::string> to_clear;
+  };
+
+  static DiskFullFlags GetDiskFullFlags(DiskFullMode mode);
+
+  void AddNewPeerWithDiskspaceCheck(const int num_tablet_servers, DiskFullMode mode);
+  void ReplacePeerWithDiskspaceCheck(const int num_tablet_servers, DiskFullMode mode);
 
   Result<master::GetTableLocationsResponsePB> GetTableLocations(
       const master::MasterClientProxy& proxy, const std::string& table_id,
@@ -309,6 +332,10 @@ void RemoteBootstrapITest::StartCluster(const vector<string>& extra_tserver_flag
   }
 
   opts.extra_master_flags = extra_master_flags;
+  // Several tests remove a TServer via ExternalMiniCluster::RemoveTabletServer, which requires the
+  // TServer to have definitely lost its xCluster-guarded information lease; shorten the lease so
+  // that happens within the tests' deadlines.
+  opts.extra_master_flags.emplace_back("--xcluster_guarded_lease_duration_ms=3000");
   cluster_.reset(new ExternalMiniCluster(opts));
   ASSERT_OK(cluster_->Start());
   inspect_.reset(new itest::ExternalMiniClusterFsInspector(cluster_.get()));
@@ -732,7 +759,8 @@ void RemoteBootstrapITest::DeleteTabletDuringRemoteBootstrap(YBTableType table_t
   scoped_refptr<tablet::RaftGroupMetadata> meta;
   ASSERT_OK(rb_client.Start(
       cluster_->tablet_server(kTsIndex)->uuid(), &cluster_->proxy_cache(),
-      cluster_->tablet_server(kTsIndex)->bound_rpc_hostport(), ServerRegistrationPB(), &meta));
+      cluster_->tablet_server(kTsIndex)->bound_rpc_hostport(), ServerRegistrationPB(), OpId(),
+      &meta));
 
   // Tombstone the tablet on the remote!
   ASSERT_OK(itest::DeleteTablet(ts, tablet_id, TABLET_DATA_TOMBSTONED, std::nullopt, timeout));
@@ -977,7 +1005,11 @@ void RemoteBootstrapITest::RemoteBootstrapFollowerWithHigherTerm(YBTableType tab
   workload.WaitInserted(100);
   workload.StopAndJoin();
 
-  ASSERT_OK(WaitForServersToAgree(timeout, ts_map_, tablet_id, workload.batches_completed()));
+  // The leader is paused next, so every follower must already know the last batch is committed:
+  // the final CONSISTENT_PREFIX row count may be served by any of them.
+  ASSERT_OK(WaitForServersToAgree(
+      timeout, ts_map_, tablet_id, workload.batches_completed(), /* actual_index = */ nullptr,
+      itest::MustBeCommitted::kTrue));
 
   // Pause the leader and increment the term on the follower by starting an
   // election on the follower. The election will fail asynchronously but we
@@ -1013,7 +1045,9 @@ void RemoteBootstrapITest::RemoteBootstrapFollowerWithHigherTerm(YBTableType tab
                                                  tablet::TABLET_DATA_READY, timeout));
 
   // Wait for the follower to come back up.
-  ASSERT_OK(WaitForServersToAgree(timeout, ts_map_, tablet_id, workload.batches_completed()));
+  ASSERT_OK(WaitForServersToAgree(
+      timeout, ts_map_, tablet_id, workload.batches_completed(), /* actual_index = */ nullptr,
+      itest::MustBeCommitted::kTrue));
 
   ClusterVerifier cluster_verifier(cluster_.get());
   // During this test we disable leader failure detection.
@@ -1061,14 +1095,30 @@ void RemoteBootstrapITest::CreateTableAssignLeaderAndWaitForTabletServersReady(
 
   // Elect leaders on each tablet for term 1. All leaders will be on TS leader_index.
   const string kLeaderUuid = cluster_->tablet_server(leader_index)->uuid();
+  TServerDetails* const desired_leader = ts_map_[kLeaderUuid].get();
   for (const string& tablet_id : *tablet_ids) {
-    ASSERT_OK(itest::StartElection(ts_map_[kLeaderUuid].get(), tablet_id, timeout));
+    ASSERT_OK(itest::StartElection(desired_leader, tablet_id, timeout));
   }
 
   for (const string& tablet_id : *tablet_ids) {
-    TServerDetails* leader_ts = nullptr;
-    ASSERT_OK(FindTabletLeader(ts_map_, tablet_id, timeout, &leader_ts));
-    ASSERT_OK(WaitUntilCommittedConfigNumVotersIs(3, leader_ts, tablet_id, timeout));
+    // The master's create-table leader hint can win term 1 before the election started above,
+    // which then loses. Step the elected leader down in favor of the requested one.
+    ASSERT_OK(LoggedWaitFor(
+        [&]() -> Result<bool> {
+          TServerDetails* leader_ts = nullptr;
+          if (!FindTabletLeader(ts_map_, tablet_id, timeout, &leader_ts).ok()) {
+            return false;
+          }
+          if (leader_ts == desired_leader) {
+            return true;
+          }
+          WARN_NOT_OK(
+              itest::LeaderStepDown(leader_ts, tablet_id, desired_leader, timeout),
+              "Step down in favor of the requested leader failed");
+          return false;
+        },
+        timeout, "Leader of tablet " + tablet_id + " is on TS " + kLeaderUuid));
+    ASSERT_OK(WaitUntilCommittedConfigNumVotersIs(3, desired_leader, tablet_id, timeout));
   }
 }
 
@@ -1716,6 +1766,7 @@ TEST_F(RemoteBootstrapITest, TestFailedTabletIsRemoteBootstrapped) {
       "--consensus_rpc_timeout_ms=300",
       "--TEST_delay_removing_peer_with_failed_tablet_secs=10",
       "--memstore_size_mb=1",
+      "--rocksdb_disable_compactions=true",
       // Increase the number of missed heartbeats used to detect leader failure since in slow
       // testing instances it is very easy to miss the default (6) heartbeats since they are being
       // sent very fast (50ms).
@@ -1816,8 +1867,20 @@ TEST_F(RemoteBootstrapITest, TestFailedTabletIsRemoteBootstrapped) {
 // the checkpoint creation takes longer than the RPC timeout, multiple
 // bootstrap attempts will be made (first one times out, others will error
 // with checkpoint lock contention, eventually first one finishes).
-// Without fix, this would create multiple stuck RBS RPC threads on the RBS source tserver.
-// With fix, this will create at most 2 RBS RPC threads on the RBS source tserver.
+//
+// Two source-side fixes together bound the resource footprint of these retries:
+//   1. RBS source uses TabletSnapshots::UseTryLock::kTrue on the per-tablet checkpoint lock, so
+//      subsequent retries fail fast with "Unable to acquire checkpoint lock" instead of queueing
+//      up RPC threads on the lock. Without this, we'd see one stuck RPC thread per retry.
+//   2. D52549 source-side prune in RemoteBootstrapServiceImpl::CreateRemoteSession evicts the
+//      prior (requestor_uuid, tablet_id) entry from sessions_ before inserting the new one.
+//      Without this, each retry would leave a stale RemoteBootstrapSession in sessions_ that's
+//      only reclaimed by the idle timer (FLAGS_remote_bootstrap_idle_timeout_ms), and those
+//      stale entries would pin checkpoint dirs + log anchors via their scoped_refptrs.
+//
+// Combined invariant: at most ~2 RBS RPC threads AND at most ~2 RBS sessions on the source
+// tserver at any given time during contention, regardless of how many retries the destination
+// makes.
 TEST_F(RemoteBootstrapITest, TestRBSWithCheckpointLockContention) {
   const auto kRBSSessionTimeoutMs = 5000;
 
@@ -1933,23 +1996,25 @@ TEST_F(RemoteBootstrapITest, TestRBSWithCheckpointLockContention) {
   } while (contention_errors < kMinExpectedContentionErrors);
 
   rpc_inbound_calls_alive = GetRPCInboundCallsAlive(leader_tserver);
-  auto prev_num_rbs_sessions = num_rbs_sessions;
   num_rbs_sessions = GetNumRBSessions(leader_tserver);
-  LOG(INFO) << "RBS sessions on leader (after timeout): " << num_rbs_sessions
-            << " rpc_inbound_calls_alive: " << rpc_inbound_calls_alive;
-  ASSERT_GE(num_rbs_sessions, prev_num_rbs_sessions + contention_errors);
-  // We should have at most 2 RPC threads doing RBS at any given time during this period.
-  // But with other inflight RPCs on the leader, and the current metric not differentiating
-  // between RBS and other RPCs, it may not be reliable to assert for that. Hence, a more relaxed
-  // assertion that the number of RPC threads is strictly less than the number of RBS sessions.
-  // Without fix, this would not hold true (it would be at least equal to the number of RBS sessions
-  // as each of them would be stuck waiting for the lock.).
-  ASSERT_LT(rpc_inbound_calls_alive, num_rbs_sessions);
+  LOG(INFO) << "RBS sessions on leader (after " << contention_errors << " contention errors): "
+            << num_rbs_sessions << " rpc_inbound_calls_alive: " << rpc_inbound_calls_alive;
+  // With both fixes in place we expect a bounded footprint regardless of how many contention
+  // retries the destination issued. The "+2" slack absorbs short-lived overlap with an unrelated
+  // RPC observation (e.g. heartbeat / tablet report) and the transient window inside
+  // CreateRemoteSession where a new entry is inserted but the previous one for the same
+  // (requestor, tablet) hasn't yet been pruned by the next retry.
+  ASSERT_LE(num_rbs_sessions, initial_num_rbs_sessions + 2)
+      << "Source-side prune (D52549) should keep sessions_ bounded across "
+      << contention_errors << " contention retries; got " << num_rbs_sessions
+      << " sessions (initial=" << initial_num_rbs_sessions << ").";
+  ASSERT_LE(rpc_inbound_calls_alive, initial_rpc_inbound_calls_alive + 2)
+      << "try_lock fix should keep RBS RPC threads from queuing on the checkpoint lock; got "
+      << rpc_inbound_calls_alive << " inbound calls alive (initial="
+      << initial_rpc_inbound_calls_alive << ").";
 
   // Reset the flag to release the checkpoint lock so the RBS can complete.
   ASSERT_OK(cluster_->SetFlag(leader_tserver, "TEST_pause_create_checkpoint", "false"));
-  // Set up a log waiter to detect when the first (timed out) RBS session expires.
-  LogWaiter session_expired_waiter(leader_tserver, "has expired. Terminating session");
 
   ASSERT_OK(WaitUntilTabletInState(follower_ts, tablet_id, tablet::RUNNING, kTimeout * 2));
 
@@ -1963,10 +2028,13 @@ TEST_F(RemoteBootstrapITest, TestRBSWithCheckpointLockContention) {
   ASSERT_NO_FATALS(cluster_verifier.CheckRowCount(tablet_workload_info.table_name,
       ClusterVerifier::AT_LEAST, tablet_workload_info.rows_inserted));
 
-  // The first (timed out) RBS session's checkpoint may be around until expiry cleans it up.
-  // For this test (RBS idle timeout=10s, poll period=10s), worst case ~20s to expiry. But
-  // CheckCheckpointsCleared() waits only up to 10s, so teardowncan fail. Hence, the wait here.
-  ASSERT_OK(session_expired_waiter.WaitFor(kTimeout));
+  // Pre-D52549, the first (timed-out) RBS session sat in sessions_ until the idle timer reaped
+  // it (~20s with the test's settings), and the checkpoint dir leaked alongside it. With the
+  // source-side prune, that first session is evicted from sessions_ the moment the next retry
+  // arrives; the session object then goes out of scope as soon as the first RPC handler returns
+  // (after the pause flag is cleared) and the destructor cleans up the checkpoint dir. No
+  // explicit wait for expiration is necessary -- CheckCheckpointsCleared() in teardown finds the
+  // dir already gone.
 }
 
 TEST_F(RemoteBootstrapITest, TestRemoteBootstrapFromClosestPeer) {
@@ -2062,6 +2130,113 @@ TEST_F(RemoteBootstrapITest, TestClientCrashesBeforeChangeRoleKeyValueTableType)
   RemoteBootstrapITest::ClientCrashesBeforeChangeRole(YBTableType::YQL_TABLE_TYPE);
 }
 
+// Verifies that a failure between RemoteBootstrapClient::Finish() and OpenTablet() during
+// remote bootstrap does not leave the tablet server in an invalid state. The injected crash
+// fires after Finish() has marked the new replica's superblock as TABLET_DATA_READY but
+// before OpenTablet() has actually opened the tablet (and started its consensus). The test
+// asserts that:
+//   1) The crashed tserver's on-disk superblock is at TABLET_DATA_READY (so the crash really
+//      did fire in the Finish()->OpenTablet() gap, not earlier in the RBS pipeline).
+//   2) While the restarted tserver is bootstrapping the still-not-running replica it rejects
+//      raft consensus RPCs targeting that tablet (TABLET_NOT_RUNNING), so the replica cannot
+//      silently participate in consensus before it is fully open.
+//   3) The tserver eventually opens the tablet - either by completing its local bootstrap
+//      or by being remote-bootstrapped again by the leader - and the cluster ends up healthy
+//      with the full voter quorum and all rows intact.
+TEST_F(RemoteBootstrapITest, TestTServerSurvivesCrashBetweenRBSFinishAndOpenTablet) {
+  crash_test_timeout_ = MonoDelta::FromSeconds(60);
+  CrashTestSetUp(YBTableType::YQL_TABLE_TYPE);
+
+  // Restart the previously-removed tserver and arm the fault that crashes between
+  // RemoteBootstrapClient::Finish() (which sets the superblock to TABLET_DATA_READY) and
+  // TSTabletManager::OpenTablet().
+  ASSERT_OK(cluster_->tablet_server(crash_test_tserver_index_)->Restart());
+  ASSERT_OK(cluster_->SetFlag(
+      cluster_->tablet_server(crash_test_tserver_index_),
+      "TEST_fault_crash_after_rb_finish_before_open", "1.0"));
+
+  TServerDetails* ts =
+      ts_map_[cluster_->tablet_server(crash_test_tserver_index_)->uuid()].get();
+  ASSERT_OK(itest::AddServer(
+      crash_test_leader_ts_, crash_test_tablet_id_, ts, PeerMemberType::PRE_VOTER, std::nullopt,
+      crash_test_timeout_, /* error_code= */ nullptr, /* retry= */ true));
+
+  // The tserver should crash mid-RBS. The on-disk superblock should be TABLET_DATA_READY,
+  // confirming the crash landed in the Finish() -> OpenTablet() window (compared to a crash
+  // before Finish(), which would leave it at TABLET_DATA_COPYING).
+  ASSERT_OK(cluster_->WaitForTSToCrash(crash_test_tserver_index_, kWaitForCrashTimeout_));
+  ASSERT_OK(inspect_->CheckTabletDataStateOnTS(
+      crash_test_tserver_index_, crash_test_tablet_id_, TABLET_DATA_READY));
+
+  // Persist TEST_pause_after_set_bootstrapping across the next restart so we can catch the
+  // restarting tserver while OpenTablet() has registered the peer but has not yet started
+  // its consensus. This is the window where the tablet must reject consensus rounds.
+  cluster_->tablet_server(crash_test_tserver_index_)->Shutdown();
+  cluster_->tablet_server(crash_test_tserver_index_)->AddExtraFlag(
+      "TEST_pause_after_set_bootstrapping", "true");
+  ASSERT_OK(cluster_->tablet_server(crash_test_tserver_index_)->Restart());
+
+  // Recreating ts_map_ destroys the previous TServerDetails entries, so any pointers we
+  // were caching into it (crash_test_leader_ts_, ts) now dangle. Save the leader uuid
+  // first, refresh the map, and then re-resolve both pointers.
+  const std::string leader_uuid = crash_test_leader_ts_->uuid();
+  ts_map_ = ASSERT_RESULT(itest::CreateTabletServerMap(cluster_.get()));
+  crash_test_leader_ts_ = ts_map_[leader_uuid].get();
+  ts = ts_map_[cluster_->tablet_server(crash_test_tserver_index_)->uuid()].get();
+
+  // While the bootstrap is paused, an UpdateConsensus targeting this tablet must be rejected
+  // with TABLET_NOT_RUNNING because the tablet peer's RaftConsensus has not been started
+  // yet. We require the specific error code (rather than any has_error()) so that this
+  // assertion stays meaningful even if TEST_pause_after_set_bootstrapping ever stops
+  // engaging - a request that races past the pause and hits a running replica would be
+  // rejected with INVALID_TERM/etc. and we want that to surface as a test failure.
+  ASSERT_OK(LoggedWaitFor(
+      [&]() -> Result<bool> {
+        ThreadSafeArena arena;
+        consensus::LWConsensusRequestPB req(&arena);
+        consensus::LWConsensusResponsePB resp(&arena);
+        rpc::RpcController rpc;
+        rpc.set_timeout(MonoDelta::FromSeconds(5));
+        req.ref_tablet_id(crash_test_tablet_id_);
+        req.ref_dest_uuid(ts->uuid());
+        req.ref_caller_uuid(crash_test_leader_ts_->uuid());
+        req.set_caller_term(1);
+        OpId(1, 1).ToPB(req.mutable_committed_op_id());
+        OpId(1, 1).ToPB(req.mutable_preceding_id());
+        Status s = ts->consensus_proxy->UpdateConsensus(req, &resp, &rpc);
+        if (!s.ok()) {
+          return false;  // Connection not yet up; keep waiting.
+        }
+        if (!resp.has_error()) {
+          return false;
+        }
+        return resp.error().code() == tserver::TabletServerErrorPB::TABLET_NOT_RUNNING;
+      },
+      crash_test_timeout_,
+      "Waiting for UpdateConsensus to be rejected with TABLET_NOT_RUNNING while the tablet "
+      "is not running"));
+
+  // Unblock the bootstrap. Recovery should now complete: either by finishing the local
+  // OpenTablet() (since the superblock is TABLET_DATA_READY and the data files are intact)
+  // or by the leader driving another full remote bootstrap.
+  ASSERT_OK(cluster_->SetFlag(cluster_->tablet_server(crash_test_tserver_index_),
+                              "TEST_pause_after_set_bootstrapping", "false"));
+
+  ASSERT_OK(inspect_->WaitForTabletDataStateOnTS(
+      crash_test_tserver_index_, crash_test_tablet_id_, TABLET_DATA_READY,
+      crash_test_timeout_ * 3));
+
+  // voter promotion only fires after the tablet has opened
+  ASSERT_OK(WaitUntilCommittedConfigNumVotersIs(
+      5, crash_test_leader_ts_, crash_test_tablet_id_, crash_test_timeout_ * 3));
+
+  ClusterVerifier cluster_verifier(cluster_.get());
+  ASSERT_NO_FATALS(cluster_verifier.CheckCluster());
+  ASSERT_NO_FATALS(cluster_verifier.CheckRowCount(
+      crash_test_workload_->table_name(), ClusterVerifier::AT_LEAST,
+      crash_test_workload_->rows_inserted()));
+}
+
 void RemoteBootstrapITest::RBSWithLazySuperblockFlush(int num_tables) {
   const string database = "test_db";
   const string table_prefix = "foo";
@@ -2102,8 +2277,26 @@ void RemoteBootstrapITest::RBSWithLazySuperblockFlush(int num_tables) {
   ASSERT_EQ(user_tablet_ids.size(), 1);
   string tablet_id = user_tablet_ids[0];
 
-  // Delete tablet and shutdown one tserver.
+  // Move leadership off the tserver to tombstone. Otherwise the other peers only notice the leader
+  // is gone after the failure detection timeout, which under TSAN delays RBS past the wait below.
   auto* const ts_to_bootstrap = cluster_->tablet_server(ts_idx_to_bootstrap);
+  ASSERT_OK(WaitFor(
+      [&]() -> Result<bool> {
+        auto leader = cluster_->GetTabletLeaderIndex(tablet_id, /* require_lease = */ true);
+        if (!leader.ok()) {
+          return false;
+        }
+        if (*leader != ts_idx_to_bootstrap) {
+          return true;
+        }
+        WARN_NOT_OK(
+            itest::LeaderStepDown(ts, tablet_id, /* new_leader = */ nullptr, timeout),
+            "Leader step down failed");
+        return false;
+      },
+      timeout, "Waiting for leader to move off ts_idx_to_bootstrap"));
+
+  // Delete tablet and shutdown one tserver.
   ASSERT_OK(WaitFor(
       [&tablet_id, ts, timeout]() -> Result<bool> {
         const auto s = itest::DeleteTablet(
@@ -2154,7 +2347,9 @@ void RemoteBootstrapITest::RBSWithLazySuperblockFlush(int num_tables) {
         }
         return leader.get() == ts_idx_to_bootstrap;
       },
-      timeout, "Waiting for ts_idx_to_bootstrap to become leader"));
+      // Leader transfer away from a blacklisted tserver can exceed 10s on a loaded host.
+      MonoDelta::FromSeconds(kTimeMultiplier * 60),
+      "Waiting for ts_idx_to_bootstrap to become leader"));
 
   // Check persistence of previously inserted data.
   auto new_conn = ASSERT_RESULT(ConnectToDB(database));
@@ -2205,14 +2400,22 @@ RemoteBootstrapITest::FindTablet(
 }
 
 TEST_F(RemoteBootstrapITest, TestRBSWithLazySuperblockFlush) {
+  // Tombstoning the tablet and shutting the tserver down races with the load balancer's leader
+  // balancing, whose stepdown to that peer then fails. Both the master and the Raft leader suppress
+  // further stepdowns to that peer for min_leader_stepdown_retry_interval_ms, which by default
+  // outlasts the wait for the bootstrapped peer to become leader below.
+  const string kFastStepdownRetry = "--min_leader_stepdown_retry_interval_ms=1000";
+
   vector<string> master_flags;
   master_flags.push_back("--TEST_system_table_num_tablets=3");
+  master_flags.push_back(kFastStepdownRetry);
 
   vector<string> ts_flags = GetTserverFlagsForFasterWalGc();
   // Enable lazy superblock flush.
   ts_flags.push_back("--lazily_flush_superblock=true");
   // Skip flushing superblock on table flush.
   ts_flags.push_back("--TEST_skip_force_superblock_flush=true");
+  ts_flags.push_back(kFastStepdownRetry);
 
   ASSERT_NO_FATALS(StartCluster(
       ts_flags, master_flags, /* num_tablet_servers = */ 3, /* enable_ysql = */ true));
@@ -2297,17 +2500,253 @@ TEST_F(RemoteBootstrapITest, TestNewPeerStaysPreVoterIfUnableToCatchUp) {
       1, leader_ts, tablet_id, timeout, PeerMemberType::PRE_VOTER));
 }
 
+TEST_F(RemoteBootstrapITest, TestPreVoterPromotionWaitsForCatchupAndSurvivesWalGc) {
+  const int num_tablet_servers = 3;
+  const auto timeout = MonoDelta::FromSeconds(kTimeMultiplier * 60);
+  const auto no_promotion_window = MonoDelta::FromSeconds(kTimeMultiplier * 5);
+
+  vector<string> ts_flags = GetTserverFlagsForFasterWalGc();
+  ts_flags.push_back("--enable_leader_failure_detection=false");
+  ts_flags.push_back("--enable_consensus_exponential_backoff=false");
+  ts_flags.push_back("--evict_failed_followers=false");
+  ts_flags.push_back(Format(
+      "--TEST_inject_delay_leader_change_role_append_secs=$0", 5 * kTimeMultiplier));
+  // Keep WALs until all replicas are warmed up; a follower that is slow to start would otherwise
+  // be GCed past and the tablet would lose its majority once the lagging voter is shut down.
+  ts_flags.push_back("--log_min_seconds_to_retain=900");
+  vector<string> master_flags = {
+      "--enable_load_balancing=false", "--enable_automatic_tablet_splitting=false" };
+  ASSERT_NO_FATALS(StartCluster(ts_flags, master_flags, num_tablet_servers));
+
+  TestYcqlWorkload workload(cluster_.get());
+  workload.set_sequential_write(true);
+  workload.set_payload_bytes(2048);
+  workload.Setup(YBTableType::YQL_TABLE_TYPE);
+  workload.Start();
+  workload.WaitInserted(500);
+
+  vector<ListTabletsResponsePB::StatusAndSchemaPB> tablets;
+  TServerDetails* ts0 = ts_map_[cluster_->tablet_server(0)->uuid()].get();
+  ASSERT_OK(itest::WaitForNumTabletsOnTS(ts0, 1, timeout, &tablets));
+  const string tablet_id = tablets[0].tablet_status().tablet_id();
+
+  TServerDetails* leader_ts = nullptr;
+  ASSERT_OK(itest::FindTabletLeader(ts_map_, tablet_id, timeout, &leader_ts));
+  int leader_idx = -1;
+  for (int i = 0; i < num_tablet_servers; ++i) {
+    if (cluster_->tablet_server(i)->uuid() == leader_ts->uuid()) {
+      leader_idx = i;
+      break;
+    }
+  }
+  ASSERT_NE(leader_idx, -1);
+
+  std::vector<TServerDetails*> followers;
+  ASSERT_OK(itest::FindTabletFollowers(
+      CreateTabletServerMapUnowned(ts_map_), tablet_id, timeout, &followers));
+  ASSERT_EQ(followers.size(), 2);
+  const auto lagging_voter_uuid = followers[0]->uuid();
+  int lagging_voter_idx = -1;
+  for (int i = 0; i < num_tablet_servers; ++i) {
+    if (cluster_->tablet_server(i)->uuid() == lagging_voter_uuid) {
+      lagging_voter_idx = i;
+      break;
+    }
+  }
+  ASSERT_NE(lagging_voter_idx, -1);
+
+  cluster_->tablet_server(lagging_voter_idx)->Shutdown();
+  ASSERT_OK(cluster_->WaitForTSToCrash(lagging_voter_idx, timeout));
+  workload.WaitInserted(3000);
+
+  const auto leader_op_id = ASSERT_RESULT(itest::GetLastOpIdForReplica(
+      tablet_id, leader_ts, consensus::OpIdType::RECEIVED_OPID, timeout));
+  ASSERT_OK(WaitFor(
+      [&]() -> Result<bool> {
+        auto op_id = VERIFY_RESULT(itest::GetLastOpIdForReplica(
+            tablet_id, followers[1], consensus::OpIdType::RECEIVED_OPID, timeout));
+        return op_id.index >= leader_op_id.index;
+      },
+      timeout, "Waiting for healthy voter to catch up"));
+  ASSERT_OK(cluster_->SetFlag(
+      cluster_->tablet_server(leader_idx), "log_min_seconds_to_retain", "0"));
+
+  for (int i = 0; i < 3; ++i) {
+    ASSERT_OK(cluster_->LogGCOnSingleTServer(leader_idx, {tablet_id}, true /* rollover */));
+    SleepFor(500ms);
+  }
+
+  LogWaiter lagging_voter_missing_wal_log_waiter(
+      cluster_->tablet_server_by_uuid(leader_ts->uuid()),
+      Format("logs necessary to catch up peer $0 have been garbage collected", lagging_voter_uuid));
+  ASSERT_OK(cluster_->tablet_server(lagging_voter_idx)->Restart());
+  ASSERT_OK(lagging_voter_missing_wal_log_waiter.WaitFor(timeout));
+
+  consensus::ConsensusStatePB cstate;
+  ASSERT_OK(itest::GetConsensusState(
+      leader_ts, tablet_id, CONSENSUS_CONFIG_COMMITTED, timeout, &cstate));
+  std::unordered_set<std::string> config_uuids;
+  for (const auto& peer : cstate.config().peers()) {
+    config_uuids.insert(peer.permanent_uuid());
+  }
+
+  ASSERT_OK(cluster_->AddTabletServer(
+      ExternalMiniClusterOptions::kDefaultStartCqlProxy,
+      {Format("--TEST_tablet_bootstrap_delay_ms=$0", 10 * kTimeMultiplier * 1000)}));
+  ts_map_ = ASSERT_RESULT(itest::CreateTabletServerMap(cluster_.get()));
+
+  int new_peer_idx = -1;
+  for (size_t i = 0; i < cluster_->num_tablet_servers(); ++i) {
+    const auto& ts_uuid = cluster_->tablet_server(i)->uuid();
+    if (config_uuids.find(ts_uuid) == config_uuids.end()) {
+      new_peer_idx = static_cast<int>(i);
+      break;
+    }
+  }
+  ASSERT_NE(new_peer_idx, -1);
+  const auto new_peer_uuid = cluster_->tablet_server(new_peer_idx)->uuid();
+  auto* new_peer_details = ts_map_[new_peer_uuid].get();
+
+  ASSERT_OK(itest::FindTabletLeader(ts_map_, tablet_id, timeout, &leader_ts));
+  ASSERT_OK(itest::AddServer(
+      leader_ts, tablet_id, new_peer_details, PeerMemberType::PRE_VOTER, std::nullopt, timeout));
+
+  ASSERT_OK(itest::WaitUntilCommittedConfigMemberTypeIs(
+      1, leader_ts, tablet_id, timeout, PeerMemberType::PRE_VOTER));
+  ASSERT_OK(itest::WaitUntilCommittedConfigNumVotersIs(3, leader_ts, tablet_id, timeout));
+  ASSERT_OK(inspect_->WaitForTabletDataStateOnTS(
+      new_peer_idx, tablet_id, TABLET_DATA_READY, timeout));
+
+  LogWaiter promote_log_waiter(
+      cluster_->tablet_server_by_uuid(leader_ts->uuid()),
+      "Sending ChangeConfig request to promote peer");
+
+  const auto no_promotion_deadline = MonoTime::Now() + no_promotion_window;
+  while (MonoTime::Now() < no_promotion_deadline) {
+    consensus::ConsensusStatePB committed_config;
+    ASSERT_OK(itest::GetConsensusState(
+        leader_ts, tablet_id, CONSENSUS_CONFIG_COMMITTED, timeout, &committed_config));
+
+    size_t num_voters = 0;
+    size_t num_pre_voters = 0;
+    for (const auto& peer : committed_config.config().peers()) {
+      if (peer.member_type() == PeerMemberType::VOTER) {
+        ++num_voters;
+      } else if (peer.member_type() == PeerMemberType::PRE_VOTER) {
+        ++num_pre_voters;
+      }
+    }
+
+    ASSERT_EQ(num_voters, 3);
+    ASSERT_EQ(num_pre_voters, 1);
+    SleepFor(200ms);
+  }
+
+  ASSERT_OK(promote_log_waiter.WaitFor(timeout));
+
+  // The leader has decided to promote and now sleeps before appending CHANGE_ROLE. Keep the new
+  // peer from acking it, so the config stays pending until the WAL GC below is done.
+  auto* new_peer = cluster_->tablet_server(new_peer_idx);
+  ASSERT_OK(cluster_->SetFlag(
+      new_peer, "TEST_follower_reject_update_consensus_requests", "true"));
+
+  auto num_voters = [](const consensus::ConsensusStatePB& cstate) {
+    size_t count = 0;
+    for (const auto& peer : cstate.config().peers()) {
+      if (peer.member_type() == PeerMemberType::VOTER) {
+        ++count;
+      }
+    }
+    return count;
+  };
+
+  ASSERT_OK(WaitFor(
+      [&]() -> Result<bool> {
+        consensus::ConsensusStatePB active_config;
+        RETURN_NOT_OK(itest::GetConsensusState(
+            leader_ts, tablet_id, consensus::CONSENSUS_CONFIG_ACTIVE, timeout, &active_config));
+        consensus::ConsensusStatePB committed_config;
+        RETURN_NOT_OK(itest::GetConsensusState(
+            leader_ts, tablet_id, CONSENSUS_CONFIG_COMMITTED, timeout, &committed_config));
+
+        if (num_voters(active_config) != 4 || num_voters(committed_config) != 3) {
+          return false;
+        }
+
+        RETURN_NOT_OK(cluster_->LogGCOnSingleTServer(leader_idx, {tablet_id}, true /* rollover */));
+        return true;
+      },
+      timeout,
+      "Waiting for pending config window to trigger WAL GC"));
+
+  ASSERT_OK(cluster_->SetFlag(
+      new_peer, "TEST_follower_reject_update_consensus_requests", "false"));
+  ASSERT_OK(itest::WaitUntilCommittedConfigNumVotersIs(4, leader_ts, tablet_id, timeout));
+
+  workload.StopAndJoin();
+}
+
 TEST_F(RemoteBootstrapITest, TestRBSAddNewPeerWithDiskspaceCheck) {
-  AddNewPeerWithDiskspaceCheck(3);
+  AddNewPeerWithDiskspaceCheck(3, DiskFullMode::kDataToFreeSpaceRatio);
+}
+
+TEST_F(RemoteBootstrapITest, TestRBSAddNewPeerWithMinDiskSpacePctCheck) {
+  AddNewPeerWithDiskspaceCheck(3, DiskFullMode::kMinDiskSpacePct);
+}
+
+TEST_F(RemoteBootstrapITest, TestRBSAddNewPeerWithMinDiskSpaceMbCheck) {
+  AddNewPeerWithDiskspaceCheck(3, DiskFullMode::kMinDiskSpaceMb);
 }
 
 TEST_F(RemoteBootstrapITest, TestRBSReplacePeerWithDiskspaceCheck) {
-  ReplacePeerWithDiskspaceCheck(3);
+  ReplacePeerWithDiskspaceCheck(3, DiskFullMode::kDataToFreeSpaceRatio);
+}
+
+TEST_F(RemoteBootstrapITest, TestRBSReplacePeerWithMinDiskSpacePctCheck) {
+  ReplacePeerWithDiskspaceCheck(3, DiskFullMode::kMinDiskSpacePct);
+}
+
+TEST_F(RemoteBootstrapITest, TestRBSReplacePeerWithMinDiskSpaceMbCheck) {
+  ReplacePeerWithDiskspaceCheck(3, DiskFullMode::kMinDiskSpaceMb);
+}
+
+// Each mode disables the checks it is not exercising, so that only one of them can fail the RBS.
+RemoteBootstrapITest::DiskFullFlags RemoteBootstrapITest::GetDiskFullFlags(DiskFullMode mode) {
+  switch (mode) {
+    case DiskFullMode::kDataToFreeSpaceRatio:
+      // reject_writes_when_disk_full disables both free space thresholds at once.
+      return {.to_set = {{"rbs_data_size_to_disk_space_ratio_threshold", "0.9"},
+                         {"TEST_simulate_free_space_bytes", "0"},
+                         {"reject_writes_when_disk_full", "false"}},
+              .to_clear = {"TEST_simulate_free_space_bytes", "-1"}};
+    case DiskFullMode::kMinDiskSpacePct:
+      // Require the whole disk capacity to be free, which the simulated free space never is. 4GB
+      // is above the MB threshold that to_clear falls back to, so the RBS then succeeds no matter
+      // how full the host's disk really is. reject_writes_when_disk_full has to be turned on
+      // explicitly because it defaults to false in ASAN builds.
+      return {.to_set = {{"TEST_simulate_free_space_bytes", "4294967296"},
+                         {"reject_writes_when_disk_full", "true"},
+                         {"reject_writes_min_disk_space_pct", "100"},
+                         {"rbs_data_size_to_disk_space_ratio_threshold", "0"}},
+              .to_clear = {"reject_writes_min_disk_space_pct", "0"}};
+    case DiskFullMode::kMinDiskSpaceMb:
+      // Require 10TB of free space to simulate a full disk.
+      return {.to_set = {{"TEST_simulate_free_space_bytes", "4294967296"},
+                         {"reject_writes_when_disk_full", "true"},
+                         {"reject_writes_min_disk_space_mb", "10485760"},
+                         {"reject_writes_min_disk_space_pct", "0"},
+                         {"rbs_data_size_to_disk_space_ratio_threshold", "0"}},
+              .to_clear = {"reject_writes_min_disk_space_mb", "0"}};
+  }
+  FATAL_INVALID_ENUM_VALUE(DiskFullMode, mode);
 }
 
 // The test simulates a scenario where remote bootstrap of a new tablet peer initially
 // fails due to insufficient disk space, and succeeds once disk space clears up.
-void RemoteBootstrapITest::AddNewPeerWithDiskspaceCheck(const int num_tablet_servers) {
+void RemoteBootstrapITest::AddNewPeerWithDiskspaceCheck(
+    const int num_tablet_servers, DiskFullMode mode) {
+  const auto [disk_full_flags, cleared_flag] = GetDiskFullFlags(mode);
+
   ASSERT_NO_FATALS(StartCluster({}, {}, num_tablet_servers));
 
   // the tserver on which we will add a replica
@@ -2341,8 +2780,7 @@ void RemoteBootstrapITest::AddNewPeerWithDiskspaceCheck(const int num_tablet_ser
   ASSERT_OK(cluster_->tablet_server(ts_to_add_peer)
                 ->Restart(
                     ExternalMiniClusterOptions::kDefaultStartCqlProxy,
-                    {std::make_pair("rbs_data_size_to_disk_space_ratio_threshold", "0.9"),
-                     std::make_pair("TEST_simulate_free_space_bytes", "0")}));
+                    disk_full_flags));
   LOG(INFO) << "Adding tserver with uuid " << ts_to_add_peer_details->uuid();
   ASSERT_OK(itest::AddServer(
       leader_ts, tablet_id, ts_to_add_peer_details, PeerMemberType::PRE_VOTER, std::nullopt,
@@ -2359,8 +2797,8 @@ void RemoteBootstrapITest::AddNewPeerWithDiskspaceCheck(const int num_tablet_ser
   ASSERT_OK(WaitUntilCommittedConfigMemberTypeIs(
       1, leader_ts, tablet_id, timeout, PeerMemberType::PRE_VOTER));
 
-  ASSERT_OK(cluster_->SetFlag(cluster_->tablet_server(ts_to_add_peer),
-                              "TEST_simulate_free_space_bytes", "-1"));
+  ASSERT_OK(cluster_->SetFlag(
+      cluster_->tablet_server(ts_to_add_peer), cleared_flag.first, cleared_flag.second));
   ASSERT_OK(inspect_->WaitForTabletDataStateOnTS(ts_to_add_peer, tablet_id, TABLET_DATA_READY));
   LOG(INFO) << "Tablet " << tablet_id << " in state TABLET_DATA_READY in tablet server "
             << ts_to_add_peer_details->uuid();
@@ -2380,7 +2818,10 @@ void RemoteBootstrapITest::AddNewPeerWithDiskspaceCheck(const int num_tablet_ser
 // The test simulates a scenario where remote bootstrap of an existing (about to be replaced)
 // tablet peer initially fails due to insufficient disk space, and succeeds once disk space
 // clears up.
-void RemoteBootstrapITest::ReplacePeerWithDiskspaceCheck(const int num_tablet_servers) {
+void RemoteBootstrapITest::ReplacePeerWithDiskspaceCheck(
+    const int num_tablet_servers, DiskFullMode mode) {
+  const auto [disk_full_flags, cleared_flag] = GetDiskFullFlags(mode);
+
   ASSERT_NO_FATALS(StartCluster({}, {}, num_tablet_servers));
 
   // the tserver on which we will replace a replica
@@ -2412,11 +2853,9 @@ void RemoteBootstrapITest::ReplacePeerWithDiskspaceCheck(const int num_tablet_se
   // Find out who's leader.
   ASSERT_OK(FindTabletLeader(ts_map_, tablet_id, timeout, &leader_ts));
 
-  ASSERT_OK(cluster_->SetFlag(
-      cluster_->tablet_server(ts_to_replace_peer), "TEST_simulate_free_space_bytes", "0"));
-  ASSERT_OK(cluster_->SetFlag(
-      cluster_->tablet_server(ts_to_replace_peer), "rbs_data_size_to_disk_space_ratio_threshold",
-      "0.9"));
+  for (const auto& [flag, value] : disk_full_flags) {
+    ASSERT_OK(cluster_->SetFlag(cluster_->tablet_server(ts_to_replace_peer), flag, value));
+  }
   ASSERT_OK(itest::DeleteTablet(
       ts_to_replace_peer_details, tablet_id, TABLET_DATA_TOMBSTONED, std::nullopt, timeout));
 
@@ -2431,8 +2870,8 @@ void RemoteBootstrapITest::ReplacePeerWithDiskspaceCheck(const int num_tablet_se
   ASSERT_OK(inspect_->WaitForTabletDataStateOnTS(
       ts_to_replace_peer, tablet_id, TABLET_DATA_TOMBSTONED));
 
-  ASSERT_OK(cluster_->SetFlag(cluster_->tablet_server(ts_to_replace_peer),
-                              "rbs_data_size_to_disk_space_ratio_threshold", "0"));
+  ASSERT_OK(cluster_->SetFlag(
+      cluster_->tablet_server(ts_to_replace_peer), cleared_flag.first, cleared_flag.second));
 
   // wait for the bootstrap to complete
   ASSERT_OK(inspect_->WaitForTabletDataStateOnTS(
@@ -2787,12 +3226,16 @@ class PersistRetryableRequestsRBSITest: public RemoteBootstrapMiniClusterITest {
         20s * kTimeMultiplier, "Waiting for new tserver having one tablet."));
 
     if (elect_new_replica_as_leader) {
-      SleepFor(5s);
-      ASSERT_OK(itest::LeaderStepDown(
-          ts_map_[leader_id].get(), tablet_id, ts_map_[new_ts_id].get(), 10s));
+      // The leader refuses to step down while the new peer is still in transition to VOTER.
+      ASSERT_OK(itest::WaitUntilCommittedConfigNumVotersIs(
+          new_ts + 1, leader, tablet_id, 60s * kTimeMultiplier));
+      // The new peer also has to catch up with the leader before it can be nominated.
+      ASSERT_OK(WaitFor([&] {
+        return itest::LeaderStepDown(leader, tablet_id, ts_map_[new_ts_id].get(), 10s).ok();
+      }, 60s * kTimeMultiplier, "Leader steps down in favor of the new tablet peer"));
       ASSERT_OK(WaitFor([&] {
         return new_tserver->LeaderAndReady(tablet_id);
-      }, 10s, "New tablet peer is elected as new leader"));
+      }, 10s * kTimeMultiplier, "New tablet peer is elected as new leader"));
     }
   }
 

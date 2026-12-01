@@ -14,21 +14,23 @@ import com.yugabyte.yw.commissioner.BaseTaskDependencies;
 import com.yugabyte.yw.commissioner.Common;
 import com.yugabyte.yw.commissioner.tasks.UniverseTaskBase;
 import com.yugabyte.yw.common.Util;
-import com.yugabyte.yw.forms.UniverseDefinitionTaskParams.UserIntent;
 import com.yugabyte.yw.forms.UniverseTaskParams;
 import com.yugabyte.yw.models.NodeInstance;
+import com.yugabyte.yw.models.Provider;
 import com.yugabyte.yw.models.Universe;
 import com.yugabyte.yw.models.helpers.NodeDetails;
 import java.util.ArrayList;
 import java.util.Collection;
 import java.util.List;
 import java.util.Optional;
+import java.util.function.Function;
 import javax.inject.Inject;
 import lombok.extern.slf4j.Slf4j;
 import org.apache.commons.collections4.CollectionUtils;
+import org.apache.commons.lang3.StringUtils;
 import org.yb.CommonNet.HostPortPB;
 import org.yb.client.ModifyMasterClusterConfigBlacklist;
-import org.yb.client.YBClient;
+import org.yb.client.YBClientApi;
 
 // This class runs the task that helps modify the existing list of blacklisted servers maintained
 // on the master leader.
@@ -78,12 +80,13 @@ public class ModifyBlackList extends UniverseTaskBase {
       List<HostPortPB> addHosts = getHostPortPBs(universe, taskParams().addNodes);
       // Skip removing nodes from blacklist if they failed to be cleaned up properly.
       // i.e. if node instance is in decommissioned state.
-      UserIntent userIntent = universe.getUniverseDetails().getPrimaryCluster().userIntent;
-      if (userIntent.providerType == Common.CloudType.onprem
-          && !taskParams().isLeaderBlacklist
-          && !CollectionUtils.isEmpty(taskParams().removeNodes)) {
+      if (!taskParams().isLeaderBlacklist && !CollectionUtils.isEmpty(taskParams().removeNodes)) {
+        Function<NodeDetails, Provider> providerGetter = Util.getProviderGetter(universe);
         List<NodeDetails> modifiedRemoveNodes = new ArrayList<>(taskParams().removeNodes);
         for (NodeDetails node : taskParams().removeNodes) {
+          if (providerGetter.apply(node).getCloudCode() != Common.CloudType.onprem) {
+            continue;
+          }
           Optional<NodeInstance> nodeInstanceOp = NodeInstance.maybeGet(node.getNodeUuid());
           if (nodeInstanceOp.isPresent()) {
             NodeInstance nodeInstance = nodeInstanceOp.get();
@@ -97,13 +100,13 @@ public class ModifyBlackList extends UniverseTaskBase {
 
       List<HostPortPB> removeHosts = getHostPortPBs(universe, taskParams().removeNodes);
       if (!taskParams().isLeaderBlacklist
-          && CollectionUtils.isEmpty(taskParams().addNodes)
-          && CollectionUtils.isEmpty(taskParams().removeNodes)) {
+          && CollectionUtils.isEmpty(addHosts)
+          && CollectionUtils.isEmpty(removeHosts)) {
         log.info("No nodes to be added or removed from blacklist");
         return;
       }
 
-      try (YBClient client = ybService.getUniverseClient(universe)) {
+      try (YBClientApi client = ybService.getUniverseClient(universe)) {
         ModifyMasterClusterConfigBlacklist modifyBlackList =
             new ModifyMasterClusterConfigBlacklist(
                 client, addHosts, removeHosts, taskParams().isLeaderBlacklist);
@@ -122,6 +125,14 @@ public class ModifyBlackList extends UniverseTaskBase {
       hostPorts = new ArrayList<>(nodes.size());
       for (NodeDetails node : nodes) {
         String ip = Util.getNodeIp(universe, node);
+        // Skip not-yet-provisioned nodes, or ADDs already removed from universe after destroy.
+        if (StringUtils.isBlank(ip)) {
+          log.warn(
+              "Skipping ModifyBlackList for node {} in universe {}: private IP is not set",
+              node.getNodeName(),
+              universe.getUniverseUUID());
+          continue;
+        }
         HostPortPB.Builder hpb = HostPortPB.newBuilder().setPort(node.tserverRpcPort).setHost(ip);
         hostPorts.add(hpb.build());
       }

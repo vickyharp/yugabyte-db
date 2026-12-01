@@ -38,7 +38,7 @@
 
 /* YB includes */
 #include "access/xact.h"
-#include "access/yb_scan.h"
+#include "access/yb_cost.h"
 #include "catalog/pg_am.h"
 #include "optimizer/planner.h"
 #include "pg_yb_utils.h"
@@ -68,6 +68,13 @@ static bool contain_references_to(PlannerInfo *root, Node *clause,
 								  Relids relids);
 static bool ris_contain_references_to(PlannerInfo *root, List *rinfos,
 									  Relids relids);
+/* YB declarations */
+static void yb_propagate_subqueryscan_fields(YbPathInfo *parent_fields,
+											 RelOptInfo *rel, Path *subpath);
+static ParamPathInfo *yb_get_partitioned_parampathinfo(PlannerInfo *root,
+													   RelOptInfo *rel,
+													   List *subpaths,
+													   Relids required_outer);
 
 
 /*****************************************************************************
@@ -441,6 +448,39 @@ set_cheapest(RelOptInfo *parent_rel)
 	parent_rel->cheapest_total_path = cheapest_total_path;
 	parent_rel->cheapest_unique_path = NULL;	/* computed only if needed */
 	parent_rel->cheapest_parameterized_paths = parameterized_paths;
+
+	/*
+	 * YB: Promote the cheapest unparameterized Gather/GatherMerge-containing
+	 * path tracked by add_path() over the cost-chosen serial
+	 * cheapest_total_path.  Falls back silently if no such path was created.
+	 */
+	if (IsYugaByteEnabled() &&
+		yb_test_force_parallel != YB_FORCE_PARALLEL_OFF &&
+		cheapest_total_path != NULL &&
+		cheapest_total_path->param_info == NULL &&
+		cheapest_total_path != parent_rel->yb_forced_gather_path &&
+		parent_rel->yb_forced_gather_path != NULL)
+	{
+		List	   *forced_parameterized_paths =
+			list_make1(parent_rel->yb_forced_gather_path);
+		ListCell   *lc;
+
+		/*
+		 * Join path generation consumes this list, not just
+		 * cheapest_total_path.
+		 */
+		foreach(lc, parent_rel->cheapest_parameterized_paths)
+		{
+			Path	   *path = (Path *) lfirst(lc);
+
+			if (path->param_info != NULL)
+				forced_parameterized_paths =
+					lappend(forced_parameterized_paths, path);
+		}
+
+		parent_rel->cheapest_total_path = parent_rel->yb_forced_gather_path;
+		parent_rel->cheapest_parameterized_paths = forced_parameterized_paths;
+	}
 }
 
 /*
@@ -807,6 +847,14 @@ add_path(RelOptInfo *parent_rel, Path *new_path)
 			}
 		}
 
+		if (remove_old &&
+			IsYugaByteEnabled() &&
+			yb_test_force_parallel != YB_FORCE_PARALLEL_OFF &&
+			old_path->param_info == NULL &&
+			!yb_path_contains_gather(new_path) &&
+			yb_path_contains_gather(old_path))
+			remove_old = false;
+
 		/*
 		 * Remove current element from pathlist if dominated by new.
 		 */
@@ -814,6 +862,8 @@ add_path(RelOptInfo *parent_rel, Path *new_path)
 		{
 			parent_rel->pathlist = foreach_delete_current(parent_rel->pathlist,
 														  p1);
+			if (parent_rel->yb_forced_gather_path == old_path)
+				parent_rel->yb_forced_gather_path = NULL;
 
 			/*
 			 * Delete the data pointed-to by the deleted cell, if possible
@@ -857,6 +907,32 @@ add_path(RelOptInfo *parent_rel, Path *new_path)
 		 */
 		if (!accept_new)
 			break;
+	}
+
+	/*
+	 * YB: Force-keep unparameterized paths containing Gather/GatherMerge, and
+	 * record the path to promote in set_cheapest() via yb_forced_gather_path.
+	 * Paths whose subtree contains a Parallel Hash Join are preferred over
+	 * Gather-only paths so the shared-hash variant can be exercised.
+	 */
+	if (IsYugaByteEnabled() &&
+		yb_test_force_parallel != YB_FORCE_PARALLEL_OFF &&
+		new_path->param_info == NULL &&
+		yb_path_contains_gather(new_path))
+	{
+		bool		new_has_phash = yb_path_contains_parallel_hash(new_path);
+		bool		old_has_phash = (parent_rel->yb_forced_gather_path != NULL &&
+									 yb_path_contains_parallel_hash(parent_rel->yb_forced_gather_path));
+
+		accept_new = true;
+
+		if (parent_rel->yb_forced_gather_path == NULL ||
+			(new_has_phash && !old_has_phash) ||
+			(new_has_phash == old_has_phash &&
+			 compare_path_costs(new_path,
+								parent_rel->yb_forced_gather_path,
+								TOTAL_COST) < 0))
+			parent_rel->yb_forced_gather_path = new_path;
 	}
 
 	if (accept_new)
@@ -1083,6 +1159,21 @@ add_partial_path(RelOptInfo *parent_rel, Path *new_path)
 		}
 
 		/*
+		 * YB: Force-keep Parallel Hash Join partial paths so
+		 * generate_gather_paths() can surface a Gather over them.  Protect
+		 * them from cost-dominance eviction (remove_old) and from being
+		 * rejected on cost (accept_new = false).
+		 */
+		if (IsYugaByteEnabled() &&
+			yb_test_force_parallel != YB_FORCE_PARALLEL_OFF)
+		{
+			if (IsA(old_path, HashPath) && old_path->parallel_aware)
+				remove_old = false;
+			if (IsA(new_path, HashPath) && new_path->parallel_aware)
+				accept_new = true;
+		}
+
+		/*
 		 * Remove current element from partial_pathlist if dominated by new.
 		 */
 		if (remove_old)
@@ -1255,6 +1346,102 @@ yb_propagate_mmagg_fields(YbPathInfo *parent_fields, List *mmaggregates)
 		return;
 }
 
+bool
+yb_path_contains_gather(Path *path)
+{
+	if (path == NULL)
+		return false;
+
+	switch (nodeTag(path))
+	{
+		case T_GatherPath:
+		case T_GatherMergePath:
+			return true;
+		case T_AggPath:
+			return yb_path_contains_gather(((AggPath *) path)->subpath);
+		case T_GroupPath:
+			return yb_path_contains_gather(((GroupPath *) path)->subpath);
+		case T_IncrementalSortPath:
+			return yb_path_contains_gather(((IncrementalSortPath *) path)->spath.subpath);
+		case T_HashPath:
+		case T_MergePath:
+		case T_NestPath:
+			return yb_path_contains_gather(((JoinPath *) path)->outerjoinpath) ||
+				yb_path_contains_gather(((JoinPath *) path)->innerjoinpath);
+		case T_LimitPath:
+			return yb_path_contains_gather(((LimitPath *) path)->subpath);
+		case T_MaterialPath:
+			return yb_path_contains_gather(((MaterialPath *) path)->subpath);
+		case T_ProjectSetPath:
+			return yb_path_contains_gather(((ProjectSetPath *) path)->subpath);
+		case T_ProjectionPath:
+			return yb_path_contains_gather(((ProjectionPath *) path)->subpath);
+		case T_SortPath:
+			return yb_path_contains_gather(((SortPath *) path)->subpath);
+		case T_SubqueryScanPath:
+			return yb_path_contains_gather(((SubqueryScanPath *) path)->subpath);
+		case T_UniquePath:
+			return yb_path_contains_gather(((UniquePath *) path)->subpath);
+		case T_UpperUniquePath:
+			return yb_path_contains_gather(((UpperUniquePath *) path)->subpath);
+		default:
+			return false;
+	}
+}
+
+/*
+ * yb_path_contains_parallel_hash
+ *	  Return true if the path tree contains a Parallel Hash Join (a HashPath
+ *	  whose join is parallel_aware, i.e. built with parallel_hash = true to
+ *	  use a shared hash table).
+ */
+bool
+yb_path_contains_parallel_hash(Path *path)
+{
+	if (path == NULL)
+		return false;
+
+	if (IsA(path, HashPath) && path->parallel_aware)
+		return true;
+
+	switch (nodeTag(path))
+	{
+		case T_GatherPath:
+			return yb_path_contains_parallel_hash(((GatherPath *) path)->subpath);
+		case T_GatherMergePath:
+			return yb_path_contains_parallel_hash(((GatherMergePath *) path)->subpath);
+		case T_AggPath:
+			return yb_path_contains_parallel_hash(((AggPath *) path)->subpath);
+		case T_GroupPath:
+			return yb_path_contains_parallel_hash(((GroupPath *) path)->subpath);
+		case T_IncrementalSortPath:
+			return yb_path_contains_parallel_hash(((IncrementalSortPath *) path)->spath.subpath);
+		case T_HashPath:
+		case T_MergePath:
+		case T_NestPath:
+			return yb_path_contains_parallel_hash(((JoinPath *) path)->outerjoinpath) ||
+				yb_path_contains_parallel_hash(((JoinPath *) path)->innerjoinpath);
+		case T_LimitPath:
+			return yb_path_contains_parallel_hash(((LimitPath *) path)->subpath);
+		case T_MaterialPath:
+			return yb_path_contains_parallel_hash(((MaterialPath *) path)->subpath);
+		case T_ProjectSetPath:
+			return yb_path_contains_parallel_hash(((ProjectSetPath *) path)->subpath);
+		case T_ProjectionPath:
+			return yb_path_contains_parallel_hash(((ProjectionPath *) path)->subpath);
+		case T_SortPath:
+			return yb_path_contains_parallel_hash(((SortPath *) path)->subpath);
+		case T_SubqueryScanPath:
+			return yb_path_contains_parallel_hash(((SubqueryScanPath *) path)->subpath);
+		case T_UniquePath:
+			return yb_path_contains_parallel_hash(((UniquePath *) path)->subpath);
+		case T_UpperUniquePath:
+			return yb_path_contains_parallel_hash(((UpperUniquePath *) path)->subpath);
+		default:
+			return false;
+	}
+}
+
 /*****************************************************************************
  *		PATH NODE CREATION ROUTINES
  *****************************************************************************/
@@ -1373,7 +1560,7 @@ create_index_path(PlannerInfo *root,
 				  Relids required_outer,
 				  double loop_count,
 				  bool partial_path,
-				  List *yb_merge_scan_saop_cols)
+				  YbMergeScanInfo *yb_merge_scan_info)
 {
 	IndexPath  *pathnode = makeNode(IndexPath);
 	RelOptInfo *rel = index->rel;
@@ -1394,11 +1581,19 @@ create_index_path(PlannerInfo *root,
 	pathnode->yb_bitmap_idx_pushdowns = yb_bitmap_idx_pushdowns;
 	pathnode->indexorderbys = indexorderbys;
 	pathnode->indexorderbycols = indexorderbycols;
+
+	/*
+	 * YB: NoMovementScanDirection means "row order does not matter".  For
+	 * it, yb_scan_core.c does not call YBCPgSetForwardScan, and an unset
+	 * direction lets pggate read tablets in parallel
+	 * (CouldBeExecutedInParallel) and skip preserving ybctid order on
+	 * secondary index scans.  Forward and Backward both forfeit those
+	 * optimizations.
+	 */
 	pathnode->indexscandir = rel->is_yb_relation && pathkeys == NIL ?
 		NoMovementScanDirection : indexscandir;
 
-	pathnode->yb_index_path_info.merge_scan_saop_cols =
-		yb_merge_scan_saop_cols;
+	pathnode->yb_index_path_info.merge_scan_info = yb_merge_scan_info;
 
 	if (IsYugaByteEnabled() &&
 		yb_enable_base_scans_cost_model &&
@@ -1451,6 +1646,13 @@ create_bitmap_heap_path(PlannerInfo *root,
 	yb_propagate_fields(&pathnode->path.yb_path_info,
 						&bitmapqual->yb_path_info);
 
+	/*
+	 * YB Bitmap Scan does not support distinct pushdown. Propagating yb_uniqkeys
+	 * up from the bitmap qual would wrongly mark this path as already DISTINCT,
+	 * causing the planner to drop the Unique/Agg node and emit duplicate rows.
+	 */
+	pathnode->path.yb_path_info.yb_uniqkeys = NIL;
+
 	pathnode->bitmapqual = bitmapqual;
 
 	cost_bitmap_heap_scan(&pathnode->path, root, rel,
@@ -1495,6 +1697,13 @@ create_yb_bitmap_table_path(PlannerInfo *root,
 
 	yb_propagate_fields(&pathnode->path.yb_path_info,
 						&bitmapqual->yb_path_info);
+
+	/*
+	 * YB Bitmap Scan does not support distinct pushdown. Propagating yb_uniqkeys
+	 * up from the bitmap qual would wrongly mark this path as already DISTINCT,
+	 * causing the planner to drop the Unique/Agg node and emit duplicate rows.
+	 */
+	pathnode->path.yb_path_info.yb_uniqkeys = NIL;
 
 	pathnode->bitmapqual = bitmapqual;
 
@@ -1723,22 +1932,25 @@ create_append_path(PlannerInfo *root,
 	 * we don't have "root", too.)
 	 */
 	if (root && rel->reloptkind == RELOPT_BASEREL && IS_PARTITIONED_REL(rel))
-	{
-		/* YB */
-		if (subpaths)
-		{
-			/* YB: Accumulate batching info from subpaths for this "baserel". */
-			Assert(yb_has_same_batching_reqs(subpaths));
+		pathnode->path.param_info =
+			yb_get_partitioned_parampathinfo(root, rel, subpaths,
+											 required_outer);	/* YB */
 
-			root->yb_cur_batched_relids =
-				YB_PATH_REQ_OUTER_BATCHED((Path *) linitial(subpaths));
-		}
-
-		pathnode->path.param_info = get_baserel_parampathinfo(root,
-															  rel,
-															  required_outer);
-		root->yb_cur_batched_relids = NULL;
-	}
+	/*
+	 * YB: Unlike upstream, an Append over batched paths of a partition that
+	 * is itself partitioned gets a full ParamPathInfo, because a join over
+	 * that Append needs the batching and the clauses the join must re-apply,
+	 * which get_appendrel_parampathinfo does not record.  An Append over
+	 * unbatched paths needs neither: the scans below it enforce the join
+	 * clauses.
+	 */
+	else if (yb_enable_base_scans_cost_model && root &&
+			 rel->reloptkind == RELOPT_OTHER_MEMBER_REL &&
+			 IS_PARTITIONED_REL(rel) && subpaths != NIL &&
+			 YB_PATH_NEEDS_BATCHED_RELS((Path *) linitial(subpaths)))
+		pathnode->path.param_info =
+			yb_get_partitioned_parampathinfo(root, rel, subpaths,
+											 required_outer);
 	else
 		pathnode->path.param_info = get_appendrel_parampathinfo(rel,
 																required_outer);
@@ -2513,8 +2725,8 @@ create_subqueryscan_path(PlannerInfo *root, RelOptInfo *rel, Path *subpath,
 		subpath->parallel_safe;
 	pathnode->path.parallel_workers = subpath->parallel_workers;
 	pathnode->path.pathkeys = pathkeys;
-	yb_propagate_fields(&pathnode->path.yb_path_info,
-						&subpath->yb_path_info);
+	yb_propagate_subqueryscan_fields(&pathnode->path.yb_path_info, rel,
+									 subpath);
 	pathnode->subpath = subpath;
 
 	cost_subqueryscan(pathnode, root, rel, pathnode->path.param_info);
@@ -3016,6 +3228,8 @@ create_nestloop_path(PlannerInfo *root,
 	pathnode->jpath.outerjoinpath = outer_path;
 	pathnode->jpath.innerjoinpath = inner_path;
 	pathnode->jpath.joinrestrictinfo = restrict_clauses;
+
+	pathnode->yb_first_batch_size = workspace->yb_first_batch_size;
 
 	if (IsYugaByteEnabled())
 	{
@@ -5334,11 +5548,12 @@ yb_create_unique_path(PlannerInfo *root,
  *
  * Cost
  * ====
- * Distinct index scans are so useful because they are retrieved efficiently
- * and pull fewer tuples from the underlying storage. Hence, we need to adjust
- * the cost accordingly. For that, we first estimate the number of distinct
- * tuples that will be returned by the prefix and then scale down the cost of
- * the path by the selectivity of the scan.
+ * Under the YB cost model the copy is costed anew by yb_cost_index, which
+ * reads the prefix length off the path and models the scan's skip loop: one
+ * row read and one skip per prefix group, with seek-forward standing in for
+ * the skip's seek when groups are small.  Its row estimate is the number of
+ * groups that yield a row.  Under the legacy cost model the regular scan's
+ * run cost is scaled down by the ratio of distinct groups to rows.
  *
  * Unique Node
  * ===========
@@ -5396,6 +5611,8 @@ yb_create_unique_path(PlannerInfo *root,
  * 			index scan. This value is sent to DocDB as a scan parameter.
  * 'yb_distinct_nkeys' is the number of pathkeys corresponding to the distinct
  * 			prefix.
+ * 'loop_count' is the number of repetitions of the scan, as for
+ * 			create_index_path.
  *
  * Returns a polymorphic path.
  * - either a bare distinct index scan path
@@ -5406,16 +5623,12 @@ yb_create_distinct_index_path(PlannerInfo *root,
 							  IndexOptInfo *index,
 							  IndexPath *basepath,
 							  int yb_distinct_prefixlen,
-							  int yb_distinct_nkeys)
+							  int yb_distinct_nkeys,
+							  double loop_count)
 {
 	IndexPath  *pathnode = makeNode(IndexPath);
-	int			numDistinctRows;
+	Cardinality	numDistinctRows;
 	bool		ignore_prefix_for_uniqkeys;
-	List	   *prefixExprs;
-	ListCell   *lc;
-	int			i;
-	Selectivity selectivity;
-	double		run_cost = 0;
 
 	/*
 	 * XXX: Memcpy'ing the index scan path the same way it is done in the
@@ -5449,34 +5662,57 @@ yb_create_distinct_index_path(PlannerInfo *root,
 		yb_get_uniqkeys(index,
 						ignore_prefix_for_uniqkeys ? 0 : yb_distinct_prefixlen);
 
+	/*
+	 * A range-partitioned index whose prefix misses some of the pathkeys
+	 * gets no Unique node on top (see below), so DocDB may return duplicate
+	 * rows from different tablets and the path has no uniqkeys.  Clear them
+	 * before the costing, which reads them.
+	 */
+	if (index->nhashcolumns == 0 && yb_distinct_nkeys < 0)
+		pathnode->path.yb_path_info.yb_uniqkeys = NIL;
+
 	/* Estimate cost. */
-	prefixExprs = NIL;
-	i = 0;
-	foreach(lc, index->indextlist)
+	if (IsYugaByteEnabled() &&
+		yb_enable_base_scans_cost_model &&
+		index->relam == LSM_AM_OID)
 	{
-		TargetEntry *tle;
-
-		if (i >= yb_distinct_prefixlen)
-			break;
-
-		tle = (TargetEntry *) lfirst(lc);
-		prefixExprs = lappend(prefixExprs, tle->expr);
-		i++;
+		yb_cost_index(pathnode, root, loop_count, false /* partial_path */ );
+		numDistinctRows = pathnode->path.rows;
 	}
-	pathnode->path.rows = clamp_row_est(pathnode->path.rows);
-	numDistinctRows = estimate_num_groups(root,
-										  prefixExprs,
-										  pathnode->path.rows,
-										  NULL,
-										  NULL);
-	selectivity = ((Cost) numDistinctRows) / ((Cost) pathnode->path.rows);
+	else
+	{
+		List	   *prefixExprs = NIL;
+		ListCell   *lc;
+		int			i = 0;
+		Selectivity selectivity;
+		double		run_cost;
 
-	run_cost = pathnode->path.total_cost - pathnode->path.startup_cost;
-	run_cost *= selectivity;
-	pathnode->path.total_cost = pathnode->path.startup_cost + run_cost;
-	pathnode->path.rows = numDistinctRows;
-	pathnode->indextotalcost *= selectivity;
-	pathnode->indexselectivity *= selectivity;
+		foreach(lc, index->indextlist)
+		{
+			TargetEntry *tle;
+
+			if (i >= yb_distinct_prefixlen)
+				break;
+
+			tle = (TargetEntry *) lfirst(lc);
+			prefixExprs = lappend(prefixExprs, tle->expr);
+			i++;
+		}
+		pathnode->path.rows = clamp_row_est(pathnode->path.rows);
+		numDistinctRows = estimate_num_groups(root,
+											  prefixExprs,
+											  pathnode->path.rows,
+											  NULL,
+											  NULL);
+		selectivity = ((Cost) numDistinctRows) / ((Cost) pathnode->path.rows);
+
+		run_cost = pathnode->path.total_cost - pathnode->path.startup_cost;
+		run_cost *= selectivity;
+		pathnode->path.total_cost = pathnode->path.startup_cost + run_cost;
+		pathnode->path.rows = numDistinctRows;
+		pathnode->indextotalcost *= selectivity;
+		pathnode->indexselectivity *= selectivity;
+	}
 
 	Assert(yb_distinct_prefixlen >= index->nhashcolumns);
 	/*
@@ -5541,12 +5777,6 @@ yb_create_distinct_index_path(PlannerInfo *root,
 			return (Path *)
 				yb_create_unique_path(root, index->rel, (Path *) pathnode,
 									  yb_distinct_nkeys, numDistinctRows);
-
-		/*
-		 * Unique path cannot be added on top => possible duplicate tuples
-		 * => no uniqkeys.
-		 */
-		pathnode->path.yb_path_info.yb_uniqkeys = NIL;
 	}
 
 	return (Path *) pathnode;
@@ -5578,4 +5808,67 @@ yb_assign_unique_path_node_id(PlannerInfo *root, Path *path)
 			path->ybHasHintedUid = true;
 		}
 	}
+}
+
+/*
+ * Propagate YugabyteDB fields through a SubqueryScanPath.
+ *
+ * SubqueryScanPath crosses a namespace boundary:
+ * fields represented in the subquery's terms must be translated to
+ * the outer query.
+ */
+static void
+yb_propagate_subqueryscan_fields(YbPathInfo *parent_fields, RelOptInfo *rel,
+								 Path *subpath)
+{
+	if (!IsYugaByteEnabled())
+		return;
+
+	if (subpath->yb_path_info.yb_uniqkeys == NIL)
+		return;
+
+	parent_fields->yb_uniqkeys =
+		yb_convert_subquery_uniqkeys(rel,
+									 subpath->yb_path_info.yb_uniqkeys,
+									 make_tlist_from_pathtarget(subpath->pathtarget));
+}
+
+/*
+ * yb_get_partitioned_parampathinfo
+ *		Get the ParamPathInfo of an Append over subpaths of a partitioned rel
+ *		from get_baserel_parampathinfo, with the subpaths' batched outer rels
+ *		and batch groups.
+ */
+static ParamPathInfo *
+yb_get_partitioned_parampathinfo(PlannerInfo *root, RelOptInfo *rel,
+								 List *subpaths, Relids required_outer)
+{
+	ParamPathInfo *ppi;
+
+	if (subpaths)
+	{
+		List	   *groups = NIL;
+		ListCell   *l;
+
+		Assert(yb_has_same_batching_reqs(subpaths));
+
+		root->yb_cur_batched_relids =
+			YB_PATH_REQ_OUTER_BATCHED((Path *) linitial(subpaths));
+
+		/*
+		 * The parent's movable clauses can miss a group that a child's index
+		 * condition batches on, and children can batch different clauses, so
+		 * pass on the union of the children's groups.
+		 */
+		foreach(l, subpaths)
+			groups = list_concat(groups,
+								 YB_PATH_BATCHED_GROUPS((Path *) lfirst(l)));
+		root->yb_cur_batched_groups = groups;
+	}
+
+	ppi = get_baserel_parampathinfo(root, rel, required_outer);
+	root->yb_cur_batched_relids = NULL;
+	root->yb_cur_batched_groups = NIL;
+
+	return ppi;
 }

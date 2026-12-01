@@ -42,8 +42,6 @@ typedef struct YbExplainExecStats
 	YbPgRpcStats read;
 	YbPgRpcStats catalog_read;
 	YbPgRpcStats flush;
-	double		read_op_count;
-	double		catalog_read_op_count;
 	double		write_count;
 	double		catalog_write_count;
 
@@ -87,6 +85,7 @@ typedef struct ExplainState
 	bool		ybShowUniqueIds;	/* show unique Path/Plan ids */
 	bool		ybShowPlanId;	/* display plan id */
 	bool		ybShowQueryId;	/* display query id */
+	bool		ybMaskConstants; /* mask constants in Explain text? */
 } ExplainState;
 
 /* Hook for plugins to get control in ExplainOneQuery() */

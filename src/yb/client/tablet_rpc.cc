@@ -20,6 +20,7 @@
 #include "yb/client/client_error.h"
 #include "yb/client/meta_cache.h"
 
+#include "yb/common/transaction_error.h"
 #include "yb/common/wire_protocol.h"
 
 #include "yb/rpc/network_error.h"
@@ -57,14 +58,17 @@ DEFINE_UNKNOWN_int32(lookup_cache_refresh_secs, 60, "When non-zero, specifies ho
 DEFINE_test_flag(int32, assert_failed_replicas_less_than, 0,
                  "If greater than 0, this process will crash if the number of failed replicas for "
                  "a RemoteTabletServer is greater than the specified number.");
-DEFINE_test_flag(
-    bool, always_return_consensus_info_for_succeeded_rpc, yb::kIsDebug,
+DEFINE_test_flag(bool, always_return_consensus_info_for_succeeded_rpc, yb::kIsDebug,
     "If set to true, we will always pass a stale raft_config_opid_index to the request when it is "
     "possible for the request. This is turned on in debug mode to test that our metacache "
     "will always be refreshed when a successful Write/Read/TransactionStatus/GetChanges RPC "
     "responds.");
-DEFINE_RUNTIME_bool(
-    enable_metacache_partial_refresh, true,
+DEFINE_RUNTIME_bool(abort_txn_on_unknown_pipelined_write_outcome, true,
+    "Abort the transaction when a pipelined request (a write, or a read that takes row locks or "
+    "runs in serializable isolation) may have reached the leader but got no reply. The old leader "
+    "may still apply it, so resending it or failing only the statement is not safe.");
+
+DEFINE_RUNTIME_bool(enable_metacache_partial_refresh, true,
     "If set, we will attempt to refresh the tablet metadata cache with a TabletConsensusInfoPB in "
     "the tablet invoker.");
 
@@ -73,6 +77,21 @@ using namespace std::placeholders;
 namespace yb {
 namespace client {
 namespace internal {
+
+namespace {
+
+// Whether the server may have received the request although the call got no reply.
+bool ServerMayHaveRequest(const rpc::RpcController& controller) {
+  const auto& call_status = controller.status();
+  if (call_status.ok() || call_status.IsRemoteError()) {
+    // If the server replied, its reply says what happened.
+    return false;
+  }
+  // Otherwise it may still be handling the request.
+  return call_status.IsTimedOut() || controller.WasSent();
+}
+
+} // namespace
 
 TabletInvoker::TabletInvoker(const bool local_tserver_only,
                              const bool consistent_prefix,
@@ -154,7 +173,10 @@ void TabletInvoker::SelectTabletServer()  {
     // refresh has occurred. This also avoids LookupTabletByKey() going into
     // "fast path" mode and not actually performing a metadata refresh from the
     // Master when it needs to.
-    tablet_->MarkTServerAsFollower(current_ts_);
+    const auto marked_as_follower = tablet_->MarkTServerAsFollower(current_ts_);
+    DCHECK(marked_as_follower)
+        << "Tablet " << tablet_id_ << ": Specified server not found: "
+        << current_ts_->ToString() << ". Replicas: " << tablet_->ReplicasAsString();
     current_ts_ = nullptr;
   }
   if (!current_ts_) {
@@ -180,6 +202,15 @@ void TabletInvoker::SelectTabletServer()  {
   VTRACE_TO(1, trace_, "Selected $0", (current_ts_ ? current_ts_->ToString() : "none"));
 }
 
+void TabletInvoker::Reset() {
+  TRACE_TO(trace_, "Reset()");
+  tablet_id_.clear();
+  tablet_.reset();
+  current_ts_ = nullptr;
+  followers_.clear();
+  assign_new_leader_ = false;
+}
+
 void TabletInvoker::Execute(TabletIdView tablet_id, bool leader_only) {
   if (tablet_id_.empty()) {
     if (!tablet_id.empty()) {
@@ -187,6 +218,15 @@ void TabletInvoker::Execute(TabletIdView tablet_id, bool leader_only) {
     } else {
       tablet_id_ = CHECK_NOTNULL(tablet_.get())->tablet_id();
     }
+  }
+
+  // Neither tablet lookups nor tablet RPCs can make progress once the client is shutting down, so
+  // retrying until the operation deadline (10 minutes for YSQL by default) would only keep the
+  // caller's resources pinned. E.g. a PG session's shared memory holds the request of an in-flight
+  // operation, and releasing it waits for that operation, blocking the whole tserver shutdown.
+  if (client_->data_->Closing()) {
+    command_->Finished(STATUS(ShutdownInProgress, "Client is shutting down"));
+    return;
   }
 
   ash::WaitStateSnapshot wait_state_snapshot;
@@ -227,6 +267,8 @@ void TabletInvoker::Execute(TabletIdView tablet_id, bool leader_only) {
 
 
     if (refresh_cache) {
+      // Otherwise a failure of this lookup would be blamed on the previous attempt's TServer.
+      current_ts_ = nullptr;
       client_->LookupTabletById(tablet_id_,
                                 table_,
                                 include_hidden_,
@@ -328,7 +370,7 @@ Status TabletInvoker::FailToNewReplica(const Status& reason,
           FollowerData{
               .status = STATUS(IllegalState, "Not the leader"), .time = CoarseMonoClock::now()});
     }
-  } else {
+  } else if (current_ts_) {
     VLOG(1) << "Failing " << command_->ToString() << " to a new replica: " << reason
             << ", old replica: " << yb::ToString(current_ts_);
 
@@ -347,6 +389,10 @@ Status TabletInvoker::FailToNewReplica(const Status& reason,
                    << current_ts_->ToString()
                    << " as failed. Replicas: " << tablet_->ReplicasAsString();
     }
+  } else {
+    // A failed tablet lookup reaches here via Done() before any TServer was selected, so there is
+    // no replica to blame; just retry.
+    VLOG(1) << "Retrying " << command_->ToString() << " with no replica selected: " << reason;
   }
   auto status = retrier_->DelayedRetry(command_, reason);
   if (!status.ok()) {
@@ -388,6 +434,19 @@ bool TabletInvoker::Done(Status* status) {
     consensus_info_refresh_succeeded = rpc_->RefreshMetaCacheWithResponse();
     TEST_SYNC_POINT_CALLBACK(
         "TabletInvoker::RefreshFinishedWithOkRPCResponse", &consensus_info_refresh_succeeded);
+  }
+
+  if (FLAGS_abort_txn_on_unknown_pipelined_write_outcome && rpc_->AppliedBeforeReplication() &&
+      ServerMayHaveRequest(retrier_->controller())) {
+    // The server may still early-apply this request, leaving intents that no log entry backs once
+    // it loses leadership. The transaction must not commit with these, so abort the transaction.
+    if (tablet_ && current_ts_) {
+      tablet_->MarkReplicaFailed(current_ts_, *status);
+    }
+    *status = status->CloneAndAddErrorCode(TransactionError(TransactionErrorCode::kAborted))
+        .CloneAndAddErrorCode(ClientError(ClientErrorCode::kPipelinedWriteOutcomeUnknown));
+    FailRpc(status);
+    return true;
   }
 
   // Failover to a replica in the event of any network failure.
@@ -503,24 +562,7 @@ bool TabletInvoker::Done(Status* status) {
         tablet_->MarkReplicaFailed(current_ts_, *status);
       }
     }
-    std::string current_ts_string;
-    if (current_ts_) {
-      current_ts_string = Format("on tablet server $0", *current_ts_);
-    } else {
-      current_ts_string = "(no tablet server available)";
-    }
-    Status log_status = status->CloneAndPrepend(
-        Format("Failed $0 to tablet $1 $2 after $3 attempt(s)",
-               command_->ToString(),
-               tablet_id_,
-               current_ts_string,
-               retrier_->attempt_num()));
-    if (status->IsTryAgain() || status->IsExpired() || status->IsAlreadyPresent()) {
-      YB_LOG_EVERY_N_SECS(INFO, 1) << log_status;
-    } else {
-      YB_LOG_EVERY_N_SECS(WARNING, 1) << log_status;
-    }
-    rpc_->Failed(*status);
+    FailRpc(status);
   } else if (assign_new_leader && current_ts_) {
     bool assigned = tablet_->MarkTServerAsLeader(current_ts_);
     LOG_IF(INFO, !assigned)
@@ -531,6 +573,36 @@ bool TabletInvoker::Done(Status* status) {
   TEST_SYNC_POINT_CALLBACK("TabletInvoker::Done", &attempt_num);
 
   return true;
+}
+
+void TabletInvoker::FailRpc(Status* status) {
+  if (status->IsTimedOut()) {
+    // Keep the root cause from earlier attempts, e.g. "Connection refused", unless
+    // RpcRetrier::DoRetry already appended it to the deadline message.
+    const auto& last_error = retrier_->last_error();
+    if (!last_error.ok() && !last_error.IsTimedOut() &&
+        status->message().ToBuffer().find(last_error.ToString()) == std::string::npos) {
+      *status = status->CloneAndAppend(last_error.ToString());
+    }
+  }
+  std::string current_ts_string;
+  if (current_ts_) {
+    current_ts_string = Format("on tablet server $0", *current_ts_);
+  } else {
+    current_ts_string = "(no tablet server available)";
+  }
+  Status log_status = status->CloneAndPrepend(
+      Format("Failed $0 to tablet $1 $2 after $3 attempt(s)",
+             command_->ToString(),
+             tablet_id_,
+             current_ts_string,
+             retrier_->attempt_num()));
+  if (status->IsTryAgain() || status->IsExpired() || status->IsAlreadyPresent()) {
+    YB_LOG_EVERY_N_SECS(INFO, 1) << log_status;
+  } else {
+    YB_LOG_EVERY_N_SECS(WARNING, 1) << log_status;
+  }
+  rpc_->Failed(*status);
 }
 
 void TabletInvoker::InitialLookupTabletDone(
@@ -591,9 +663,9 @@ void TabletInvoker::LookupTabletCb(
   // We should retry the RPC regardless of the outcome of the lookup, as
   // leader election doesn't depend on the existence of a master at all.
   // Unless we know that this status is persistent.
-  // For instance if tablet was deleted, we would always receive "Not found".
+  // For instance if tablet was deleted, we would always receive "Deleted".
   if (!result.ok() &&
-      (result.status().IsNotFound() ||
+      (result.status().IsNotFound() || result.status().IsDeleted() ||
        ClientError(result.status()) == ClientErrorCode::kTablePartitionListIsStale)) {
     command_->Finished(result.status());
     return;

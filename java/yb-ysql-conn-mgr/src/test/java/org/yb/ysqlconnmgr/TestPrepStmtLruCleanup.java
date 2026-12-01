@@ -15,12 +15,12 @@ package org.yb.ysqlconnmgr;
 
 import static org.junit.Assume.assumeFalse;
 import static org.yb.AssertionWrappers.assertEquals;
+import static org.yb.AssertionWrappers.assertFalse;
 import static org.yb.AssertionWrappers.assertTrue;
 import static org.yb.AssertionWrappers.fail;
 
 import java.sql.*;
 import java.util.ArrayList;
-import java.util.Arrays;
 import java.util.Collections;
 import java.util.HashMap;
 import java.util.HashSet;
@@ -32,30 +32,22 @@ import java.util.regex.Matcher;
 import java.util.regex.Pattern;
 import org.junit.Test;
 import org.junit.runner.RunWith;
-import org.junit.runners.Parameterized;
 import com.google.common.net.HostAndPort;
+import org.yb.YBTestRunner;
 import org.yb.minicluster.MiniYBClusterBuilder;
 import org.yb.pgsql.ConnectionEndpoint;
 import org.yb.util.BuildTypeUtil;
+import org.yb.util.RequiresLinux;
 
 // Tests for the LRU eviction of prepared statements on Connection Manager
 // backends. Without eviction, prepared statements accumulate indefinitely
 // on long-running backends, causing unbounded memory growth. The
 // ysql_conn_mgr_max_prepared_statements flag caps the number of statements
 // kept per backend; excess LRU statements are closed via ForceClose on detach.
-@RunWith(value = YBParameterizedTestRunnerYsqlConnMgr.class)
+@RequiresLinux
+@RunWith(value = YBTestRunner.class)
 public class TestPrepStmtLruCleanup extends BaseYsqlConnMgr {
 
-  private final boolean optimizedMode;
-
-  public TestPrepStmtLruCleanup(boolean optimizedMode) {
-    this.optimizedMode = optimizedMode;
-  }
-
-  @Parameterized.Parameters
-  public static List<Boolean> optimizedPreparedStatementModes() {
-    return Arrays.asList(true, false);
-  }
   private static final int MAX_PREPARED_STATEMENTS = 10;
   private static final int NUM_STATEMENTS_TO_CREATE = 5000;
   private static final long MAX_BACKEND_RSS_INCREASE_KB = 10 * 1024; // 10 MB
@@ -65,15 +57,10 @@ public class TestPrepStmtLruCleanup extends BaseYsqlConnMgr {
   public void testPreparedStatementMemoryBounded() throws Exception {
     assumeFalse("RSS-based memory assertions are unreliable under ASAN builds",
         BuildTypeUtil.isASAN());
-    LOG.info("Running with optimizedMode={}", optimizedMode);
     Map<String, String> tserverFlags = new HashMap<>();
     tserverFlags.put("ysql_conn_mgr_max_prepared_statements",
         String.valueOf(MAX_PREPARED_STATEMENTS));
     tserverFlags.put("TEST_ysql_conn_mgr_dowarmup_all_pools_mode", "none");
-    tserverFlags.put("ysql_conn_mgr_optimized_extended_query_protocol",
-        Boolean.toString(optimizedMode));
-    tserverFlags.put("ysql_conn_mgr_enable_prep_stmt_close",
-        Boolean.toString(optimizedMode));
     restartClusterWithAdditionalFlags(Collections.emptyMap(), tserverFlags);
 
     Properties props = new Properties();
@@ -161,7 +148,6 @@ public class TestPrepStmtLruCleanup extends BaseYsqlConnMgr {
   // 3. The surviving statements are observable via pg_prepared_statements.
   @Test
   public void testLruWithMultipleClients() throws Exception {
-    LOG.info("Running with optimizedMode={}", optimizedMode);
     final int maxPrepStmts = 1;
     final int numClients = 3;
     final int stmtsPerClient = 50;
@@ -169,10 +155,6 @@ public class TestPrepStmtLruCleanup extends BaseYsqlConnMgr {
     Map<String, String> tserverFlags = new HashMap<>();
     tserverFlags.put("TEST_ysql_conn_mgr_dowarmup_all_pools_mode", "round_robin");
     tserverFlags.put("ysql_conn_mgr_max_prepared_statements", String.valueOf(maxPrepStmts));
-    tserverFlags.put("ysql_conn_mgr_optimized_extended_query_protocol",
-        Boolean.toString(optimizedMode));
-    tserverFlags.put("ysql_conn_mgr_enable_prep_stmt_close",
-        Boolean.toString(optimizedMode));
     restartClusterWithAdditionalFlags(Collections.emptyMap(), tserverFlags);
 
     Properties props = new Properties();
@@ -203,7 +185,8 @@ public class TestPrepStmtLruCleanup extends BaseYsqlConnMgr {
       }
     }
 
-    int numBackends = getTotalPhysicalConnections("yugabyte", "yugabyte", 0);
+    int numBackends = getTotalPhysicalConnections("yugabyte", "yugabyte",
+        STATS_UPDATE_INTERVAL + 2);
     LOG.info("Pool has {} physical backend(s)", numBackends);
 
     // Validation: query pg_prepared_statements on each backend via a new
@@ -256,6 +239,120 @@ public class TestPrepStmtLruCleanup extends BaseYsqlConnMgr {
         survivingIds.equals(expectedIds));
   }
 
+  // Validates that LRU ForceClose eviction works correctly when a GUC such as
+  // search_path has been changed, making the existing cached plans invalid.
+  // The scenario:
+  //   1. Set a small per-backend prepared-statement cap.
+  //   2. Round-robin attach distributes prepares across every backend until
+  //      each one is past the cap (triggering ForceClose eviction).
+  //   3. Change search_path so cached plans on every backend become stale
+  //      (conn mgr's session-parameter tracking re-applies the SET on each
+  //      backend on the next attach).
+  //   4. Prepare more statements; ForceClose runs again on every backend with
+  //      a dirty search_path.
+  // ForceClose handler shouldn't access catalog cache so it does not need a
+  // transaction and must not crash even when search_path is dirty. The cap
+  // assertion runs on every backend (round-robin verification), so any
+  // backend that exceeds the cap fails the test instead of being silently
+  // skipped.
+  @Test
+  public void testForceCloseAfterSearchPathChange() throws Exception {
+    final int maxPrepStmts = 3;
+    // numBackends is reported as 3 with the default round_robin warmup; using
+    // 30 here gives each backend ~10 prepares per phase, well past the cap.
+    final int phaseStmts = 30;
+
+    Map<String, String> tserverFlags = new HashMap<>();
+    tserverFlags.put("ysql_conn_mgr_max_prepared_statements", String.valueOf(maxPrepStmts));
+    tserverFlags.put("TEST_ysql_conn_mgr_dowarmup_all_pools_mode", "round_robin");
+    tserverFlags.put("ysql_conn_mgr_log_settings", "log_query, log_debug");
+    restartClusterWithAdditionalFlags(Collections.emptyMap(), tserverFlags);
+
+    Properties props = new Properties();
+    props.setProperty("prepareThreshold", "1");
+    props.setProperty("preparedStatementCacheQueries", "0");
+
+    try (Connection conn = getConnectionBuilder()
+            .withConnectionEndpoint(ConnectionEndpoint.YSQL_CONN_MGR)
+            .withUser("yugabyte")
+            .withPassword("yugabyte")
+            .connect(props)) {
+
+      Statement stmt = conn.createStatement();
+      stmt.execute("CREATE TABLE IF NOT EXISTS t_force_close_sp (id int)");
+
+      // Phase 1: round-robin attach distributes prepares across backends.
+      // With phaseStmts >> numBackends * maxPrepStmts, each backend exceeds
+      // the cap and triggers ForceClose eviction on detach.
+      int nextId = 0;
+      for (int i = 0; i < phaseStmts; i++) {
+        try (PreparedStatement pstmt = conn.prepareStatement(
+            "SELECT id FROM t_force_close_sp WHERE id = " + nextId++)) {
+          pstmt.execute();
+        }
+      }
+
+      int numBackends = getTotalPhysicalConnections("yugabyte", "yugabyte",
+          STATS_UPDATE_INTERVAL + 2);
+      LOG.info("Pool has {} physical backend(s)", numBackends);
+
+      // Dirty search_path. With ysql_conn_mgr_optimized_session_parameters
+      // (default true) conn mgr tracks the SET per-client and re-applies it
+      // on each backend on the next attach, so every backend that conn lands
+      // on during Phase 2 will have a stale search_path before its next
+      // ForceClose runs.
+      stmt.execute("SET search_path = pg_catalog, public");
+
+      // Phase 2: more prepares trigger ForceClose with dirty search_path on
+      // every backend. If the ForceClose handler accessed the catalog cache,
+      // any backend hit here would crash.
+      for (int i = 0; i < phaseStmts; i++) {
+        try (PreparedStatement pstmt = conn.prepareStatement(
+            "SELECT id FROM t_force_close_sp WHERE id = " + nextId++)) {
+          pstmt.execute();
+        }
+      }
+
+      // Connection must still be usable on every backend after eviction.
+      for (int b = 0; b < numBackends; b++) {
+        ResultSet rs = stmt.executeQuery("SELECT 1");
+        assertTrue("Connection must remain usable after ForceClose eviction",
+            rs.next());
+        assertEquals(1, rs.getInt(1));
+      }
+
+      // Verify the cap holds on every backend. With round-robin, consecutive
+      // simple-mode queries on verifyConn rotate through backends, so
+      // iterating numBackends times visits each one. preferQueryMode=simple
+      // ensures verification queries don't create server-side prepared
+      // statements that would themselves count toward the cap.
+      Properties simpleProps = new Properties();
+      simpleProps.setProperty("preferQueryMode", "simple");
+      try (Connection verifyConn = getConnectionBuilder()
+              .withConnectionEndpoint(ConnectionEndpoint.YSQL_CONN_MGR)
+              .withUser("yugabyte")
+              .withPassword("yugabyte")
+              .connect(simpleProps);
+           Statement vs = verifyConn.createStatement()) {
+        for (int b = 0; b < numBackends; b++) {
+          ResultSet rs = vs.executeQuery(
+              "SELECT count(*) FROM pg_prepared_statements");
+          assertTrue(rs.next());
+          int count = rs.getInt(1);
+          LOG.info("Backend {} prepared statement count after eviction: {}",
+              b, count);
+          assertTrue(
+              String.format(
+                  "Backend %d: expected <= %d prepared statements, got %d",
+                  b, maxPrepStmts, count),
+              count <= maxPrepStmts);
+        }
+      }
+
+      stmt.close();
+    }
+  }
+
   @FunctionalInterface
   private interface Function<T, R> {
     R apply(T t) throws Exception;
@@ -266,7 +363,6 @@ public class TestPrepStmtLruCleanup extends BaseYsqlConnMgr {
   // correctly caps the number of prepared statements on each backend.
   @Test
   public void testRuntimeFlagChange() throws Exception {
-    LOG.info("Running with optimizedMode={}", optimizedMode);
     final int initialLimit = 3;
     final int reducedLimit = 1;
     final int restoredLimit = 3;
@@ -274,10 +370,6 @@ public class TestPrepStmtLruCleanup extends BaseYsqlConnMgr {
     Map<String, String> tserverFlags = new HashMap<>();
     tserverFlags.put("TEST_ysql_conn_mgr_dowarmup_all_pools_mode", "round_robin");
     tserverFlags.put("ysql_conn_mgr_max_prepared_statements", String.valueOf(initialLimit));
-    tserverFlags.put("ysql_conn_mgr_optimized_extended_query_protocol",
-        Boolean.toString(optimizedMode));
-    tserverFlags.put("ysql_conn_mgr_enable_prep_stmt_close",
-        Boolean.toString(optimizedMode));
     restartClusterWithAdditionalFlags(Collections.emptyMap(), tserverFlags);
 
     Properties props = new Properties();
@@ -314,7 +406,8 @@ public class TestPrepStmtLruCleanup extends BaseYsqlConnMgr {
       }
     }
 
-    int numBackends = getTotalPhysicalConnections("yugabyte", "yugabyte", 0);
+    int numBackends = getTotalPhysicalConnections("yugabyte", "yugabyte",
+        STATS_UPDATE_INTERVAL + 2);
     LOG.info("Pool has {} physical backend(s)", numBackends);
 
     for (int b = 0; b < numBackends; b++) {
@@ -371,6 +464,67 @@ public class TestPrepStmtLruCleanup extends BaseYsqlConnMgr {
 
     verifyConn.close();
     conn.close();
+  }
+
+  // A prepared statement evicted by the LRU trim at detach must remain
+  // usable: the driver's next bare Bind misses conn mgr's server hashmap and
+  // the statement is redeployed transparently.
+  @Test
+  public void testBindAfterLruEviction() throws Exception {
+    final int maxPrepStmts = 3;
+    final int numStmts = 8;
+
+    Map<String, String> tserverFlags = new HashMap<>();
+    tserverFlags.put("TEST_ysql_conn_mgr_dowarmup_all_pools_mode", "none");
+    tserverFlags.put("ysql_conn_mgr_max_prepared_statements",
+        String.valueOf(maxPrepStmts));
+    restartClusterWithAdditionalFlags(Collections.emptyMap(), tserverFlags);
+
+    Properties props = new Properties();
+    props.setProperty("prepareThreshold", "1");
+    props.setProperty("preparedStatementCacheQueries", "0");
+
+    try (Connection conn = getConnectionBuilder()
+            .withConnectionEndpoint(ConnectionEndpoint.YSQL_CONN_MGR)
+            .withUser("yugabyte").withPassword("yugabyte").connect(props)) {
+      Statement stmt = conn.createStatement();
+
+      // Keep the PreparedStatement objects open so re-execution sends a bare
+      // Bind (no Close / re-Parse from the driver).
+      List<PreparedStatement> pstmts = new ArrayList<>();
+      for (int i = 0; i < numStmts; i++) {
+        PreparedStatement pstmt = conn.prepareStatement("SELECT " + i);
+        pstmt.execute();
+        pstmts.add(pstmt);
+      }
+
+      // Each execute above ended a transaction, detaching the connection and
+      // running the LRU trim, so only the last maxPrepStmts statements
+      // survive on the backend. Count only the test's statements: with
+      // prepareThreshold=1 the count query itself gets server-prepared and
+      // would otherwise count itself.
+      ResultSet rs = stmt.executeQuery(
+          "SELECT count(*) FROM pg_prepared_statements " +
+          "WHERE statement ~ '^SELECT [0-9]+$'");
+      assertTrue(rs.next());
+      int count = rs.getInt(1);
+      LOG.info("Backend has {} prepared statement(s) after eviction", count);
+      assertEquals("Expected the LRU trim to leave exactly the cap",
+          maxPrepStmts, count);
+
+      // Re-execute every statement, oldest (evicted) first.
+      for (int i = 0; i < numStmts; i++) {
+        rs = pstmts.get(i).executeQuery();
+        assertTrue("Expected a row from statement " + i, rs.next());
+        assertEquals(i, rs.getInt(1));
+        assertFalse(rs.next());
+      }
+
+      for (PreparedStatement pstmt : pstmts) {
+        pstmt.close();
+      }
+      stmt.close();
+    }
   }
 
 }

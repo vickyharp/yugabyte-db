@@ -37,7 +37,6 @@
 
 #include "yb/common/llvm_profile_dumper.h"
 #include "yb/common/termination_monitor.h"
-#include "yb/common/ysql_operation_lease.h"
 
 #include "yb/consensus/consensus_queue.h"
 #include "yb/consensus/log_util.h"
@@ -63,6 +62,7 @@
 
 #include "yb/util/cgroups.h"
 #include "yb/util/flags.h"
+#include "yb/util/format.h"
 #include "yb/util/logging.h"
 #include "yb/util/main_util.h"
 #include "yb/util/mem_tracker.h"
@@ -125,7 +125,6 @@ DECLARE_string(pgsql_proxy_bind_address);
 
 DECLARE_int64(remote_bootstrap_rate_limit_bytes_per_sec);
 
-DECLARE_bool(use_client_to_server_encryption);
 DECLARE_string(ysql_hba_conf);
 DECLARE_string(metric_node_name);
 DECLARE_bool(enable_ysql_conn_mgr);
@@ -133,7 +132,6 @@ DECLARE_bool(enable_ysql);
 DECLARE_bool(start_pgsql_proxy);
 DECLARE_bool(enable_ysql_conn_mgr_stats);
 DECLARE_uint32(ysql_conn_mgr_port);
-DECLARE_bool(ysql_conn_mgr_use_unix_conn);
 
 
 namespace yb {
@@ -143,7 +141,7 @@ const auto kShutdownGraceTimeBeforeDumpingStackThreads = MonoDelta::FromSeconds(
 
 Result<std::unique_ptr<ysql_conn_mgr_wrapper::YsqlConnMgrSupervisor>> CreateYsqlConnMgrSupervisor(
     TabletServer& tablet_server, const TabletServerOptions& tablet_server_options,
-    PgSupervisor& pg_supervisor, bool ysql_lease_enabled) {
+    PgSupervisor& pg_supervisor, bool start_paused) {
   LOG(INFO) << "Starting Ysql Connection Manager on port " << FLAGS_ysql_conn_mgr_port;
   ysql_conn_mgr_wrapper::YsqlConnMgrConf ysql_conn_mgr_conf =
       ysql_conn_mgr_wrapper::YsqlConnMgrConf(tablet_server_options.fs_opts.data_paths.front());
@@ -151,23 +149,18 @@ Result<std::unique_ptr<ysql_conn_mgr_wrapper::YsqlConnMgrSupervisor>> CreateYsql
 
   RETURN_NOT_OK(
       ysql_conn_mgr_conf.SetSslConf(tablet_server.options(), *tablet_server.fs_manager()));
-
-  if (FLAGS_use_client_to_server_encryption && !FLAGS_ysql_conn_mgr_use_unix_conn)
-    LOG(FATAL) << "Client to server encryption can not be enabled "
-               << " in Ysql Connection Manager with ysql_conn_mgr_use_unix_conn"
-               << " disabled.";
+#ifdef __linux__
+  ysql_conn_mgr_conf.cgroup = TServerCgroupManager::SystemHighCgroup();
+#endif
 
   // Construct the config file for the Ysql Connection Manager process.
   const auto conn_mgr_shmem_key =
       FLAGS_enable_ysql_conn_mgr_stats ? pg_supervisor.GetYsqlConnManagerStatsShmkey() : 0;
   auto ysql_conn_mgr_supervisor = std::make_unique<ysql_conn_mgr_wrapper::YsqlConnMgrSupervisor>(
-      ysql_conn_mgr_conf, conn_mgr_shmem_key);
-#ifdef __linux__
-  if (auto* cm = tablet_server.cgroup_manager()) {
-    ysql_conn_mgr_supervisor->SetCgroup(cm->SystemHighCgroup());
-  }
-#endif
-  if (ysql_lease_enabled) {
+      ysql_conn_mgr_conf, conn_mgr_shmem_key, [pg_supervisor = &pg_supervisor](MonoDelta timeout) {
+        return pg_supervisor->WaitForProcessStartAfterLastRestart(timeout);
+      });
+  if (start_paused) {
     RETURN_NOT_OK(ysql_conn_mgr_supervisor->InitPaused());
   } else {
     RETURN_NOT_OK(ysql_conn_mgr_supervisor->Start());
@@ -292,7 +285,12 @@ struct Services {
 // locally inside StartServices. This way partially initialized services do not have their
 // destructors called if StartServices returns early due to an error.
 Status StartServices(Services& services) {
-  services.termination_monitor = TerminationMonitor::Create();
+  Cgroup* system_high_cgroup = nullptr;
+#ifdef __linux__
+  system_high_cgroup = TServerCgroupManager::SystemHighCgroup();
+#endif
+
+  services.termination_monitor = TerminationMonitor::Create(system_high_cgroup);
 
   SetProxyAddresses();
 
@@ -322,7 +320,7 @@ Status StartServices(Services& services) {
   services.call_home = std::make_unique<TserverCallHome>(services.tablet_server.get());
   services.call_home->ScheduleCallHome();
 
-  bool ysql_lease_enabled = false;
+  bool pg_starts_paused = false;
   bool ysql_enabled = FLAGS_start_pgsql_proxy || FLAGS_enable_ysql;
   if (ysql_enabled) {
     auto pg_process_conf_result = PgProcessConf::CreateValidateAndRunInitDb(
@@ -334,23 +332,30 @@ Status StartServices(Services& services) {
     pg_process_conf.master_addresses = tablet_server_options.master_addresses_flag;
     RETURN_NOT_OK(pg_process_conf.SetSslConf(
         services.tablet_server->options(), *services.tablet_server->fs_manager()));
+    pg_process_conf.cgroup = system_high_cgroup;
+
     LOG(INFO) << "Starting PostgreSQL server listening on " << pg_process_conf.listen_addresses
               << ", port " << pg_process_conf.pg_port;
 
     services.pg_supervisor =
         std::make_unique<PgSupervisor>(pg_process_conf, services.tablet_server.get());
-    ysql_lease_enabled = IsYsqlLeaseEnabled();
-    if (ysql_lease_enabled) {
-      RETURN_NOT_OK(services.pg_supervisor->InitPaused());
-    } else {
-      RETURN_NOT_OK(services.pg_supervisor->Start());
-    }
+    pg_starts_paused = services.pg_supervisor->starts_paused();
   }
 
-  if (FLAGS_enable_ysql_conn_mgr) {
+  // A paused connection manager is started along with PG by TabletServer::RestartPG, so it must be
+  // registered before PG's first start.  An unpaused one waits, at startup, for PG to have started.
+  if (FLAGS_enable_ysql_conn_mgr && pg_starts_paused) {
     services.ysql_conn_mgr_supervisor = VERIFY_RESULT(CreateYsqlConnMgrSupervisor(
         *services.tablet_server, tablet_server_options, *services.pg_supervisor,
-        ysql_lease_enabled));
+        /*start_paused=*/true));
+  }
+  if (ysql_enabled) {
+    RETURN_NOT_OK(services.pg_supervisor->StartAndMaybePause());
+  }
+  if (FLAGS_enable_ysql_conn_mgr && !pg_starts_paused) {
+    services.ysql_conn_mgr_supervisor = VERIFY_RESULT(CreateYsqlConnMgrSupervisor(
+        *services.tablet_server, tablet_server_options, *services.pg_supervisor,
+        /*start_paused=*/false));
   }
   if (ysql_enabled) {
     RETURN_NOT_OK(services.tablet_server->StartYSQLLeaseRefresher());
@@ -483,15 +488,15 @@ int TabletServerMain(int argc, char** argv) {
 #endif
 
   // Reset some default values before parsing gflags.
-  FLAGS_rpc_bind_addresses = strings::Substitute("0.0.0.0:$0",
-                                                 TabletServer::kDefaultPort);
+  FLAGS_rpc_bind_addresses = Format("0.0.0.0:$0",
+                                    TabletServer::kDefaultPort);
   FLAGS_webserver_port = TabletServer::kDefaultWebPort;
   FLAGS_redis_proxy_webserver_port = RedisServer::kDefaultWebPort;
   FLAGS_cql_proxy_webserver_port = CQLServer::kDefaultWebPort;
 
   string host_name;
   if (GetHostname(&host_name).ok()) {
-    FLAGS_metric_node_name = strings::Substitute("$0:$1", host_name, TabletServer::kDefaultWebPort);
+    FLAGS_metric_node_name = Format("$0:$1", host_name, TabletServer::kDefaultWebPort);
   } else {
     LOG(INFO) << "Failed to get tablet's host name, keeping default metric_node_name";
   }
@@ -501,7 +506,8 @@ int TabletServerMain(int argc, char** argv) {
 
 #ifdef __linux__
   if (TServerCgroupManagementEnabled()) {
-    LOG_AND_RETURN_FROM_MAIN_NOT_OK(SetupCgroupManagement(ClearChildCgroups::kTrue));
+    LOG_AND_RETURN_FROM_MAIN_NOT_OK(TServerCgroupManager::CgroupManagementInit(
+        /*is_tserver=*/true));
   }
 #endif
 

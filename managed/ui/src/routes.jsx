@@ -35,11 +35,12 @@ import { isDefinedNotNull, isNullOrEmpty, objToQueryParams } from './utils/Objec
 import { Administration } from './pages/Administration';
 import ToggleFeaturesInTest from './pages/ToggleFeaturesInTest';
 import { testFeatureFlagsLocalStorageKey } from './reducers/feature';
+import { resetTourProgress } from '@app/redesign/features-v2/onboarding/universe-revamp/tour-progress';
 import { Replication } from './pages/Replication';
 import UniverseNewView from './pages/UniverseNewView';
 import { DataCenterConfiguration } from './pages/DataCenterConfiguration';
+import StateTransitionPage from './components/universes/UniverseDetail/compounds/StateTransitionDetails';
 import { SlotDetail } from './redesign/features/universe/universe-tabs/replication-slots/components/SlotDetail';
-import { PerfAdvisorAnalysisView } from './pages/PerfAdvisorAnalysisView';
 import {
   clearRbacCreds,
   getRbacEnabledVal,
@@ -72,6 +73,7 @@ export const clearCredentials = () => {
   localStorage.removeItem('customerId');
   localStorage.removeItem('userId');
   localStorage.removeItem(testFeatureFlagsLocalStorageKey);
+  resetTourProgress();
   clearRbacCreds();
 
   /*
@@ -267,6 +269,12 @@ export default (store) => {
         onChange={checkIfAuthenticated}
       />
       <Route
+        path="/universes/:uuid/state_transition"
+        component={StateTransitionPage}
+        onEnter={authenticatedSession}
+        onChange={checkIfAuthenticated}
+      />
+      <Route
         onEnter={authenticatedSession}
         onChange={checkIfAuthenticated}
         component={AuthenticatedArea}
@@ -274,8 +282,6 @@ export default (store) => {
         <IndexRoute component={Dashboard} />
         <Route path="/universes" component={Universes}>
           <IndexRoute component={UniverseConsole} />
-          <Route path="/universes/:uuid/perfAdvisor/clusterLoad/overallLoad/queries/:id" component={PerfAdvisorAnalysisView} />
-          <Route path="/universes/:uuid/perfAdvisor/clusterLoad/dbLoad/queries/:id" component={PerfAdvisorAnalysisView} />
           <Route path="/universes/:uuid/replication-slots/:streamID" component={SlotDetail} />
           <Route path="/universes/create" component={UniverseNewView} />
           <Route path="/universes/:uuid" component={UniverseDetail} />
@@ -283,11 +289,13 @@ export default (store) => {
           <Route path="/universes/:uuid/tables/:tableUUID" component={TableDetail} />
           <Route path="/universes/:uuid/replication/:replicationUUID" component={Replication} />
           <Route path="/universes/:uuid/recovery/:drConfigUuid" component={DrPanel} />
+          <Route path="/universes/:uuid/monitoring/**" component={UniverseDetail} />
+          {/* Legacy Performance tab URLs; UniverseDetail redirects them. */}
+          <Route path="/universes/:uuid/perfAdvisor/**" component={UniverseDetail} />
+          <Route path="/universes/:uuid/settings/:settingsTab" component={UniverseDetail} />
           <Route path="/universes/:uuid/:mode/:type" component={UniverseNewView} />
           {/* </Route> */}
           <Route path="/universes/:uuid/:tab" component={UniverseDetail} />
-          <Route path="/universes/:uuid/perfAdvisor/clusterLoad/overallLoad/queries" component={UniverseDetail} />
-          <Route path="/universes/:uuid/perfAdvisor/clusterLoad/dbLoad" component={UniverseDetail} />
         </Route>
 
         {/* ------------------------------------------------------------------------*/}

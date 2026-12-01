@@ -1639,8 +1639,8 @@ _readPlannedStmt(void)
 	READ_NODE_FIELD(paramExecTypes);
 	READ_NODE_FIELD(utilityStmt);
 	READ_LOCATION_FIELD(stmt_location);
-	READ_INT_FIELD(yb_num_referenced_relations);
 	READ_INT_FIELD(stmt_len);
+	READ_INT_FIELD(yb_num_referenced_relations);
 	READ_UINT64_FIELD(ybPlanId);
 
 	READ_DONE();
@@ -1675,6 +1675,7 @@ ReadCommonPlan(Plan *local_node)
 	READ_STRING_FIELD(ybInheritedHintAlias);
 	READ_BOOL_FIELD(ybIsHinted);
 	READ_BOOL_FIELD(ybHasHintedUid);
+	READ_BOOL_FIELD(ybReadAheadCapable);
 }
 
 /*
@@ -1756,6 +1757,7 @@ _readModifyTable(void)
 	READ_NODE_FIELD(yb_skip_entities);
 	READ_NODE_FIELD(yb_update_affected_entities);
 	READ_BOOL_FIELD(no_row_trigger);
+	READ_BOOL_FIELD(ybInsertOnConflictPushdownPossible);
 
 	READ_DONE();
 }
@@ -1867,6 +1869,7 @@ ReadCommonScan(Scan *local_node)
 
 	/* YB */
 	READ_STRING_FIELD(ybScannedObjectName);
+	READ_NODE_FIELD(ybOptions);
 }
 
 /*
@@ -1949,6 +1952,7 @@ _readIndexScan(void)
 	READ_NODE_FIELD(yb_rel_pushdown.quals);
 	READ_NODE_FIELD(yb_rel_pushdown.colrefs);
 	READ_INT_FIELD(yb_distinct_prefixlen);
+	READ_NODE_FIELD(yb_merge_scan_info);
 	READ_ENUM_FIELD(yb_lock_mechanism, YbLockMechanism);
 
 	READ_DONE();
@@ -1973,6 +1977,7 @@ _readIndexOnlyScan(void)
 	READ_NODE_FIELD(yb_pushdown.quals);
 	READ_NODE_FIELD(yb_pushdown.colrefs);
 	READ_INT_FIELD(yb_distinct_prefixlen);
+	READ_NODE_FIELD(yb_merge_scan_info);
 	READ_INT_FIELD(yb_num_decoded_pk_cols);
 
 	READ_DONE();
@@ -2305,6 +2310,7 @@ _readYbBatchedNestLoop(void)
 	ReadCommonJoin(&local_node->nl.join);
 
 	READ_NODE_FIELD(nl.nestParams);
+	READ_INT_FIELD(first_batch_size);
 	READ_INT_FIELD(num_hashClauseInfos);
 	local_node->hashClauseInfos =
 		palloc0(local_node->num_hashClauseInfos * sizeof(YbBNLHashClauseInfo));
@@ -2324,6 +2330,11 @@ _readYbBatchedNestLoop(void)
 		token = pg_strtok(&length);
 		local_node->hashClauseInfos[i].innerHashAttNo = atoi(token);
 	}
+
+	/* Ignore :innerHashExprs */
+	pg_strtok(&length);
+	for (int i = 0; i < local_node->num_hashClauseInfos; i++)
+		local_node->hashClauseInfos[i].innerHashExpr = nodeRead(NULL, 0);
 
 	/* Ignore :outerParamExprs */
 	pg_strtok(&length);
@@ -2972,20 +2983,21 @@ _readYbMergeScanInfo(void)
 {
 	READ_LOCALS(YbMergeScanInfo);
 
-	READ_NODE_FIELD(saop_cols);
+	READ_NODE_FIELD(stream_cols);
 	READ_NODE_FIELD(sort_cols);
 
 	READ_DONE();
 }
 
-static YbMergeScanSaopColInfo *
-_readYbMergeScanSaopColInfo(void)
+static YbMergeScanStreamColInfo *
+_readYbMergeScanStreamColInfo(void)
 {
-	READ_LOCALS(YbMergeScanSaopColInfo);
+	READ_LOCALS(YbMergeScanStreamColInfo);
 
-	READ_NODE_FIELD(saop);
+	READ_NODE_FIELD(clause);
 	READ_INT_FIELD(indexcol);
 	READ_INT_FIELD(num_elems);
+	READ_BOOL_FIELD(derived);
 
 	READ_DONE();
 }
@@ -3297,8 +3309,8 @@ parseNodeString(void)
 		return_value = _readYbUpdateAffectedEntities();
 	else if (MATCH("YBMERGESCANINFO", 15))
 		return_value = _readYbMergeScanInfo();
-	else if (MATCH("YBMERGESCANSAOPCOLINFO", 22))
-		return_value = _readYbMergeScanSaopColInfo();
+	else if (MATCH("YBMERGESCANSTREAMCOLINFO", 24))
+		return_value = _readYbMergeScanStreamColInfo();
 	else if (MATCH("YBSORTINFO", 10))
 		return_value = _readYbSortInfo();
 	else

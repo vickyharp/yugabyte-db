@@ -31,6 +31,7 @@
 /* YB includes */
 #include "nodes/execnodes.h"
 #include "pg_yb_utils.h"
+#include "utils/relcache.h"
 
 
 typedef struct
@@ -186,6 +187,10 @@ static List *set_windowagg_runcondition_references(PlannerInfo *root,
 												   List *runcondition,
 												   Plan *plan);
 
+/* YB declarations */
+static void yb_fix_merge_scan_stream_conds(PlannerInfo *root,
+										   YbMergeScanInfo *yb_merge_scan_info,
+										   int rtoffset, double num_exec);
 
 /*****************************************************************************
  *
@@ -653,6 +658,8 @@ set_plan_refs(PlannerInfo *root, Plan *plan, int rtoffset)
 				splan->indexorderbyorig =
 					fix_scan_list(root, splan->indexorderbyorig,
 								  rtoffset, NUM_EXEC_QUAL(plan));
+				yb_fix_merge_scan_stream_conds(root, splan->yb_merge_scan_info,
+											   rtoffset, NUM_EXEC_QUAL(plan));
 			}
 			break;
 		case T_IndexOnlyScan:
@@ -698,27 +705,54 @@ set_plan_refs(PlannerInfo *root, Plan *plan, int rtoffset)
 				 */
 				if (splan->yb_idx_pushdown.quals)
 				{
-					indexed_tlist *index_itlist;
+					Relation	index = RelationIdGetRelation(splan->indexid);
+					bool		is_primary = index->rd_index->indisprimary;
 
-					index_itlist = build_tlist_index(splan->indextlist);
-					splan->yb_idx_pushdown.quals = (List *)
-						fix_upper_expr(root,
-									   (Node *) splan->yb_idx_pushdown.quals,
-									   index_itlist,
-									   INDEX_VAR,
-									   rtoffset,
-									   NUM_EXEC_QUAL(plan));
-					splan->yb_idx_pushdown.colrefs = (List *)
-						fix_upper_expr(root,
-									   (Node *) splan->yb_idx_pushdown.colrefs,
-									   index_itlist,
-									   INDEX_VAR,
-									   rtoffset,
-									   NUM_EXEC_TLIST(plan));
-					splan->indextlist =
-						fix_scan_list(root, splan->indextlist, rtoffset,
-									  NUM_EXEC_TLIST(plan));
-					pfree(index_itlist);
+					RelationClose(index);
+
+					if (is_primary)
+					{
+						/*
+						 * For a bitmap index scan on a primary index, we must
+						 * use base-table attnums instead of index-relative
+						 * attnums because the primary index is part
+						 * of the base table and ordering of the columns in the
+						 * base table can be different from ordering of the
+						 * columns in the primary index.
+						 */
+						splan->yb_idx_pushdown.quals = (List *)
+							fix_scan_list(root,
+										  splan->yb_idx_pushdown.quals,
+										  rtoffset,
+										  NUM_EXEC_QUAL(plan));
+						splan->indextlist =
+							fix_scan_list(root, splan->indextlist, rtoffset,
+										  NUM_EXEC_TLIST(plan));
+					}
+					else
+					{
+						indexed_tlist *index_itlist;
+
+						index_itlist = build_tlist_index(splan->indextlist);
+						splan->yb_idx_pushdown.quals = (List *)
+							fix_upper_expr(root,
+										   (Node *) splan->yb_idx_pushdown.quals,
+										   index_itlist,
+										   INDEX_VAR,
+										   rtoffset,
+										   NUM_EXEC_QUAL(plan));
+						splan->yb_idx_pushdown.colrefs = (List *)
+							fix_upper_expr(root,
+										   (Node *) splan->yb_idx_pushdown.colrefs,
+										   index_itlist,
+										   INDEX_VAR,
+										   rtoffset,
+										   NUM_EXEC_TLIST(plan));
+						splan->indextlist =
+							fix_scan_list(root, splan->indextlist, rtoffset,
+										  NUM_EXEC_TLIST(plan));
+						pfree(index_itlist);
+					}
 				}
 			}
 			break;
@@ -1432,6 +1466,8 @@ set_indexonlyscan_references(PlannerInfo *root,
 	/* indextlist must NOT be transformed to reference index columns */
 	plan->indextlist = fix_scan_list(root, plan->indextlist,
 									 rtoffset, NUM_EXEC_TLIST((Plan *) plan));
+	yb_fix_merge_scan_stream_conds(root, plan->yb_merge_scan_info,
+								   rtoffset, NUM_EXEC_QUAL((Plan *) plan));
 
 	pfree(index_itlist);
 
@@ -2312,6 +2348,30 @@ fix_scan_expr_walker(Node *node, fix_scan_expr_context *context)
 								  (void *) context);
 }
 
+/*
+ * yb_contains_varno
+ *		Does the expression reference a Var with the given varno?
+ *
+ * Used on join quals after fix_join_expr, so the varno is INNER_VAR or
+ * OUTER_VAR.
+ */
+static bool
+yb_contains_varno_walker(Node *node, Index *varno)
+{
+	if (node == NULL)
+		return false;
+	if (IsA(node, Var))
+		return ((Var *) node)->varno == *varno;
+	return expression_tree_walker(node, yb_contains_varno_walker,
+								  (void *) varno);
+}
+
+static bool
+yb_contains_varno(Node *node, Index varno)
+{
+	return yb_contains_varno_walker(node, &varno);
+}
+
 static int
 YbBNL_hinfo_cmp_inner_att(const void *arg_1,
 						  const void *arg_2)
@@ -2399,64 +2459,93 @@ set_join_references(PlannerInfo *root, Join *join, int rtoffset)
 			{
 				Expr	   *clause = (Expr *) lfirst(l);
 				Oid			hashOp = current_hinfo->hashOp;
+				bool		valid_hash_info = false;
 
-				if (OidIsValid(hashOp))
+				if (OidIsValid(hashOp) &&
+					IsA(clause, OpExpr))
 				{
-					Assert(IsA(clause, OpExpr));
 					OpExpr	   *opexpr = (OpExpr *) clause;
 
-					Assert(list_length(opexpr->args) == 2);
-					Expr	   *leftArg = linitial(opexpr->args);
-					Expr	   *rightArg = lsecond(opexpr->args);
-
-					if (IsA(leftArg, RelabelType))
-						leftArg = ((RelabelType *) leftArg)->arg;
-
-					if (IsA(rightArg, RelabelType))
-						rightArg = ((RelabelType *) rightArg)->arg;
-
-					Var		   *innerArg;
-					Expr	   *outerArg;
-
-					if (IsA((Expr *) leftArg, Var) &&
-						((Var *) leftArg)->varno == INNER_VAR)
+					if (list_length(opexpr->args) == 2)
 					{
-						innerArg = (Var *) leftArg;
-						outerArg = rightArg;
-					}
-					else
-					{
-						outerArg = leftArg;
-						innerArg = (Var *) rightArg;
-					}
+						Expr	   *leftArg = linitial(opexpr->args);
+						Expr	   *rightArg = lsecond(opexpr->args);
+						bool		leftIsInner;
+						bool		rightIsInner;
 
-					Assert(innerArg->varno = INNER_VAR);
+						if (IsA(leftArg, RelabelType))
+							leftArg = ((RelabelType *) leftArg)->arg;
 
-					current_hinfo->innerHashAttNo =
-						((Var *) innerArg)->varattno;
-					current_hinfo->outerParamExpr = outerArg;
-					current_hinfo->orig_expr = clause;
+						if (IsA(rightArg, RelabelType))
+							rightArg = ((RelabelType *) rightArg)->arg;
+
+						/*
+						 * The inner side is the argument that references the
+						 * inner plan; a batched clause references it on one
+						 * side only.  A plain Var is hashed as a column of the
+						 * inner tuple; any other expression (the key of an
+						 * expression index, for instance) is evaluated on
+						 * each inner tuple.
+						 */
+						leftIsInner = yb_contains_varno((Node *) leftArg,
+														INNER_VAR);
+						rightIsInner = yb_contains_varno((Node *) rightArg,
+														 INNER_VAR);
+
+						if (leftIsInner != rightIsInner)
+						{
+							Expr	   *innerArg = leftIsInner ? leftArg : rightArg;
+
+							if (IsA(innerArg, Var))
+							{
+								current_hinfo->innerHashAttNo =
+									((Var *) innerArg)->varattno;
+								current_hinfo->innerHashExpr = NULL;
+							}
+							else
+							{
+								current_hinfo->innerHashAttNo = 0;
+								current_hinfo->innerHashExpr = innerArg;
+							}
+							current_hinfo->outerParamExpr =
+								leftIsInner ? rightArg : leftArg;
+							current_hinfo->orig_expr = clause;
+							valid_hash_info = true;
+						}
+					}
 				}
+				if (OidIsValid(hashOp) && !valid_hash_info)
+					current_hinfo->hashOp = InvalidOid;
+
 				current_hinfo++;
 			}
 
-			qsort(batchednl->hashClauseInfos, join->joinqual->length,
-				  sizeof(YbBNLHashClauseInfo), YbBNL_hinfo_cmp_inner_att);
-
-			YbBNLHashClauseInfo *valid_bnl_hinfos = batchednl->hashClauseInfos;
-			int			num_invalid = 0;
-
-			while (num_invalid < batchednl->num_hashClauseInfos &&
-				   !OidIsValid(valid_bnl_hinfos->hashOp))
+			if (join->joinqual == NIL)
 			{
-				valid_bnl_hinfos++;
-				num_invalid++;
+				batchednl->hashClauseInfos = NULL;
+				batchednl->num_hashClauseInfos = 0;
 			}
-			if (num_invalid == batchednl->num_hashClauseInfos)
-				valid_bnl_hinfos = NULL;
+			else
+			{
+				YbBNLHashClauseInfo *valid_bnl_hinfos;
+				int			num_invalid = 0;
 
-			batchednl->hashClauseInfos = valid_bnl_hinfos;
-			batchednl->num_hashClauseInfos -= num_invalid;
+				qsort(batchednl->hashClauseInfos, join->joinqual->length,
+					  sizeof(YbBNLHashClauseInfo), YbBNL_hinfo_cmp_inner_att);
+
+				valid_bnl_hinfos = batchednl->hashClauseInfos;
+				while (num_invalid < batchednl->num_hashClauseInfos &&
+					   !OidIsValid(valid_bnl_hinfos->hashOp))
+				{
+					valid_bnl_hinfos++;
+					num_invalid++;
+				}
+				if (num_invalid == batchednl->num_hashClauseInfos)
+					valid_bnl_hinfos = NULL;
+
+				batchednl->hashClauseInfos = valid_bnl_hinfos;
+				batchednl->num_hashClauseInfos -= num_invalid;
+			}
 		}
 
 	}
@@ -3702,4 +3791,42 @@ extract_query_dependencies_walker(Node *node, PlannerInfo *context)
 	fix_expr_common(context, node);
 	return expression_tree_walker(node, extract_query_dependencies_walker,
 								  (void *) context);
+}
+
+/*
+ * yb_fix_merge_scan_stream_conds
+ *		Do set_plan_refs processing on the merge scan stream key conditions of
+ *		an index scan.
+ *
+ * These are the scalar array ops the planner pinned as merge scan stream keys
+ * and the equality index conditions of the single-value stream key columns
+ * (see yb_merge_scan.c).  Their left-hand side holds Vars of the scanned
+ * relation, so they need the same range table offsetting as every other
+ * expression on the node. Otherwise EXPLAIN VERBOSE, which deparses them
+ * as "Merge Cond", resolves a varno still at its subquery-local value
+ * against an unrelated entry of the flat range table.
+ */
+static void
+yb_fix_merge_scan_stream_conds(PlannerInfo *root,
+							   YbMergeScanInfo *yb_merge_scan_info,
+							   int rtoffset, double num_exec)
+{
+	ListCell   *lc;
+
+	if (yb_merge_scan_info == NULL)
+		return;
+
+	foreach(lc, yb_merge_scan_info->stream_cols)
+	{
+		YbMergeScanStreamColInfo *stream_col =
+			lfirst_node(YbMergeScanStreamColInfo, lc);
+
+		/*
+		 * A hash column with neither a SAOP nor an equality index condition is
+		 * NULL here.
+		 */
+		stream_col->clause = (Expr *)
+			fix_scan_expr(root, (Node *) stream_col->clause, rtoffset,
+						  num_exec);
+	}
 }

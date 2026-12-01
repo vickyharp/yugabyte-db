@@ -13,7 +13,9 @@ package com.yugabyte.yw.commissioner.tasks.subtasks;
 import static com.yugabyte.yw.common.metrics.MetricService.buildMetricTemplate;
 
 import com.fasterxml.jackson.annotation.JsonIgnore;
+import com.fasterxml.jackson.annotation.JsonProperty;
 import com.yugabyte.yw.commissioner.BaseTaskDependencies;
+import com.yugabyte.yw.commissioner.Common;
 import com.yugabyte.yw.commissioner.tasks.params.NodeTaskParams;
 import com.yugabyte.yw.commissioner.tasks.payload.NodeAgentRpcPayload;
 import com.yugabyte.yw.common.CallHomeManager.CollectionLevel;
@@ -21,6 +23,7 @@ import com.yugabyte.yw.common.NodeAgentClient;
 import com.yugabyte.yw.common.NodeManager;
 import com.yugabyte.yw.common.NodeManager.CertRotateAction;
 import com.yugabyte.yw.common.ShellResponse;
+import com.yugabyte.yw.common.export.TelemetryConfig;
 import com.yugabyte.yw.forms.CertsRotateParams.CertRotationType;
 import com.yugabyte.yw.forms.UpgradeTaskParams;
 import com.yugabyte.yw.forms.UpgradeTaskParams.UpgradeTaskType;
@@ -28,6 +31,7 @@ import com.yugabyte.yw.forms.VMImageUpgradeParams.VmUpgradeTaskType;
 import com.yugabyte.yw.models.NodeAgent;
 import com.yugabyte.yw.models.Universe;
 import com.yugabyte.yw.models.Universe.UniverseUpdater;
+import com.yugabyte.yw.models.helpers.ManagedLoadBalancerState;
 import com.yugabyte.yw.models.helpers.NodeDetails;
 import com.yugabyte.yw.models.helpers.NodeDetails.MasterState;
 import com.yugabyte.yw.models.helpers.NodeDetails.NodeState;
@@ -37,6 +41,7 @@ import com.yugabyte.yw.models.helpers.UpgradeDetails.YsqlMajorVersionUpgradeStat
 import com.yugabyte.yw.models.helpers.exporters.audit.AuditLogConfig;
 import com.yugabyte.yw.models.helpers.exporters.metrics.MetricsExportConfig;
 import com.yugabyte.yw.models.helpers.exporters.query.QueryLogConfig;
+import com.yugabyte.yw.models.helpers.exporters.server.MasterLogConfig;
 import java.util.HashMap;
 import java.util.HashSet;
 import java.util.Map;
@@ -60,6 +65,10 @@ public class AnsibleConfigureServers extends NodeTaskBase {
 
   public static class Params extends NodeTaskParams {
     public UpgradeTaskType type = UpgradeTaskType.Everything;
+    // Lower-cased load balancer names in the client cert that NodeManager signed in this run.
+    @JsonIgnore @Nullable public Set<String> signedLoadBalancerCertNames;
+    // The load balancer cert reissue records the names once the tserver has restarted.
+    public boolean skipLoadBalancerCertRecord;
     public String ybSoftwareVersion = null;
 
     // Optional params.
@@ -104,9 +113,52 @@ public class AnsibleConfigureServers extends NodeTaskBase {
     // it is overridden e.g in CreateUniverse.
     public boolean masterJoinExistingCluster = true;
 
-    public AuditLogConfig auditLogConfig = null;
-    public QueryLogConfig queryLogConfig = null;
-    public MetricsExportConfig metricsExportConfig = null;
+    // Single carrier for all telemetry export sections (audit/query/metrics/master).
+    public TelemetryConfig telemetryConfig = null;
+
+    @JsonIgnore
+    public AuditLogConfig getAuditLogConfig() {
+      return telemetryConfig != null ? telemetryConfig.getAuditLogConfig() : null;
+    }
+
+    @JsonIgnore
+    public QueryLogConfig getQueryLogConfig() {
+      return telemetryConfig != null ? telemetryConfig.getQueryLogConfig() : null;
+    }
+
+    @JsonIgnore
+    public MetricsExportConfig getMetricsExportConfig() {
+      return telemetryConfig != null ? telemetryConfig.getMetricsExportConfig() : null;
+    }
+
+    @JsonIgnore
+    public MasterLogConfig getMasterLogConfig() {
+      return telemetryConfig != null ? telemetryConfig.getMasterLogConfig() : null;
+    }
+
+    // Backward-compat: fold pre-migration top-level fields into telemetryConfig on deserialize.
+    private TelemetryConfig ensureTelemetryConfig() {
+      if (telemetryConfig == null) {
+        telemetryConfig = new TelemetryConfig();
+      }
+      return telemetryConfig;
+    }
+
+    @JsonProperty("auditLogConfig")
+    public void setLegacyAuditLogConfig(AuditLogConfig auditLogConfig) {
+      ensureTelemetryConfig().setAuditLogConfig(auditLogConfig);
+    }
+
+    @JsonProperty("queryLogConfig")
+    public void setLegacyQueryLogConfig(QueryLogConfig queryLogConfig) {
+      ensureTelemetryConfig().setQueryLogConfig(queryLogConfig);
+    }
+
+    @JsonProperty("metricsExportConfig")
+    public void setLegacyMetricsExportConfig(MetricsExportConfig metricsExportConfig) {
+      ensureTelemetryConfig().setMetricsExportConfig(metricsExportConfig);
+    }
+
     public Map<String, String> ybcGflags = new HashMap<>();
     public boolean overrideNodePorts = false;
     // Amount of memory to limit the postgres process to via the ysql cgroup (in megabytes)
@@ -163,9 +215,12 @@ public class AnsibleConfigureServers extends NodeTaskBase {
         resetMasterState,
         universe.getUniverseUUID(),
         taskParams().resetMasterState);
-    boolean isNodeAgentSupported =
-        NodeAgentClient.isCloudTypeSupported(
-            universe.getUniverseDetails().getPrimaryCluster().userIntent.providerType);
+    Common.CloudType providerType =
+        universe
+            .getUniverseDetails()
+            .getClusterByUuid(nodeDetails.placementUuid)
+            .getProviderCloudType(nodeDetails);
+    boolean isNodeAgentSupported = NodeAgentClient.isCloudTypeSupported(providerType);
     taskParams().resetMasterState = resetMasterState;
     taskParams().skipDownloadSoftware = isNodeAgentSupported;
     if (isNodeAgentSupported
@@ -182,6 +237,19 @@ public class AnsibleConfigureServers extends NodeTaskBase {
         getNodeManager()
             .nodeCommand(NodeManager.NodeCommandType.Configure, taskParams())
             .processErrors();
+    Set<String> certNames = taskParams().signedLoadBalancerCertNames;
+    ManagedLoadBalancerState lbState = universe.getUniverseDetails().getManagedLoadBalancerState();
+    if (certNames != null
+        && !taskParams().skipLoadBalancerCertRecord
+        && lbState != null
+        && !certNames.equals(lbState.getCertNames().get(taskParams().nodeName))) {
+      // The process loads the cert when this task (re)starts it. Dropped without a load balancer.
+      saveUniverseDetails(
+          u ->
+              u.getUniverseDetails()
+                  .updateManagedLoadBalancerState(
+                      state -> state.getCertNames().put(taskParams().nodeName, certNames)));
+    }
     String taskSubType = taskParams().getProperty("taskSubType");
     if (isNodeAgentSupported
         && (taskParams().type == UpgradeTaskType.Everything
@@ -193,6 +261,16 @@ public class AnsibleConfigureServers extends NodeTaskBase {
           nodeAgentRpcPayload.setUpConfigureServerBits(
               universe, nodeDetails, taskParams(), nodeAgent, taskParams().configureCgroupOverride),
           NodeAgentRpcPayload.DEFAULT_CONFIGURE_USER);
+      if (taskParams().type == UpgradeTaskType.Everything
+          && !taskParams().updateMasterAddrsOnly
+          && universe.isNodeExporterHttps()) {
+        // Provisioning leaves node_exporter on plain HTTP; point its web.yml at the node certs the
+        // configure command above placed, so the node serves the universe's scheme.
+        nodeAgentClient.runConfigureNodeExporter(
+            nodeAgent,
+            nodeAgentRpcPayload.setUpConfigureNodeExporterBits(universe, nodeDetails, true),
+            NodeAgentRpcPayload.DEFAULT_CONFIGURE_USER);
+      }
       if (taskParams().type == UpgradeTaskType.Software) {
         if (taskSubType == null) {
           throw new RuntimeException("Invalid taskSubType property: " + taskSubType);

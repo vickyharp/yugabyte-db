@@ -11,11 +11,17 @@
 // under the License.
 //
 
-#include "yb/util/backoff_waiter.h"
+#include "yb/fs/fs_manager.h"
 
+#include "yb/util/backoff_waiter.h"
+#include "yb/util/storage_tier.h"
+#include "yb/util/tsan_util.h"
+
+#include "yb/client/client.h"
 #include "yb/client/schema.h"
 #include "yb/client/table.h"
 #include "yb/client/table_creator.h"
+#include "yb/client/yb_table_name.h"
 
 #include "yb/dockv/partition.h"
 
@@ -25,6 +31,7 @@
 
 #include "yb/master/catalog_entity_info.h"
 #include "yb/master/catalog_manager_if.h"
+#include "yb/master/master_defaults.h"
 #include "yb/master/master_heartbeat.pb.h"
 #include "yb/master/mini_master.h"
 
@@ -34,10 +41,12 @@
 #include "yb/tserver/tablet_server.h"
 #include "yb/tserver/ts_tablet_manager.h"
 #include "yb/tserver/tserver_metrics_heartbeat_data_provider.h"
+#include "yb/tserver/ysql_advisory_lock_table.h"
 
 DECLARE_int32(scheduled_full_compaction_frequency_hours);
 DECLARE_int32(rocksdb_level0_file_num_compaction_trigger);
 DECLARE_bool(TEST_pause_before_full_compaction);
+DECLARE_bool(enable_tiered_storage);
 
 namespace yb {
 namespace tserver {
@@ -46,6 +55,7 @@ class TServerMetricsHeartbeatDataProviderITest : public MiniClusterTestWithClien
  public:
   void SetUp() override {
     YBMiniClusterTestBase::SetUp();
+    ANNOTATE_UNPROTECTED_WRITE(FLAGS_enable_tiered_storage) = EnableTieredStorage();
     cluster_.reset(new MiniCluster(MiniClusterOptions()));
     ASSERT_OK(cluster_->Start());
     ASSERT_OK(CreateClient());
@@ -55,6 +65,8 @@ class TServerMetricsHeartbeatDataProviderITest : public MiniClusterTestWithClien
     ANNOTATE_UNPROTECTED_WRITE(FLAGS_TEST_pause_before_full_compaction) = false;
     MiniClusterTestWithClient::DoTearDown();
   }
+
+  virtual bool EnableTieredStorage() const { return true; }
 
   Result<bool> AddDataSatisfies(
       std::function<Result<bool>(const master::TSHeartbeatRequestPB&)> metrics_check) {
@@ -73,6 +85,58 @@ class TServerMetricsHeartbeatDataProviderITest : public MiniClusterTestWithClien
     return true;
   }
 };
+
+// Verify that the heartbeat carries a storage_tier label on every data root. A default
+// mini-cluster has no labeled --fs_data_dirs and uses the same roots for WAL and data, so every
+// path_metric entry is a data root on "ssd" (kDefaultStorageTier). A WAL-only root carries no
+// tier: see TsTabletManagerWalOnlyRootTest.HeartbeatPathMetricsSkipWalOnlyRoot.
+TEST_F(TServerMetricsHeartbeatDataProviderITest, PathMetricsCarryStorageTier) {
+  ASSERT_TRUE(ASSERT_RESULT(AddDataSatisfies(
+      [](const master::TSHeartbeatRequestPB& req) -> Result<bool> {
+        if (!req.has_metrics()) {
+          return false;
+        }
+        const auto& metrics = req.metrics();
+        // At least one path metric must be present.
+        if (metrics.path_metrics_size() == 0) {
+          return false;
+        }
+        for (const auto& pm : metrics.path_metrics()) {
+          // Every root of this cluster is a data root, so each must carry a storage_tier.
+          if (!pm.has_storage_tier()) {
+            return false;
+          }
+          // Default cluster: no labels set, so all tiers should equal the default.
+          if (pm.storage_tier() != kDefaultStorageTier) {
+            return false;
+          }
+        }
+        return true;
+      })));
+}
+
+class TServerMetricsHeartbeatTieredStorageDisabledITest
+    : public TServerMetricsHeartbeatDataProviderITest {
+ public:
+  bool EnableTieredStorage() const override { return false; }
+};
+
+// With tiered storage disabled (the default), path metrics carry no storage_tier at all, so the
+// master-side API looks exactly as it did before the feature.
+TEST_F(TServerMetricsHeartbeatTieredStorageDisabledITest, PathMetricsOmitStorageTier) {
+  ASSERT_TRUE(ASSERT_RESULT(AddDataSatisfies(
+      [](const master::TSHeartbeatRequestPB& req) -> Result<bool> {
+        if (!req.has_metrics() || req.metrics().path_metrics_size() == 0) {
+          return false;
+        }
+        for (const auto& pm : req.metrics().path_metrics()) {
+          if (pm.has_storage_tier()) {
+            return false;
+          }
+        }
+        return true;
+      })));
+}
 
 class TServerFullCompactionStatusMetricsHeartbeatDataProviderITest
     : public TServerMetricsHeartbeatDataProviderITest {
@@ -96,7 +160,47 @@ class TServerFullCompactionStatusMetricsHeartbeatDataProviderITest
     ASSERT_OK(client_->OpenTable(kTableName, &table));
     test_table_id_ = table->id();
 
+    // Wait for the master's background creation of the pg_advisory_locks system table to finish
+    // before pausing heartbeats. Otherwise the table will be stuck in "is being created" state
+    // because tablet assignment requires live tserver heartbeats.
+    ASSERT_OK(client_->WaitForCreateTableToFinish(
+        client::YBTableName(
+            YQL_DATABASE_CQL, master::kSystemNamespaceName,
+            std::string(kPgAdvisoryLocksTableName)),
+        CoarseMonoClock::Now() + 60s * kTimeMultiplier));
+
+    // Also wait until the master has no pending tablet assignments for any table, so that pausing
+    // heartbeats here won't strand any other lazy system table in a half-created state.
+    ASSERT_OK(WaitForNoPendingTabletAssignments(60s * kTimeMultiplier));
+
     PauseAllTserverHeartbeats(true);
+  }
+
+  Status WaitForNoPendingTabletAssignments(MonoDelta timeout) {
+    return WaitFor(
+        [this]() -> Result<bool> {
+          auto* leader_master = VERIFY_RESULT(cluster_->GetLeaderMiniMaster());
+          auto& catalog_manager = leader_master->catalog_manager();
+          for (const auto& table : catalog_manager.GetTables(master::GetTablesMode::kAll)) {
+            auto tablets = VERIFY_RESULT(table->GetTablets());
+            for (const auto& tablet : tablets) {
+              auto lock = tablet->LockForRead();
+              if (!lock->is_running() && !lock->is_deleted()) {
+                return false;
+              }
+            }
+          }
+          return true;
+        },
+        timeout, "Waiting for master to have no pending tablet assignments");
+  }
+
+  void DoBeforeTearDown() override {
+    // Unpause heartbeats to avoid anything to be stuck because of paused heartbeats.
+    if (cluster_) {
+      PauseAllTserverHeartbeats(false);
+    }
+    TServerMetricsHeartbeatDataProviderITest::DoBeforeTearDown();
   }
 
  protected:

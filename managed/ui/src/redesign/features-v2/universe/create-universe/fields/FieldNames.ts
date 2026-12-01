@@ -1,8 +1,13 @@
-export const PROVIDER_CONFIGURATION = 'providerConfiguration';
+export const PROVIDER_CONFIGURATIONS = 'providerConfigurations';
 export const UNIVERSE_NAME = 'universeName';
 export const CLOUD = 'cloud';
+export const SPAN_ACROSS_PROVIDERS = 'spanAcrossProviders';
 export const DATABASE_VERSION = 'databaseVersion';
 export const REGIONS_FIELD = 'regions';
+/** Multi form field: provider uuid → regions. Persisted to placementsByProvider. */
+export const REGIONS_BY_PROVIDER = 'regionsByProvider';
+/** Multi form field: provider uuid → region code → zones. Persisted to nodesByProvider. */
+export const AVAILABILITY_ZONES_BY_PROVIDER = 'availabilityZonesByProvider';
 export const RESILIENCE_TYPE = 'resilienceType';
 export const RESILIENCE_FORM_MODE = 'resilienceFormMode';
 export const RESILIENCE_FACTOR = 'resilienceFactor';
@@ -55,6 +60,7 @@ export const YSQL_FIELD = 'ysql.enable';
 export const YSQL_AUTH_FIELD = 'ysql.enable_auth';
 export const YSQL_PASSWORD_FIELD = 'ysql.password';
 export const YSQL_CONFIRM_PWD = 'ysql.confirm_pwd';
+export const GFLAGS_FIELD = 'gFlags';
 
 export const YCQL_FIELD = 'ycql.enable';
 export const YCQL_AUTH_FIELD = 'ycql.enable_auth';
@@ -63,3 +69,11 @@ export const YCQL_CONFIRM_PWD = 'ycql.confirm_pwd';
 
 export const CONNECTION_POOLING_FIELD = 'enableConnectionPooling';
 export const PG_COMPATIBILITY_FIELD = 'enablePGCompatibitilty';
+
+export const UNIVERSE_OVERRIDES_FIELD = 'universeOverrides';
+export const AZ_OVERRIDES_FIELD = 'azOverrides';
+export const K8S_AZ_OVERRIDES_FIELD = 'k8sAzOverrides';
+
+export const USER_TAGS_FIELD = 'instanceTags';
+export const AWS_ARN_STRING_FIELD = 'awsArnString';
+export const ACCESS_KEY_CODE_BY_PROVIDER = 'accessKeyCodeByProvider';

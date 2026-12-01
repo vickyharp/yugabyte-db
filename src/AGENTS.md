@@ -1,47 +1,44 @@
 ## Making changes and pushing to upstream
 Never operate on master branch directly. Always create a new local branch and work on that.
 Pushing the branch to yugabyte/yugabyte-db repository is not allowed. If you are on a personal fork, you can push to that.
-arc and phorge are used to review, run lab tests, and merge changes. This should ONLY be done by the human.
+Changes are reviewed, tested, and merged as GitHub PRs: publish with the `create-pr` skill and backport with `/backport-commit`. Merging is done by the human.
+Phorge (`arc diff` / `arc land`) is being retired: it stops accepting new diffs on 2026-11-23 and stops landing them on 2026-12-21. Use it only when the user explicitly asks for a Phorge diff. `arc land` is always done by the human.
 
 Avoid using non-ASCII characters in files and commit messages.
 There may be some exceptions where appropriate such as `collate.icu.utf8.sql` and `jsonpath_encoding.out`.
 
 ## Confidentiality — never leak customer data, YugabyteDB secrets, or PII
 
-The `yugabyte/yugabyte-db` repo is public. Every GitHub issue, PR, comment, commit message, code comment, **test file, test fixture, golden output**, and file name landed on it is read by anyone on the internet, and indexed by search engines. **Phorge is also treated as public** — diff titles, summaries, test plans, inline comments, and the code/tests attached to a diff must follow the same rules as the public repo (the title, summary, test plan, and test code land on the public repo verbatim when upstreamed anyway). **Treat anything you (the agent) write that lands in a public destination — the public repo, public GitHub issues/PRs/comments, Phorge diffs, public mailing lists, public Slack channels, public gists — as permanent and unretractable.** Confidential material must never appear in those destinations. This rule is non-negotiable and overrides convenience — if following it means writing a slower synthetic reproducer instead of pasting the customer's repro, write the synthetic reproducer.
+The `yugabyte/yugabyte-db` repo is public, and **Phorge is treated as public too** (diff titles, summaries, test plans, and attached code land on the public repo verbatim when upstreamed). Anything you write to a public destination — repo, issues, PRs, comments, commit messages, Phorge diffs, mailing lists, public Slack, gists — is permanent and unretractable. This rule overrides convenience: if it means writing a slower synthetic reproducer instead of pasting the customer's repro, write the synthetic reproducer.
 
-**Internal destinations are different.** Direct chat with the user, internal JIRA tickets, internal Slack threads, and internal support cases are appropriate places to discuss customer specifics with the user — quote the customer name, paste the real schema, attach the real log if needed. The rule below is about what crosses into a public artifact, not about what you tell the human you're working with.
+Internal destinations are different: direct chat with the user, internal JIRA, internal Slack, and support cases are fine places to discuss customer specifics. The rules below are about what crosses into a public artifact.
 
-**Never write any of the following into a GitHub issue title/body/comment, PR title/description/comment, Phorge diff title/summary/test plan/comment, commit subject or body, code or test comment, test code, test fixture, test data file, golden output file, log example, fixture YAML, mock response, or file name:**
+**Never write any of the following into any public artifact — including test code, test fixtures, test data, golden outputs, code comments, branch names, and file names, not just prose:**
 
-- **Customer-identifying information** — company names, account IDs, universe/cluster UUIDs or names, environment names, region/zone names tied to a customer deployment, or any string that ties a behavior back to a specific customer. Substitute with `customer-1`, `acme-corp`, a generic description, or omit. This includes filenames: do **not** name a test `test_repro_acme_orders.cc`.
-- **PII** — real emails, names, phone numbers, postal addresses, real IP addresses (public **or** private — a customer's `10.x` address is still theirs). In tests, use only the documentation ranges: IPv4 `192.0.2.0/24` / `198.51.100.0/24` / `203.0.113.0/24` (RFC 5737), IPv6 `2001:db8::/32` (RFC 3849), hostnames `example.com` / `example.org` / `example.net` (RFC 2606), names `Alice`/`Bob`/`Carol`, phone numbers `555-0100`–`555-0199`.
-- **Unanonymized customer schemas, queries, plans, or data** — table names, column names, query text, query plans (including `EXPLAIN` output), sample rows, JSON payloads, or any byte taken from a real customer. Reconstruct a minimal reproducer with synthetic identifiers (`t1`, `users`, `id`, `value`) that demonstrates the same defect. Renaming a single column is **not** anonymization if the rest of the schema is intact and recognizable.
-- **Secrets and credentials** — API keys, tokens, passwords, TLS certificates, private keys, license keys, kubeconfigs, production S3 bucket names, internal-only Slack/JIRA/Linear URLs, internal hostnames, vault paths. This includes test fixtures: don't bake a real-looking access key into a mock — use obvious placeholders like `AKIAIOSFODNN7EXAMPLE` (AWS docs example) or `dummy_token`.
+- **Customer-identifying information** — company names, account IDs, universe/cluster UUIDs or names, environment names, region/zone names tied to a customer deployment, or any string that ties a behavior back to a specific customer. Substitute with `customer-1`, `acme-corp`, a generic description, or omit.
+- **PII** — real emails, names, phone numbers, postal addresses, real IP addresses (public **or** private — a customer's `10.x` address is still theirs). Use only documented public ranges: IPv4 `192.0.2.0/24` / `198.51.100.0/24` / `203.0.113.0/24` (RFC 5737), IPv6 `2001:db8::/32` (RFC 3849), hostnames `example.com`/`.org`/`.net` (RFC 2606), names `Alice`/`Bob`/`Carol`, phones `555-0100`–`555-0199`.
+- **Unanonymized customer schemas, queries, plans, or data** — table names, column names, query text, `EXPLAIN` output, sample rows, JSON payloads, or any byte taken from a real customer. Reconstruct a minimal reproducer with synthetic identifiers (`t1`, `users`, `id`, `value`). Renaming a single column is **not** anonymization if the rest of the schema is recognizable.
+- **Secrets and credentials** — API keys, tokens, passwords, TLS certificates, private keys, license keys, kubeconfigs, production S3 bucket names, internal-only Slack/JIRA/Linear URLs, internal hostnames, vault paths. In fixtures use obvious placeholders like `AKIAIOSFODNN7EXAMPLE` (AWS docs example) or `dummy_token`.
 - **YugabyteDB-internal information not yet public** — unreleased roadmap details, internal SLAs, embargoed security findings, internal infra hostnames.
 
-### Tests are not exempt
+Common leak paths that slip past a scrub of the prose:
 
-It is a common mistake to think "the test file isn't the PR description, so the customer's data is fine here." It is not fine. The test file is checked into the public repo, indexed, and stays there forever. **Every example value in a test must either be obviously synthetic or pulled from a documented public range (RFC 5737/3849/2606, AWS `EXAMPLE` keys, etc.).** Specifically:
+- **Tests are not exempt.** A test file is checked into the public repo, indexed, and stays there forever. Every example value must be obviously synthetic or from a documented public range. If the customer hit the bug on `orders_2024_q3` with column `pii_email_addr`, the test uses `t` with column `email`. `// repro for ACME's outage on 2026-04-12` leaks the customer — write `// repro for replication-lag regression (see PLAT-20518)`.
+- **File and test names.** `test_acme_replication_lag.cc` leaks the customer in `git log` even if every byte of the body is sanitized.
+- **Golden outputs, log fixtures, stack traces.** Output captured from a customer system almost certainly contains an identifying hostname, IP, UUID, path, or schema name. Regenerate by running the synthetic reproducer locally; don't paste the customer's capture.
+- **Branch names.** A branch name isn't stored in any commit, so it slips past every diff scrub — then becomes the PR's public head ref (PR page, URL, refs) the moment it's pushed. Name the branch after the change, not the customer: `fix-replication-lag` or `gh-31609`, never `fix-acme-replication-lag`. Rename with `git branch -m <new-name>` before pushing.
 
-- **Schema in tests** — rename every table and column. If the customer hit the bug on `orders_2024_q3` with column `pii_email_addr`, the test should use `t` with column `email` (or `c1` if the name is incidental to the bug).
-- **Data in tests** — replace real emails with `user@example.com`, real names with `Alice`/`Bob`, real IPs with `192.0.2.1`, real phone numbers with `555-0100`–`555-0199` (the documentation range), real UUIDs with `10000000-2000-3000-4000-000000000005`.
-- **File and test names** — don't embed a customer identifier in the filename, test name, or test fixture path. `test_acme_replication_lag.cc` leaks the customer's name in `git log` even if every byte of the body is sanitized.
-- **Code comments** — `// repro for ACME's outage on 2026-04-12` leaks the customer. Write `// repro for replication-lag regression (see PLAT-20518)` instead.
-- **Golden output and log fixtures** — output captured from a customer system almost certainly contains a hostname, IP, UUID, or schema name that identifies them. Regenerate the golden file by running the synthetic reproducer locally; don't paste the customer's log.
-- **Stack traces and crash dumps** — paths like `/home/yugabyte/acme-prod-1/...` or hostnames in frames leak the source. Re-run locally and capture a clean trace.
+When the source material is a customer report:
 
-### When the source material is a customer report
-
-1. Read the original report from the internal source (JIRA, support ticket, Slack thread) — never paste or link it from a public artifact (issue, PR, diff, commit, code comment).
-2. Reproduce the defect locally with synthetic inputs (synthetic schema, synthetic data, synthetic cluster names).
+1. Read the original report from the internal source (JIRA, support ticket, Slack thread) — never paste or link it from a public artifact.
+2. Reproduce the defect locally with synthetic inputs (synthetic schema, data, cluster names).
 3. Land only the synthetic reproducer in the test, the PR description, and the commit message.
 4. Reference the issue by internal ticket ID only (e.g., `PLAT-20518`); don't quote customer-facing text from the ticket.
 5. If the bug is impossible to reproduce without customer-specific state, **stop and ask the user** — don't paste the state into a public artifact as a workaround.
 
 ### Scrub checklist before any public publish
 
-Before running `create-pr.sh`, `arc diff --create`, `gh pr comment`, `gh issue create`, or any push of a branch that has an open PR, scan the new content (diffs, message files, comments) for:
+Before running `create-pr.sh`, `arc diff`, `gh pr comment`, `gh issue create`, or any push of a branch that has an open PR, scan the new content (diffs, message files, comments) for:
 
 - [ ] No customer company names, account IDs, universe/cluster names or UUIDs, support case numbers, environment names, region/zone names.
 - [ ] No real email addresses, names, phone numbers, postal addresses, or IPs (public or private).
@@ -50,47 +47,66 @@ Before running `create-pr.sh`, `arc diff --create`, `gh pr comment`, `gh issue c
 - [ ] No internal-only hostnames, URLs, Grafana/Slack/Linear links, or vault paths.
 - [ ] No unreleased internal information (roadmap, SLAs, embargoed security findings, internal infra hostnames).
 - [ ] Test filenames, test function names, and golden-output files reviewed too — not just the prose.
+- [ ] Branch name describes the change, not a customer — it becomes the public PR head ref when the branch is pushed.
 
 **If you're unsure whether a string is sensitive, don't write it down — ask the user.** A leaked customer name in a public PR can't be unsent; a clarifying question costs nothing.
+
+### Security and customer-sensitive changes
+
+Every fix here is public the moment it is pushed, usually before the release branches have it and always before patched builds ship. What the PR, the commits and the review say decides how much that window gives away. Pick a tier, and keep the rest in the JIRA ticket.
+
+| Tier | Applies to | Public PR, commits, branch | JIRA only |
+|---|---|---|---|
+| `public-cve` | A published CVE in a dependency we bundle or link (Postgres, JRE, Go modules, base images) | Component, old and new version, CVE IDs | Scan reports, affected images and releases, what stays unfixed and why |
+| `embargoed` | A defect in our own code, or a finding that is not public yet | What the code does ("validate the length before the copy"); no CVE ID, no impact, nothing that marks it as a security fix | Everything, including the wording to publish later |
+| `customer` | A change that exists because of one customer | What the code does; no customer | The customer and the case |
+
+For every tier:
+
+- **The JIRA key in the title is the link.** A security fix is tracked in a JIRA ticket of type Vulnerability, never a GitHub issue. The ticket holds the CVE IDs, the affected and target releases and the analysis, and JIRA links the PRs to it by key, so the internal answer to "what fixed this, and where" does not depend on anything written on GitHub.
+- **Never say in a public artifact what is still exposed**: which releases, branches, images or components lack the fix, or how the defect could be used against YugabyteDB. This holds for PR descriptions, review comments, replies and closing comments.
+- **The merged commit message stays as plain as the PR.** Fuller wording goes into the release notes and the disclosure page after fixed builds ship.
+- **Open release-branch PRs together with the master PR** so they can merge the same day. A fix that sits on master alone shows what the released branches lack.
+- **Review discussion that needs the sensitive context goes in the ticket**, with a pointer from the PR.
+
+`create-pr.sh -s <tier>` checks the title, body, commit messages and branch name against the tier before it pushes. The `/sensitive-change` skill walks through the whole flow.
 
 ## Git workflow on branches with an open PR
 
 This repo **squash-merges** every PR, so the per-commit history of a branch is purely a review aid — reviewers read each commit independently to follow the change. Optimize for that:
 
 - **Always add a new commit** for follow-up work (lint fixes, review feedback, additional changes). Do **not** `git commit --amend` an existing commit on a branch that has been pushed.
-- **Batch related changes into one commit; don't split per-file, per-comment, or per-round.** A new commit should mark a distinct logical unit of work, not a step in a single response to review. If a review pass surfaces five suggestions and you're applying four of them, that's one commit (`Address review feedback: <one-line summary>`) — not four. If a lint warning slipped into the prior commit, fold the fix into the *next* logical commit you'd push anyway rather than emitting a standalone `Fix lint` commit. The squash-merge collapses everything at merge time, but the PR-level history is what reviewers read; many tiny commits make that harder, not easier.
-- **Don't collapse commits locally yourself** (no `git rebase -i ... squash`, no hand-merging two commits into one). Each follow-up should stay as its own commit so reviewers can read it independently; the squash happens automatically at merge time on GitHub.
-- The first commit on a branch can carry the PR's overall message style; subsequent commits should have short, scoped subject lines (`Fix lint warnings`, `Address review: rename foo to bar`) so reviewers can tell what each commit is for.
-- **`## Upgrade/Rollback safety` section in PR descriptions.** Required for any change that affects upgrade-rollback compatibility — wire-format (`.proto`) changes, gflag default flips that alter observable behavior, catalog schema bumps, on-disk-format changes, RPC-versioning tweaks, migration scripts. The section must spell out forward/backward behavior on a mixed-version cluster and what rollback looks like. `create-pr.sh` enforces this mechanically for `.proto` file changes (`exit 1` if missing). For non-proto upgrade-relevant changes the rule is soft — include the section anyway; reviewers should ask for it.
-- **PR titles must match `[<issue>] <Component>: <Title>`.** `<issue>` is `#NNNN` for GitHub issues or `PROJECT-NNN` for JIRA. `<Component>` is one of `DocDB`, `YSQL`, `YCQL`, `YBA`, `CDC`, `xCluster`, `yugabyted`, `Docs`, `ClaudeCode`, `Build` (or another component agreed with the team). `create-pr.sh` enforces this format mechanically — invalid titles abort with `exit 1` before any push or PR creation. Backport titles produced by `backport-commit.sh` keep the same shape with a `[BACKPORT <release-branch>]` prefix.
-- **Always push via `.agents/scripts/git-push.sh`** — never via raw `git push`. The helper integrates any commits already on the fork branch, rebases onto the latest upstream `<base>`, runs lint, and force-pushes (`--force-with-lease`) since the rebase rewrote SHAs. Direct `git push` is **deny-listed** in `.claude/settings.json` so the only path to publishing a commit is through this helper. (The deny only applies to `Bash` invocations the agent makes; `git-push.sh`'s internal `git push` runs as a subprocess and is unaffected.) Force-pushing is the expected behavior of every push; don't try to avoid it. Reviewers' line comments may flip to "outdated" after a rebase that touches their lines — that's the accepted tradeoff for keeping the branch current with master.
-- **Keep the PR summary in sync — automatically.** After pushing follow-up commits to an existing PR, evaluate the new commits against the existing body. If they **change scope, change approach, or invalidate the test plan**, update the body directly via the `gh api -X PATCH` template that `git-push.sh` prints. **Do not ask the user for permission first** — the rules in this list determine when an update is needed; if they apply, just apply them. Leave the summary alone for lint fixes, typo fixes, comment-only edits, and pure-refactor commits that don't shift what the PR claims to do (these are common enough that asking each time is annoying). **Edit the cached body file with the Edit tool, not `python3`/`sed`/`awk` shell-outs.** Workflow: `gh pr view <num> -R <repo> --json body -q .body > /tmp/claude/pr-body-<num>.md` (allowed via `gh pr view`), then use the Edit tool on that path (allowed via `Edit(/tmp/claude/**)`), then `jq -Rs '{body: .}' < ... | gh api -X PATCH /repos/<repo>/pulls/<num> --input -` (both allowed). `python3 -c '...'` is *not* allowlisted (intentionally — too broad) and will prompt every time.
-- **Keep the PR title in sync — sparingly.** `git-push.sh` also surfaces the current title alongside the new commits. Update the title **only when the new commits would make the existing title misleading** — e.g., the component changed (`DocDB` → `YBA`), the work expanded substantially beyond what the title claims, or the issue reference is wrong. **Do not retitle for refinements within the existing scope, added tests, or rewordings for taste** — title churn invalidates GitHub notifications, breaks bookmarks, and creates review-tool noise. Title format must still match `[<issue>] <Component>: <Title>`. Update via `gh api -X PATCH /repos/<repo>/pulls/<num> -f title='<new title>'` (allowed via the same scoped pulls PATCH rule the body update uses). Don't ask the user first; the "misleading vs. refinement" call is yours.
+- **Batch related changes into one commit; don't split per-file, per-comment, or per-round.** Applying four review suggestions is one commit (`Address review feedback: <one-line summary>`), not four. Fold a stray lint fix into the next logical commit rather than emitting a standalone `Fix lint` commit.
+- **Don't collapse commits locally yourself** (no `git rebase -i ... squash`, no hand-merging commits). The squash happens automatically at merge time on GitHub.
+- The first commit on a branch can carry the PR's overall message style; subsequent commits should have short, scoped subject lines (`Fix lint warnings`, `Address review: rename foo to bar`).
+- **`## Upgrade/Rollback safety` section in PR descriptions.** Required for any change that affects upgrade-rollback compatibility — wire-format (`.proto`) changes, gflag default flips that alter observable behavior, catalog schema bumps, on-disk-format changes, RPC-versioning tweaks, migration scripts. Spell out forward/backward behavior on a mixed-version cluster and what rollback looks like. `create-pr.sh` enforces this mechanically for `.proto` changes; for other upgrade-relevant changes the rule is soft — include the section anyway.
+- **PR titles must match `[<issue>,...] <Component>: <Title>`.** `<issue>` is `#NNNN` for GitHub issues or `PROJECT-NNN` for JIRA.  A change that fixes several issues lists them all, comma-separated with no spaces and all GitHub or all JIRA (`[#123,#456]`, `[PLAT-1,DB-2]`).  `<Component>` is one of `DocDB`, `YSQL`, `YCQL`, `YBA`, `CDC`, `xCluster`, `yugabyted`, `Docs`, `Agents`, `Build` (or another component agreed with the team). `create-pr.sh` enforces this mechanically. Backport titles keep the same shape with a `[BACKPORT <release-branch>]` prefix.
+- **Always push via `.agents/scripts/git-push.sh`** — never via raw `git push` (deny-listed in `.claude/settings.json`). The helper runs lint and never rebases.
+- **Never rewrite a PR's history once it is ready for review** — no rebase, amend, reset, or force-push after the PR leaves draft (a stack branch is the exception; see below). Renewing the SHAs marks every reviewer line comment "outdated" and destroys the diff-since-last-look, which is the main thing a returning reviewer wants. `git-push.sh` enforces this: for a ready PR it pushes only a fast-forward and otherwise exits `4` with how to recover; there is no override. With no PR, or a draft one, it force-pushes a rewritten branch with `--force-with-lease`.
+- **Refresh a ready-for-review PR branch with a merge, not a rebase** (except a stack branch). `git merge upstream/master` when you need the base's newer commits. The merge commit is harmless: the PR is squash-merged, so it never reaches `master`. `git-push.sh` reports how far behind the branch is but never merges for you — picking up the base mid-review is the author's call.
+- **Stacked PRs live in the main repo, under `feature-stack/<feature-name>/<change-name>`.** GitHub has no cross-fork stacks, and that prefix is the *only* thing allowed to push to `yugabyte/yugabyte-db`.  Load the [`stack-prs` skill](../.claude/skills/stack-prs/SKILL.md) for any stack operation; it builds on the upstream `gh-stack` skill with what this repo adds.  The two history rules above do not apply to a stack: GitHub keeps it linear with cascading rebases and lease-protected force-pushes, even after review starts.
+- **Keep the PR summary in sync — automatically.** After pushing follow-up commits, update the PR body if they **change scope, change approach, or invalidate the test plan** — don't ask the user first; these rules determine when an update is needed. Leave it alone for lint fixes, typos, comment-only edits, and pure refactors. Command mechanics: [.agents/docs/pr-metadata-sync.md](../.agents/docs/pr-metadata-sync.md).
+- **Keep the PR title in sync — sparingly.** Update the title **only when the new commits make it misleading** (component changed, scope expanded substantially, wrong issue reference) — not for refinements, added tests, or rewordings; title churn invalidates notifications and creates review noise. The "misleading vs. refinement" call is yours. Same mechanics doc as above.
 
 ## Agent signature on automated output
 
-Whenever you (the agent) **autonomously author** any of the following, append the signature block below at the end:
+Whenever you (the agent) **autonomously author** any of the following, append the signature block below at the end, so humans skimming the PR can tell agent-authored output from a teammate's:
 
 - A reply to a PR review comment (`gh api -X POST .../comments/<id>/replies`).
 - A standalone PR conversation comment (`gh pr comment ...`).
-- A commit message you authored (commit body, **not** subject — subject stays clean).
+
+Commit messages and PR descriptions are not signed this way: Claude Code's `attribution` setting adds a `Co-Authored-By:` trailer and a PR footer, and git reads a trailer only from a message's last paragraph.
 
 ```
 ---
 _automated · <agent>_
 ```
 
-Substitute `<agent>` with your own identifier — e.g. `Claude Code (Opus 4.7)`, `Cursor`, `Codex`, `Aider`. Use the most specific identifier you can (model name + harness) so a reader can tell which agent wrote the line. If you don't know your model, the harness name alone (`Claude Code`, `Cursor`, etc.) is fine.
-
-**Skip the signature on:**
-- The commit subject line (one-liner stays terse).
-- Direct chat with the user (not an automated post).
-
-The point is to make agent-authored output legible to humans skimming the PR or `git log` — so reviewers know whether a comment is a teammate's nuance or a bot's heuristic, and so blame on a commit reflects that an agent drafted it.
+Substitute `<agent>` with the most specific identifier you have (model name + harness, e.g. `Claude Code (Opus 4.7)`); the harness name alone is fine if you don't know your model. Skip the signature in direct chat with the user.
 
 ## Reviewing commits
 
-When reviewing a PR, a backport diff, or any commit on this repo, follow the guidance in `.gemini/styleguide.md`. It scopes which issues are worth flagging (correctness, memory safety, security, concurrency, performance, breaking-change risk) versus which to skip (lint-owned style, naming nits, repeat-flags across rounds), spells out the **backport-mode** rules for cherry-pick PRs (compare against the originating commit; don't re-flag byte-identical hunks), and lists the areas (`src/yb/master/`, `src/yb/tablet/`, `src/yb/cdc/`, `src/postgres/`, `managed/`) that warrant deeper attention. Read it before forming review comments.
+When reviewing a PR, a backport diff, or any commit on this repo, follow the guidance in the repo-root `REVIEW.md`. It scopes which issues are worth flagging (correctness, memory safety, security, concurrency, performance, breaking-change risk) versus which to skip (lint-owned style, naming nits, repeat-flags across rounds), spells out the **backport-mode** rules for cherry-pick PRs (compare against the originating commit; don't re-flag byte-identical hunks), and lists the areas (`src/yb/master/`, `src/yb/tablet/`, `src/yb/cdc/`, `src/postgres/`, `managed/`) that warrant deeper attention. Read it before forming review comments.
 
 ## Replying to PR review comments
 
@@ -107,35 +123,44 @@ After addressing review comments in follow-up commits, follow these rules:
 
 ## Scratch files
 
-Write temporary files (PR bodies, commit messages, lint logs, etc.) to **`/tmp/claude/`** rather than `/tmp/` directly. The folder is allowlisted in `.claude/settings.json` for `Read`, `Write`, `Edit`, and `Bash(cat > /tmp/claude/*)` / `Bash(mkdir -p /tmp/claude*)`, so writes there don't trigger a permission prompt. Pick a filename that disambiguates across concurrent uses (include the issue number, PR number, or task name — e.g. `/tmp/claude/pr-body-31407.md`, not `/tmp/claude/body.md`). Run `mkdir -p /tmp/claude` once if it doesn't exist.
+Write temporary files (PR bodies, commit messages, lint logs, etc.) to **`/tmp/claude/`** rather than `/tmp/` directly — the folder is allowlisted in `.claude/settings.json` for `Read`, `Edit`, and the common `Bash` write patterns, so writes there don't trigger a permission prompt. Pick a filename that disambiguates across concurrent uses (e.g. `/tmp/claude/pr-body-31407.md`, not `/tmp/claude/body.md`). Run `mkdir -p /tmp/claude` once if it doesn't exist.
 
-## Build Prerequisites for Claude Code
+## C++ style
 
-Before building YugabyteDB in a Claude Code session, install the following dependencies:
+- Use `yb::Thread` instead of `std::thread`.
+- In tests, use `TestThreadHolder` instead of manually managed vectors of threads.
+- In tests, prefer `ASSERT_*` macros over `EXPECT_*` macros when possible.
+- Keep lists of `DECLARE_xxx(yyy)` flag declarations in alphabetical order.
+- Keep lists of forward declarations in alphabetical order.
 
-- **CMake >= 3.31** — Ubuntu 24.04's default apt package is too old (3.28). Install via pip:
-  ```bash
-  pip3 install 'cmake>=3.31'
-  ```
-- **rsync**
-- **gettext** (provides `msgfmt`, required by postgres NLS configure)
-- **en_US.UTF-8 locale** — required by `initdb`; minimal containers often lack it
+## Prose discipline
 
-On Ubuntu/Debian (`apt-get` has DNS issues in Claude Code web sessions — use `curl` + `dpkg` instead):
-```bash
-sudo locale-gen en_US.UTF-8
-pushd /tmp
-curl -L -o gettext-base.deb "http://archive.ubuntu.com/ubuntu/pool/main/g/gettext/gettext-base_0.21-14ubuntu2_amd64.deb"
-curl -L -o gettext.deb "http://archive.ubuntu.com/ubuntu/pool/main/g/gettext/gettext_0.21-14ubuntu2_amd64.deb"
-curl -L -o libpopt0.deb "http://archive.ubuntu.com/ubuntu/pool/main/p/popt/libpopt0_1.19+dfsg-1build1_amd64.deb"
-curl -L -o rsync.deb "http://security.ubuntu.com/ubuntu/pool/main/r/rsync/rsync_3.2.7-1ubuntu1.2_amd64.deb"
-sudo dpkg -i gettext-base.deb gettext.deb libpopt0.deb rsync.deb
-popd
-```
+Comment the *why* when it isn't obvious: an invariant, a cross-component contract, a
+locking or ordering constraint, a workaround and the upstream bug behind it. Not a label
+for the block below it, not narration of the change you just made. Don't restate the code;
+`git log` and the diff already say that. The same applies to PR/diff descriptions and
+`architecture/` docs: give the reader the motivation and what they must act on, not a
+retelling of the diff. Padding costs reviewers real time and rots as the code moves. Full
+rule and reasoning:
+[`AGENTS.md` § Prose discipline](../AGENTS.md#prose-discipline--write-for-the-reader-not-for-volume);
+the `create-pr` skill re-checks it before publishing.
+
+## Commit messages
+
+- Use backticks for method, class, and other code references.
+- Prefer `DocDB` over `docdb` as a component prefix.
+- When referencing other commits (for instance as the cause of a regression), use the form
+  `<COMMIT_HASH>/#<PR>`, or `<COMMIT_HASH>/D<id>` for a commit that landed via Phorge.
+- The body carries the **why** — the constraint, the failure it fixes, the decision a
+  reader would otherwise have to reverse-engineer. Not a file-by-file retelling of the
+  diff (`git show` does that better). A commit whose reasoning is obvious from the subject
+  needs no body at all.
 
 ## Build System
 
 The primary build entry point is `yb_build.sh` at the repository root.
+Use only `yb_build.sh` for building and running tests; do not run `ninja`, `cmake`, or test
+binaries directly.
 
 Reuse existing build compiler/type if available (see `build/latest` symlink); default to `release` otherwise.
 
@@ -173,15 +198,43 @@ Further information is in [the docs page build-and-test](../docs/content/stable/
 
 ### C++ Tests
 
-```bash
-./yb_build.sh release --cxx-test tablet-test
+To build a test binary without running it:
 
+```bash
+./yb_build.sh release --target tablet-test
+```
+
+To run tests:
+
+```bash
 ./yb_build.sh release --cxx-test cluster_balance_preferred_leader-test --gtest_filter TestLoadBalancerPreferredLeader.TestBalancingMultiPriorityWildcardLeaderPreference
 
 ./yb_build.sh release --cxx-test cluster_balance_preferred_leader-test --gtest_filter "*Wildcard*"
 
 ./yb_build.sh release --cxx-test cluster_balance_preferred_leader-test -n 10
 ```
+
+Run one test per execution; do not use a `--gtest_filter` that matches more than one test.
+
+### C++ Microbenchmarks
+
+Microbenchmarks use google/benchmark and are added with `ADD_YB_BENCHMARK` (see
+`src/yb/util/mutex-benchmark.cc` for an example). The test runner does not run them. Build and run
+one with `--cxx-benchmark`, which builds only that program and what it links; `--benchmark-args`
+passes flags through. `--target benchmarks` builds all of them.
+
+```bash
+./yb_build.sh release --cxx-benchmark mutex-benchmark \
+    --benchmark-args '--benchmark_filter=AbslMutex'
+```
+
+Use a release build; debug and sanitizer builds run too, but their numbers are not meaningful. For
+numbers closest to a release server binary, use an LTO build: `./yb_build.sh release --full-lto
+--cxx-benchmark <name>` builds and runs `<name>-lto`, the benchmark statically linked as one LTO
+unit the way `yb-server` is, so inlining across YB libraries is included. That link is slow and
+needs a lot of memory, so `<name>-lto` is built only when `--cxx-benchmark` asks for it, never by a
+plain build or `--target benchmarks`. LTO builds need an LTO third-party archive, which
+`build-support/thirdparty_archives.yml` currently lists for AlmaLinux 8 only.
 
 ### Java Tests
 

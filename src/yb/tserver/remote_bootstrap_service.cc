@@ -44,6 +44,7 @@
 #include "yb/consensus/log.h"
 #include "yb/consensus/log_reader.h"
 #include "yb/consensus/log_util.h"
+#include "yb/consensus/raft_consensus.h"
 
 #include "yb/gutil/casts.h"
 #include "yb/gutil/ref_counted.h"
@@ -57,6 +58,7 @@
 #include "yb/util/crc.h"
 #include "yb/util/fault_injection.h"
 #include "yb/util/flags.h"
+#include "yb/util/format.h"
 #include "yb/util/logging.h"
 #include "yb/util/monotime.h"
 #include "yb/util/status.h"
@@ -83,8 +85,7 @@ using namespace std::literals;
     } \
   } while (false)
 
-DEFINE_RUNTIME_AUTO_uint64_DO_NOT_USE(
-    remote_bootstrap_idle_timeout_ms, kLocalVolatile,
+DEFINE_RUNTIME_AUTO_uint64_DO_NOT_USE(remote_bootstrap_idle_timeout_ms, kLocalVolatile,
     static_cast<uint64_t>(2 * yb::MonoTime::kMillisecondsPerHour),
     static_cast<uint64_t>(3 * yb::MonoTime::kMillisecondsPerMinute),
     "Amount of time without activity before a remote bootstrap session which hasn't yet fetched "
@@ -114,8 +115,7 @@ DEFINE_test_flag(uint64, delay_end_rbs_session_ms, 0,
 DEFINE_test_flag(uint64, inject_latency_before_fetch_data_secs, 0,
                  "Number of seconds to sleep before we call FetchData.");
 
-DEFINE_test_flag(
-    double, fault_crash_on_rbs_anchor_register, 0.0,
+DEFINE_test_flag(double, fault_crash_on_rbs_anchor_register, 0.0,
     "Fraction of the time when the peer will crash while "
     "servicing a RemoteBootstrapServiceImpl::RegisterLogAnchor() RPC call.");
 
@@ -136,7 +136,6 @@ namespace yb {
 namespace tserver {
 
 using crc::Crc32c;
-using strings::Substitute;
 using tablet::TabletPeer;
 
 static void SetupErrorAndRespond(rpc::RpcContext* context,
@@ -188,7 +187,7 @@ void RemoteBootstrapServiceImpl::BeginRemoteSnapshotTransferSession(
 
   RPC_RETURN_NOT_OK(
       session->InitSnapshotTransferSession(), RemoteBootstrapErrorPB::UNKNOWN_ERROR,
-      Substitute(
+      Format(
           "Error initializing remote snapshot transfer session for tablet $0", req->tablet_id()));
 
   resp->set_session_id(session->session_id());
@@ -223,13 +222,16 @@ void RemoteBootstrapServiceImpl::BeginRemoteBootstrapSession(
 
   RPC_RETURN_NOT_OK(
       session->InitBootstrapSession(), RemoteBootstrapErrorPB::UNKNOWN_ERROR,
-      Substitute("Error initializing remote bootstrap session for tablet $0", req->tablet_id()));
+      Format("Error initializing remote bootstrap session for tablet $0", req->tablet_id()));
 
   resp->set_session_id(session->session_id());
   resp->set_session_idle_timeout_millis(FLAGS_remote_bootstrap_idle_timeout_ms);
   resp->mutable_superblock()->CopyFrom(session->tablet_superblock());
   resp->mutable_initial_committed_cstate()->CopyFrom(session->initial_committed_cstate());
   resp->set_retryable_requests_file_flushed(session->has_retryable_requests_file());
+  if (session->quiescent_marker()) {
+    *resp->mutable_quiescent_marker() = *session->quiescent_marker();
+  }
 
   auto const& log_segments = session->log_segments();
   resp->mutable_deprecated_wal_segment_seqnos()->Reserve(narrow_cast<int>(log_segments.size()));
@@ -255,7 +257,7 @@ void RemoteBootstrapServiceImpl::CheckRemoteBootstrapSessionActive(
     if (req->keepalive()) {
       RemoteBootstrapErrorPB::Code app_error;
       WARN_NOT_OK(it->second.ResetExpiration(&app_error),
-                  Substitute("Refresh Log Anchor session failed"));
+                  Format("Refresh Log Anchor session failed"));
     }
     resp->set_session_is_active(true);
     context.RespondSuccess();
@@ -285,6 +287,13 @@ void RemoteBootstrapServiceImpl::FetchData(const FetchDataRequestPB* req,
   scoped_refptr<RemoteBootstrapSession> session;
   {
     std::lock_guard l(sessions_mutex_);
+    if (closing_) {
+      // Report the session as gone so the destination treats this as terminal and aborts its
+      // bootstrap, instead of retrying against a source that is shutting down. See issue #32211.
+      RPC_RETURN_APP_ERROR(
+          RemoteBootstrapErrorPB::NO_SESSION, "Remote bootstrap service is shutting down",
+          STATUS(NotFound, "Remote bootstrap service is shutting down"));
+    }
     auto it = sessions_.find(session_id);
     if (it == sessions_.end()) {
       RPC_RETURN_APP_ERROR(
@@ -294,7 +303,7 @@ void RemoteBootstrapServiceImpl::FetchData(const FetchDataRequestPB* req,
     RemoteBootstrapErrorPB::Code app_error;
     RPC_RETURN_NOT_OK(it->second.ResetExpiration(&app_error),
                       app_error,
-                      Substitute("Refresh Log Anchor session failed"));
+                      Format("Refresh Log Anchor session failed"));
     session = it->second.session;
   }
 
@@ -391,12 +400,16 @@ void RemoteBootstrapServiceImpl::RemoveRemoteBootstrapSession(const std::string&
   sessions_.erase(it);
 }
 
-void RemoteBootstrapServiceImpl::Shutdown() {
-  shutdown_latch_.CountDown();
-  session_expiration_thread_->Join();
-
+void RemoteBootstrapServiceImpl::StartShutdown() {
+  // Mark the service as closing and tear down active sessions so that in-flight FetchData calls
+  // from peers fail fast with NO_SESSION (a terminal error for the destination) instead of them
+  // retrying against a source whose tablets are being shut down. Idempotent: a second call after
+  // closing_ is set is a no-op. See issue #32211.
   {
     std::lock_guard lock(sessions_mutex_);
+    if (std::exchange(closing_, true)) {
+      return;
+    }
     // Destroy all remote bootstrap sessions.
     std::vector<string> session_ids;
     session_ids.reserve(sessions_.size());
@@ -410,8 +423,15 @@ void RemoteBootstrapServiceImpl::Shutdown() {
       WARN_NOT_OK(
           DoEndRemoteBootstrapSession(session_id, false, &app_error),
           "DoEndRemoteBootstrapSession failed with status: ");
+      RemoveRemoteBootstrapSession(session_id);
     }
   }
+  shutdown_latch_.CountDown();
+}
+
+void RemoteBootstrapServiceImpl::Shutdown() {
+  StartShutdown();
+  session_expiration_thread_->Join();
 
   {
     std::lock_guard l(log_anchors_mutex_);
@@ -442,7 +462,7 @@ Result<scoped_refptr<RemoteBootstrapSession>> RemoteBootstrapServiceImpl::Create
   // For now, we use the requestor_uuid with the tablet id as the session id,
   // but there is no guarantee this will not change in the future.
   MonoTime now = MonoTime::Now();
-  const string session_id = Substitute("$0-$1-$2", requestor_uuid, tablet_id, now.ToString());
+  const string session_id = Format("$0-$1-$2", requestor_uuid, tablet_id, now.ToString());
 
   scoped_refptr<RemoteBootstrapAnchorClient> rbs_anchor_client(nullptr);
   if (tablet_leader_conn_info != nullptr) {
@@ -457,18 +477,39 @@ Result<scoped_refptr<RemoteBootstrapSession>> RemoteBootstrapServiceImpl::Create
   auto tablet_peer_result = tablet_peer_lookup_->GetServingTablet(tablet_id);
   if (!tablet_peer_result.ok()) {
     *error_code = RemoteBootstrapErrorPB::TABLET_NOT_FOUND;
-    return STATUS(NotFound, Substitute("Unable to find specified tablet: $0", tablet_id));
+    return STATUS(NotFound, Format("Unable to find specified tablet: $0", tablet_id));
   }
   auto tablet_peer = std::move(*tablet_peer_result);
   auto s = tablet_peer->CheckRunning();
   if (!s.ok()) {
     *error_code = RemoteBootstrapErrorPB::TABLET_NOT_FOUND;
-    return STATUS(NotFound, Substitute("Tablet is not running yet: $0", tablet_id));
+    return STATUS(NotFound, Format("Tablet is not running yet: $0", tablet_id));
+  }
+  auto raft_consensus = tablet_peer->GetRaftConsensus();
+  if (!raft_consensus.ok()) {
+    *error_code = RemoteBootstrapErrorPB::TABLET_NOT_FOUND;
+    return STATUS_FORMAT(
+        NotFound, "Can't get tablet $0 Raft consensus: $1", tablet_id, raft_consensus.status());
+  }
+  s = raft_consensus.get()->CheckReadyAsRbsSource();
+  if (!s.ok()) {
+    *error_code = RemoteBootstrapErrorPB::NOT_READY_AS_RBS_SOURCE;
+    return STATUS_FORMAT(TryAgain, "Tablet $0 is not ready as RBS source: $1", tablet_id, s);
   }
 
   scoped_refptr<RemoteBootstrapSession> session;
   {
     std::lock_guard l(sessions_mutex_);
+    if (closing_) {
+      // Report the session as gone so the destination treats this as terminal and aborts its
+      // bootstrap, instead of retrying against a source that is shutting down. See issue #32211.
+      *error_code = RemoteBootstrapErrorPB::NO_SESSION;
+      return STATUS(ShutdownInProgress, "Remote bootstrap service is shutting down");
+    }
+    // Evict any prior session for the same (requestor, tablet) that the destination did not
+    // tear down cleanly. The new session is guaranteed not to be in sessions_ yet (the suffix
+    // is MonoTime::Now() captured a few lines above), so the prune never touches it.
+    PruneStaleRemoteBootstrapSessionsUnlocked(tablet_id, requestor_uuid, session_id);
     auto it = sessions_.find(session_id);
     if (it == sessions_.end()) {
       LOG(INFO) << "Beginning new remote bootstrap session on tablet " << tablet_id << " from peer "
@@ -493,6 +534,12 @@ Result<scoped_refptr<RemoteBootstrapSession>> RemoteBootstrapServiceImpl::Create
     }
   }
 
+  // Leader-side log_anchors_map_ prune for S != L -> S == L retry (see .h).
+  {
+    std::lock_guard l(log_anchors_mutex_);
+    PruneStaleRemoteLogAnchorsForNewSessionUnlocked(tablet_id, requestor_uuid, session_id);
+  }
+
   return session;
 }
 
@@ -505,8 +552,8 @@ Status RemoteBootstrapServiceImpl::ValidateFetchRequestDataId(
   if (PREDICT_FALSE(num_set != 1)) {
     *app_error = RemoteBootstrapErrorPB::INVALID_REMOTE_BOOTSTRAP_REQUEST;
     return STATUS(InvalidArgument,
-        Substitute("Only one of segment sequence number, and file name can be specified. "
-                   "DataTypeID: $0", data_id.ShortDebugString()));
+        Format("Only one of segment sequence number, and file name can be specified. "
+               "DataTypeID: $0", data_id.ShortDebugString()));
   }
 
   return session->ValidateDataId(data_id);
@@ -606,30 +653,26 @@ void RemoteBootstrapServiceImpl::RegisterLogAnchor(
   RPC_RETURN_NOT_OK(
       tablet_peer_result,
       RemoteBootstrapErrorPB::TABLET_NOT_FOUND,
-      Substitute("Unable to find specified tablet: $0", req->tablet_id()));
+      Format("Unable to find specified tablet: $0", req->tablet_id()));
   auto tablet_peer = std::move(*tablet_peer_result);
   RPC_RETURN_NOT_OK(
       tablet_peer->CheckRunning(),
       RemoteBootstrapErrorPB::TABLET_NOT_FOUND,
-      Substitute("Tablet is not running yet: $0", req->tablet_id()));
+      Format("Tablet is not running yet: $0", req->tablet_id()));
 
   const auto requested_log_index = req->op_id().index();
-  auto log_reader_result = tablet_peer->log()->GetLogReader();
+  auto min_anchorable_index = tablet_peer->log()->MinAnchorableIndex();
   RPC_RETURN_NOT_OK(
-      log_reader_result,
+      min_anchorable_index,
       RemoteBootstrapErrorPB::TABLET_NOT_FOUND,
-      Substitute("LogReader not available for tablet: $0", req->tablet_id()));
-  int64_t min_available_log_index = (*log_reader_result)->GetMinReplicateIndex();
-  if (min_available_log_index == -1) {
-    min_available_log_index = tablet_peer->log()->GetMinReplicateIndex();
-  }
+      Format("LogReader not available for tablet: $0", req->tablet_id()));
 
-  if (requested_log_index < min_available_log_index) {
+  if (requested_log_index < *min_anchorable_index) {
     RPC_RETURN_APP_ERROR(
         RemoteBootstrapErrorPB::REMOTE_LOG_ANCHOR_FAILURE,
-        Substitute("Cannot register LogAnchor"),
-        STATUS_FORMAT(NotFound, "Requested LogAnchor index($0) < min_available_log_index($1)",
-                      requested_log_index, min_available_log_index));
+        Format("Cannot register LogAnchor"),
+        STATUS_FORMAT(NotFound, "Requested LogAnchor index($0) < min_anchorable_index($1)",
+                      requested_log_index, *min_anchorable_index));
   }
 
   MAYBE_FAULT(FLAGS_TEST_fault_crash_on_rbs_anchor_register);
@@ -653,7 +696,7 @@ void RemoteBootstrapServiceImpl::RegisterLogAnchor(
           tablet_peer->log_anchor_registry()->UpdateRegistration(
               requested_log_index, log_anchor_ptr.get()),
           RemoteBootstrapErrorPB::REMOTE_LOG_ANCHOR_FAILURE,
-          Substitute(
+          Format(
               "Cannot Update LogAnchor for tablet $0 to index $1", tablet_peer->tablet_id(),
               requested_log_index));
       LOG(INFO) << "Re-initializing existing remote log anchor session on tablet "
@@ -672,7 +715,7 @@ void RemoteBootstrapServiceImpl::UpdateLogAnchor(
   if (it == log_anchors_map_.end()) {
     RPC_RETURN_APP_ERROR(
         RemoteBootstrapErrorPB::NO_SESSION,
-        Substitute("Log Anchor session not found."),
+        Format("Log Anchor session not found."),
         STATUS_FORMAT(IllegalState, "Couldn't find Log Anchor session: $0", req->owner_info()));
   }
 
@@ -684,7 +727,7 @@ void RemoteBootstrapServiceImpl::UpdateLogAnchor(
       tablet_peer->log_anchor_registry()->UpdateRegistration(
           requested_log_index, log_anchor_ptr.get()),
       RemoteBootstrapErrorPB::REMOTE_LOG_ANCHOR_FAILURE,
-      Substitute(
+      Format(
           "Cannot Update LogAnchor for tablet $0 to $1", tablet_peer->tablet_id(),
           requested_log_index));
 
@@ -700,7 +743,7 @@ void RemoteBootstrapServiceImpl::KeepLogAnchorAlive(
   if (it == log_anchors_map_.end()) {
     RPC_RETURN_APP_ERROR(
         RemoteBootstrapErrorPB::NO_SESSION,
-        Substitute("Log Anchor session not found."),
+        Format("Log Anchor session not found."),
         STATUS_FORMAT(IllegalState, "Couldn't find Log Anchor session: $0", req->owner_info()));
   }
   std::shared_ptr<tablet::TabletPeer> tablet_peer(it->second->tablet_peer_);
@@ -720,7 +763,7 @@ void RemoteBootstrapServiceImpl::UnregisterLogAnchor(
   RPC_RETURN_NOT_OK(
       DoEndLogAnchorSession(req->owner_info(), &app_error),
       app_error,
-      Substitute("No existing Log Anchor session with id $0", req->owner_info())
+      Format("No existing Log Anchor session with id $0", req->owner_info())
   );
   LOG(INFO) << "Request end of remote log anchor session " << req->owner_info();
   RemoveLogAnchorSession(req->owner_info());
@@ -740,7 +783,7 @@ void RemoteBootstrapServiceImpl::ChangePeerRole(
     if (it == log_anchors_map_.end()) {
       RPC_RETURN_APP_ERROR(
           RemoteBootstrapErrorPB::NO_SESSION,
-          Substitute("Log Anchor session not found."),
+          Format("Log Anchor session not found."),
           STATUS_FORMAT(IllegalState, "Couldn't find Log Anchor session: $0", req->owner_info()));
     }
 
@@ -781,8 +824,82 @@ Status RemoteBootstrapServiceImpl::DoEndLogAnchorSession(
   return Status::OK();
 }
 
+void RemoteBootstrapServiceImpl::PruneStaleRemoteLogAnchorsForNewSessionUnlocked(
+    const std::string& tablet_id, const std::string& requestor_uuid,
+    const std::string& new_session_id) {
+  // RemoteBootstrapAnchorClient registers anchors on the leader with owner_info equal to the
+  // source-side session_id, formatted as "<requestor_uuid>-<tablet_id>-<MonoTime::ToString>".
+  const std::string stable_prefix = Format("$0-$1-", requestor_uuid, tablet_id);
+  std::vector<string> stale_owner_infos;
+  stale_owner_infos.reserve(log_anchors_map_.size());
+  for (const auto& [owner_info, session_data] : log_anchors_map_) {
+    if (owner_info.compare(0, stable_prefix.size(), stable_prefix) != 0) {
+      continue;
+    }
+    if (session_data->tablet_peer_->tablet_id() != tablet_id) {
+      continue;
+    }
+    stale_owner_infos.push_back(owner_info);
+  }
+
+  for (const auto& owner_info : stale_owner_infos) {
+    VLOG(1) << "Pruning stale remote log anchor session " << owner_info
+            << " before new bootstrap session " << new_session_id
+            << " for tablet " << tablet_id;
+    RemoteBootstrapErrorPB::Code app_error = RemoteBootstrapErrorPB::UNKNOWN_ERROR;
+    WARN_NOT_OK(
+        DoEndLogAnchorSession(owner_info, &app_error),
+        Format("Pruning stale log anchor session $0 failed", owner_info));
+    RemoveLogAnchorSession(owner_info);
+  }
+}
+
+void RemoteBootstrapServiceImpl::PruneStaleRemoteBootstrapSessionsUnlocked(
+    const std::string& tablet_id, const std::string& requestor_uuid,
+    const std::string& new_session_id) {
+  std::vector<std::string> stale_session_ids;
+  stale_session_ids.reserve(sessions_.size());
+  for (const auto& [session_id, session_data] : sessions_) {
+    if (session_id == new_session_id) {
+      continue;
+    }
+    const auto& prior_session = session_data.session;
+    if (prior_session->requestor_uuid() != requestor_uuid) {
+      continue;
+    }
+    if (prior_session->tablet_id() != tablet_id) {
+      continue;
+    }
+    stale_session_ids.push_back(session_id);
+  }
+
+  for (const auto& session_id : stale_session_ids) {
+    auto it = sessions_.find(session_id);
+    if (it == sessions_.end()) {
+      continue;
+    }
+    // Inline minimal eviction (avoid DoEndRemoteBootstrapSession / mutex_); see
+    // https://github.com/yugabyte/yugabyte-db/issues/31848 for lifecycle refactor.
+    const auto& prior_session = it->second.session;
+    const bool prior_already_decremented = prior_session->Succeeded();
+    VLOG(1) << "Pruning stale remote bootstrap session " << session_id
+            << " on tablet " << tablet_id << " from peer " << requestor_uuid
+            << " before starting new session " << new_session_id
+            << ", succeeded=" << prior_already_decremented;
+    if (!prior_already_decremented) {
+      num_sessions_serving_data_->Decrement();
+      LOG_IF(DFATAL, nsessions_serving_data_.fetch_sub(1) <= 0)
+          << "found nsessions_serving_data_ <= 0 when pruning rbs session " << session_id;
+    }
+    sessions_.erase(it);
+  }
+}
+
 void RemoteBootstrapServiceImpl::EndExpiredRemoteBootstrapSessions() {
   std::lock_guard l(sessions_mutex_);
+  if (closing_) {
+    return;
+  }
   auto now = CoarseMonoClock::Now();
 
   std::vector<string> expired_session_ids;

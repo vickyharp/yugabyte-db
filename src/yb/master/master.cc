@@ -64,6 +64,8 @@
 #include "yb/master/tablet_split_manager.h"
 #include "yb/master/test_async_rpc_manager.h"
 #include "yb/master/ts_manager.h"
+#include "yb/master/ysql/ysql_manager.h"
+#include "yb/master/ysql/ysql_manager_if.h"
 #include "yb/master/ysql_backends_manager.h"
 
 #include "yb/rpc/messenger.h"
@@ -85,6 +87,7 @@
 #include "yb/tserver/tserver_shared_mem.h"
 
 #include "yb/util/flags.h"
+#include "yb/util/format.h"
 #include "yb/util/logging.h"
 #include "yb/util/metrics.h"
 #include "yb/util/net/net_util.h"
@@ -92,6 +95,7 @@
 #include "yb/util/ntp_clock.h"
 #include "yb/util/shared_lock.h"
 #include "yb/util/status.h"
+#include "yb/util/status_format.h"
 #include "yb/util/threadpool.h"
 #include "yb/util/tsan_util.h"
 
@@ -108,6 +112,7 @@ TAG_FLAG(master_backup_svc_queue_length, advanced);
 
 DECLARE_bool(master_join_existing_universe);
 DECLARE_bool(TEST_running_test);
+DECLARE_bool(enable_heartbeat_pg_catalog_versions_cache);
 
 METRIC_DEFINE_entity(cluster);
 
@@ -132,6 +137,10 @@ TAG_FLAG(master_tserver_svc_queue_length, advanced);
 DEFINE_NON_RUNTIME_int32(master_svc_queue_length, 1000,
              "RPC queue length for master service");
 TAG_FLAG(master_svc_queue_length, advanced);
+
+DEFINE_NON_RUNTIME_int32(master_ysql_lease_svc_queue_length, 1000,
+             "RPC queue length for master YSQL lease service");
+TAG_FLAG(master_ysql_lease_svc_queue_length, advanced);
 
 DEFINE_NON_RUNTIME_int32(master_consensus_svc_queue_length, 1000,
              "RPC queue length for master consensus service");
@@ -203,7 +212,11 @@ string Master::ToString() const {
   if (state_.load() != kRunning) {
     return "Master (stopped)";
   }
-  return strings::Substitute("Master@$0", yb::ToString(first_rpc_address()));
+  return Format("Master@$0", yb::ToString(first_rpc_address()));
+}
+
+Status Master::RestartPG() const {
+  return STATUS(NotSupported, "RestartPG not implemented for masters");
 }
 
 Status Master::Init() {
@@ -214,6 +227,10 @@ Status Master::Init() {
   RETURN_NOT_OK(DbServerBase::Init());
 
   RETURN_NOT_OK(fs_manager_->ListTabletIds(CleanupTemporaryFiles::kTrue));
+
+  WARN_NOT_OK(
+      ysql_manager_impl().CleanupStalePgUpgradeSocketDir(),
+      "Failed to clean up stale pg_upgrade socket directory");
 
   RETURN_NOT_OK(path_handlers_->Register(web_server_.get()));
 
@@ -279,7 +296,7 @@ const std::string& Master::permanent_uuid() const {
 void Master::SetupAsyncClientInit(client::AsyncClientInitializer* async_client_init) {
   async_client_init->builder()
       .set_master_address_flag_name("master_addresses")
-      .default_admin_operation_timeout(MonoDelta::FromMilliseconds(FLAGS_master_rpc_timeout_ms))
+      .default_admin_operation_timeout(default_client_timeout())
       .AddMasterAddressSource([this] {
         return catalog_manager_->GetMasterAddresses();
   });
@@ -305,6 +322,9 @@ Status Master::RegisterServices() {
   RETURN_NOT_OK(RegisterService(FLAGS_master_svc_queue_length, MakeMasterClusterService(this)));
   RETURN_NOT_OK(RegisterService(FLAGS_master_svc_queue_length, MakeMasterDclService(this)));
   RETURN_NOT_OK(RegisterService(FLAGS_master_svc_queue_length, MakeMasterDdlService(this)));
+  RETURN_NOT_OK(RegisterService(
+      FLAGS_master_ysql_lease_svc_queue_length, MakeMasterYsqlLeaseService(this),
+      rpc::ServicePriority::kHigh));
   RETURN_NOT_OK(RegisterService(FLAGS_master_svc_queue_length, MakeMasterEncryptionService(this)));
   RETURN_NOT_OK(RegisterService(FLAGS_master_svc_queue_length, MakeMasterHeartbeatService(this)));
   RETURN_NOT_OK(RegisterService(FLAGS_master_svc_queue_length, MakeMasterReplicationService(this)));
@@ -524,6 +544,10 @@ Status Master::ListMasters(std::vector<ServerEntryPB>* masters) const {
       return STATUS(NotFound, "No raft config found.");
   }
 
+  // Per-follower heartbeat delay; empty unless this master is the Raft leader.
+  const auto follower_heartbeat_delay_map =
+      catalog_manager_impl()->GetMasterFollowerHeartbeatDelaysMs();
+
   for (const RaftPeerPB& peer : cpb.config().peers()) {
     // Get all network addresses associated with this peer master
     std::vector<HostPort> addrs;
@@ -557,6 +581,13 @@ Status Master::ListMasters(std::vector<ServerEntryPB>* masters) const {
       reg->mutable_private_rpc_addresses()->CopyFrom(peer.last_known_private_addr());
       reg->mutable_broadcast_addresses()->CopyFrom(peer.last_known_broadcast_addr());
     }
+
+    // Annotate with heartbeat delay when this master is the leader.
+    const auto it = follower_heartbeat_delay_map.find(peer.permanent_uuid());
+    if (it != follower_heartbeat_delay_map.end()) {
+      peer_entry.set_heartbeat_delay_ms(it->second);
+    }
+
     masters->push_back(peer_entry);
   }
 
@@ -674,12 +705,15 @@ Status Master::get_ysql_db_oid_to_cat_version_info_map(
     tserver::GetTserverCatalogVersionInfoResponsePB *resp) const {
   // This function can only be called during initdb time.
   DbOidToCatalogVersionMap versions;
-  // We do not use cache/fingerprint which is only used for filling heartbeat
-  // response. The heartbeat mechanism is already subject to a heartbeat delay.
-  // In other situation where we are not already subject to any delay, we want
-  // the latest reading from the table pg_yb_catalog_version.
-  RETURN_NOT_OK(catalog_manager_->GetYsqlAllDBCatalogVersions(
-      false /* use_cache */, &versions, nullptr /* fingerprint */));
+  // During initdb, pg_yb_catalog_version may not yet be created when this is invoked.
+  // Treat that as "no per-db versions yet" - empty response - instead of returning an
+  // error to the caller. Steady-state callers of GetYsqlAllDBCatalogVersions assume the
+  // table exists and read directly.
+  if (VERIFY_RESULT(catalog_manager_->IsYsqlCatalogVersionTableCreated())) {
+    RETURN_NOT_OK(catalog_manager_->GetYsqlAllDBCatalogVersions(
+        FLAGS_enable_heartbeat_pg_catalog_versions_cache /* use_cache */, &versions,
+        nullptr /* fingerprint */));
+  }
   if (req.size_only()) {
     resp->set_num_entries(narrow_cast<uint32_t>(versions.size()));
   } else {
@@ -754,9 +788,16 @@ Status Master::ReloadKeysAndCertificates() {
     return Status::OK();
   }
 
-  return rpc::ReloadSecureContextKeysAndCertificates(
+  RETURN_NOT_OK(rpc::ReloadSecureContextKeysAndCertificates(
       secure_context_.get(), fs_manager_->GetDefaultRootDir(), rpc::SecureContextType::kInternal,
-      options_.HostsString());
+      options_.HostsString()));
+
+  // The clients of source universes cached per replication group load their own copy of the node
+  // certificate.
+  for (const auto& universe : catalog_manager_impl()->GetAllUniverseReplications()) {
+    RETURN_NOT_OK(universe->ReloadCertificates());
+  }
+  return Status::OK();
 }
 
 std::string Master::GetCertificateDetails() {

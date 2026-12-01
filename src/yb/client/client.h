@@ -44,6 +44,7 @@
 #include "yb/client/client_fwd.h"
 
 #include "yb/common/common_fwd.h"
+#include "yb/common/common_types.fwd.h"
 #include "yb/common/pg_types.h"
 #include "yb/common/retryable_request.h"
 #include "yb/common/snapshot.h"
@@ -55,14 +56,20 @@
 
 #include "yb/gutil/macros.h"
 
+#include "yb/master/catalog_entity_info.fwd.h"
+#include "yb/master/master_backup.fwd.h"
 #include "yb/master/master_client.fwd.h"
+#include "yb/master/master_ddl.fwd.h"
 #include "yb/master/master_fwd.h"
-#include "yb/master/master_types.pb.h"
-#include "yb/tablet/tablet.pb.h"
+#include "yb/master/master_replication.fwd.h"
+#include "yb/master/master_types.fwd.h"
 
 #include "yb/rpc/rpc_fwd.h"
 
-#include "yb/server/clock.h"
+#include "yb/tablet/operations.fwd.h"
+#include "yb/tablet/tablet.fwd.h"
+
+#include "yb/server/server_fwd.h"
 
 #include "yb/tserver/pg_client.fwd.h"
 
@@ -80,9 +87,11 @@ namespace yb {
 
 class CloudInfoPB;
 class JsonWriter;
+class Cgroup;
 class MemTracker;
 class MetricEntity;
 class ThreadPool;
+class ThreadPoolToken;
 
 namespace master {
 class TabletLocationsPB;
@@ -103,11 +112,13 @@ namespace client {
 
 YB_STRONGLY_TYPED_BOOL(IncludeNonrunningNamespaces);
 
-struct NamespaceInfo {
-    master::NamespaceIdentifierPB id;
-    master::SysNamespaceEntryPB_State state;
-    bool colocated;
-};
+// Returns the default CDCSDK dynamic-tables option value
+// (CDCSDKDynamicTablesOption::DYNAMIC_TABLES_ENABLED). Declared here so that
+// CreateCDCSDKStreamForNamespace can use it as a default argument without
+// dragging yb/common/common_types.pb.h into this header.
+const CDCSDKDynamicTablesOption& DefaultDynamicTablesOption();
+
+struct NamespaceInfo;
 
 struct CDCSDKStreamInfo {
   std::string stream_id;
@@ -117,6 +128,7 @@ struct CDCSDKStreamInfo {
   tserver::PGReplicationSlotLsnType replication_slot_lsn_type;
   bool allow_tables_without_primary_key;
   bool detect_publication_changes_implicitly;
+  std::string bound_publication_name;
   std::unordered_map<std::string, std::string> options;
 
   template <class PB>
@@ -134,6 +146,9 @@ struct CDCSDKStreamInfo {
     }
     pb->set_allow_tables_without_primary_key(allow_tables_without_primary_key);
     pb->set_detect_publication_changes_implicitly(detect_publication_changes_implicitly);
+    if (!bound_publication_name.empty()) {
+      pb->set_bound_publication_name(bound_publication_name);
+    }
   }
 
   template <class PB>
@@ -155,6 +170,7 @@ struct CDCSDKStreamInfo {
             pb.cdc_stream_info_options().cdcsdk_ysql_replication_slot_lsn_type()),
         .allow_tables_without_primary_key = pb.allow_tables_without_primary_key(),
         .detect_publication_changes_implicitly = pb.detect_publication_changes_implicitly(),
+        .bound_publication_name = pb.cdcsdk_ysql_bound_publication_name(),
         .options = std::move(options)};
 
     return stream_info;
@@ -166,23 +182,23 @@ struct CDCSDKStreamInfo {
 
 namespace internal {
 class ClientMasterRpcBase;
+struct RequestIdAllocation;
 }
 
 using GetTableLocationsCallback =
     std::function<void(const Result<master::GetTableLocationsResponsePB*>&)>;
+using GetTabletLocationsCallback =
+    std::function<void(const Result<master::GetTabletLocationsResponsePB*>&)>;
 using OpenTableAsyncCallback = std::function<void(const Result<YBTablePtr>&)>;
 using CreateSnapshotCallback = std::function<void(Result<TxnSnapshotId>)>;
 using MasterAddressSource = std::function<std::vector<std::string>()>;
+using BackfillIndexCallback = std::function<void(Result<const TableId&>&&)>;
+using IsBackfillIndexInProgressCallback = std::function<void(Result<bool>&&)>;
 
-struct TransactionStatusTablets {
-  std::vector<TabletId> global_tablets;
-  std::vector<TabletId> region_local_tablets;
-  struct TablespaceInfo {
-    PlacementInfoPB placement_info;
-    std::vector<TabletId> tablets;
-  };
-  std::unordered_map<PgOid, TablespaceInfo> tablespaces;
-};
+// Defined in yb/client/transaction_status_tablets.h. Forward-declared here so this header
+// does not need to drag in yb/common/common_net.pb.h (and the rest of the common.pb.h chain)
+// for the sole sake of PlacementInfoPB in the nested TablespaceInfo struct.
+struct TransactionStatusTablets;
 
 struct TabletReplicaFullCompactionStatus {
   TabletServerId ts_id;
@@ -203,9 +219,6 @@ struct TableCompactionStatus {
   HybridTime last_request_time;
   std::vector<TabletReplicaFullCompactionStatus> replica_statuses;
 };
-
-using RetryableRequestIdRange =
-    boost::any_range<RetryableRequestId, boost::forward_traversal_tag, RetryableRequestId>;
 
 // Creates a new YBClient with the desired options.
 //
@@ -348,8 +361,18 @@ class YBClient {
   Status TruncateTables(const TableIds& table_ids, bool wait = true);
 
   // Backfill the specified index table.  This is only supported for YSQL at the moment.
-  Status BackfillIndex(
-      const TableId& table_id, bool wait = true, CoarseTimePoint deadline = CoarseTimePoint());
+  void BackfillIndexAsync(
+      TableIdView table_id, const std::optional<TransactionMetadata>& requester_transaction,
+      CoarseTimePoint deadline, BackfillIndexCallback&& callback);
+
+  void IsBackfillIndexInProgressAsync(
+      TableIdView table_id, TableIdView index_id, CoarseTimePoint deadline,
+      IsBackfillIndexInProgressCallback&& callback);
+
+  Status StartTableBackfill(
+      const TableId& source_table_id, uint32_t target_table_oid,
+      uint32_t transform_fn_oid, uint64_t backfill_timestamp, int64_t pg_job_id,
+      CoarseTimePoint deadline = CoarseTimePoint());
 
   Status GetIndexBackfillProgress(
       const TableIds& index_ids,
@@ -570,6 +593,13 @@ class YBClient {
 
   Status GetNamespaceInfo(const NamespaceId& namespace_id, master::GetNamespaceInfoResponsePB* ret);
 
+  // Asynchronous counterpart of the call above. Returns immediately; `callback` runs on an RPC
+  // callback thread once the master has replied, with `resp` filled in on success. Callers that
+  // run on an RPC service thread must use this form -- see GetColocationInfo in pg_db_cache.h.
+  void GetNamespaceInfoAsync(
+      const NamespaceId& namespace_id, std::shared_ptr<master::GetNamespaceInfoResponsePB> resp,
+      StdStatusCallback callback);
+
   Status GetNamespaceInfoByTableId(
       const TableId& table_id, master::GetNamespaceInfoResponsePB* ret);
 
@@ -662,11 +692,14 @@ class YBClient {
       const std::optional<std::string>& replication_slot_plugin_name = std::nullopt,
       const std::optional<CDCSDKSnapshotOption>& consistent_snapshot_option = std::nullopt,
       CoarseTimePoint deadline = CoarseTimePoint(),
-      const CDCSDKDynamicTablesOption& dynamic_tables_option =
-          CDCSDKDynamicTablesOption::DYNAMIC_TABLES_ENABLED,
+      const CDCSDKDynamicTablesOption& dynamic_tables_option = DefaultDynamicTablesOption(),
       uint64_t* consistent_snapshot_time_out = nullptr,
       const std::optional<ReplicationSlotLsnType>& lsn_type = std::nullopt,
-      const std::optional<ReplicationSlotOrderingMode>& ordering_mode = std::nullopt);
+      const std::optional<ReplicationSlotOrderingMode>& ordering_mode = std::nullopt,
+      const std::vector<TableId>& bound_table_ids = {},
+      const std::optional<std::string>& bound_publication_name = std::nullopt,
+      const std::vector<TableId>& bound_publication_table_ids = {},
+      bool bound_publication_all_tables = false);
 
   // Delete multiple CDC streams.
   Status DeleteCDCStream(
@@ -711,17 +744,26 @@ class YBClient {
       std::vector<TableId>* unqualified_table_ids = nullptr,
       std::optional<ReplicationSlotLsnType>* lsn_type = nullptr,
       std::optional<ReplicationSlotOrderingMode>* ordering_mode = nullptr,
-      std::optional<bool>* detect_publication_changes_implicitly = nullptr);
+      std::optional<bool>* detect_publication_changes_implicitly = nullptr,
+      std::optional<std::string>* replication_slot_plugin_name = nullptr,
+      bool* is_notification_slot = nullptr,
+      std::optional<bool>* xcluster_use_target_applied_filter = nullptr,
+      bool* paused_for_upgrade = nullptr,
+      bool* unusable_with_transactional_ddl = nullptr,
+      std::optional<HybridTime>* implicit_conversion_barrier_ht = nullptr);
 
   Result<CDCSDKStreamInfo> GetCDCStream(
       const ReplicationSlotName& replication_slot_name,
       std::unordered_map<uint32_t, PgReplicaIdentity>* replica_identities);
 
+  // xcluster_bootstrap_tablet_ids: see master::XClusterStreamBootstrapInfoPB.
   void GetCDCStream(
       const xrepl::StreamId& stream_id,
       std::shared_ptr<TableId> table_id,
       std::shared_ptr<std::unordered_map<std::string, std::string>> options,
-      StdStatusCallback callback);
+      StdStatusCallback callback,
+      std::shared_ptr<bool> xcluster_use_target_applied_filter = nullptr,
+      std::shared_ptr<std::vector<TabletId>> xcluster_bootstrap_tablet_ids = nullptr);
 
   // List all the CDCSDK streams skipping the ones which do not have a replication slot name.
   Result<std::vector<CDCSDKStreamInfo>> ListCDCSDKStreams();
@@ -734,6 +776,9 @@ class YBClient {
   void ReleaseObjectLocksGlobalAsync(
       const master::ReleaseObjectLocksGlobalRequestPB& request, StdStatusCallback callback,
       CoarseTimePoint deadline);
+  void WaitForLockersMultipleGlobalAsync(
+      const master::WaitForLockersMultipleGlobalRequestPB& request, StdStatusCallback callback,
+      CoarseTimePoint deadline);
 
   // Update a CDC stream's options.
   Status UpdateCDCStream(
@@ -744,7 +789,13 @@ class YBClient {
       const TableIds& table_id,
       const xrepl::StreamId stream_id);
 
+  Result<HybridTime> AlterPublicationAddTables(
+      const NamespaceId& namespace_id, const std::string& publication_name,
+      const TableIds& tables_to_add, const TransactionMetadata& txn, CoarseTimePoint deadline);
+
   Result<bool> IsObjectPartOfXRepl(const TableId& table_id);
+
+  Result<bool> IsNamespacePartOfCDCSDK(const NamespaceId& namespace_id);
 
   Result<bool> IsBootstrapRequired(
       const TableIds& table_ids,
@@ -799,6 +850,11 @@ class YBClient {
       const TabletServerId& ts_uuid,
       const std::shared_ptr<tserver::TabletServerServiceProxy>& proxy,
       const tserver::LocalTabletServer* local_tserver);
+
+  // Registers a provider that maps a thread pool tag (DB OID) to a per-DB cgroup.
+  // When set, Batcher callbacks are submitted via a per-tag token so each DB's
+  // callback work runs in its own cgroup rather than the shared @system-med pool.
+  void SetCallbackCgroupProvider(std::function<Cgroup*(uint64_t)> provider);
 
   const internal::RemoteTabletServer* GetLocalTabletServer() const;
 
@@ -871,6 +927,12 @@ class YBClient {
 
   Result<yb::master::GetTabletLocationsResponsePB> GetTabletLocations(
       const std::vector<TabletId>& tablet_ids);
+
+  // Retries while any of the tablets is not running. Errors for individual tablets, such as
+  // deleted ones, are returned in the response.
+  void GetTabletLocations(
+      const std::vector<TabletId>& tablet_ids, master::IncludeHidden include_hidden,
+      GetTabletLocationsCallback callback);
 
   // Get a list of global transaction status tablets, and local transaction status tablets
   // that are local to 'placement'.
@@ -1025,8 +1087,10 @@ class YBClient {
   // Get the disk size of a table (calculated as SST file size + WAL file size)
   Result<TableSizeInfo> GetTableDiskSize(const TableId& table_id);
 
-  // Provide the completion status of 'txn' to the YB-Master.
-  Status ReportYsqlDdlTxnStatus(const TransactionMetadata& txn, bool is_committed);
+  // Provide the completion status of 'txn' to the YB-Master. propagated_hybrid_time is the caller's
+  // hybrid time; it should be >= the commit time of 'txn' when is_committed is true.
+  Status ReportYsqlDdlTxnStatus(
+      const TransactionMetadata& txn, bool is_committed, HybridTime propagated_hybrid_time);
 
   Status WaitForDdlVerificationToFinish(const TransactionMetadata& txn);
 
@@ -1109,11 +1173,10 @@ class YBClient {
 
   const CloudInfoPB& cloud_info() const;
 
-  std::pair<RetryableRequestId, RetryableRequestId> NextRequestIdAndMinRunningRequestId();
+  // The allocation carries the client id to send with the request and what finishes it.
+  internal::RequestIdAllocation NextRequestIdAndMinRunningRequestId();
 
   void AddMetaCacheInfo(JsonWriter* writer) const;
-
-  void RequestsFinished(const RetryableRequestIdRange& request_id_range);
 
   void Shutdown();
 
@@ -1126,6 +1189,8 @@ class YBClient {
   void ClearAllMetaCachesOnServer();
 
   Status ClearMetacache(const std::string& namespace_id);
+
+  void MarkTServersAsFollowers(const std::vector<std::string>& ts_uuids);
 
   // Uses the TabletConsensusInfo piggybacked from a response to
   // refresh a RemoteTablet in metacache. Returns true if the
@@ -1208,6 +1273,10 @@ class YBClient {
   YBClient();
 
   ThreadPool* callback_threadpool();
+  // Returns a per-tag token (creating one on first call) so that callbacks for
+  // a given DB OID are submitted with per-task cgroup switching. Returns nullptr
+  // when no cgroup provider is registered or the tag has no associated cgroup.
+  ThreadPoolToken* GetOrCreateCallbackToken(uint64_t tag);
 
   template <class PB>
   bool DoRefreshTabletInfoWithConsensusInfo(const PB& newly_received_info);

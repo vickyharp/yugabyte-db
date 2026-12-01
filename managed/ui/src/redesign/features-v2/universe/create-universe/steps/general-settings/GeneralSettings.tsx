@@ -8,10 +8,12 @@
  * http://github.com/YugaByte/yugabyte-db/blob/master/licenses/POLYFORM-FREE-TRIAL-LICENSE-1.0.0.txt
  */
 
-import { forwardRef, useContext, useEffect, useImperativeHandle } from 'react';
+import { forwardRef, useContext, useEffect, useImperativeHandle, useMemo, useRef } from 'react';
 import { FormProvider, useForm } from 'react-hook-form';
+import { useQuery } from 'react-query';
 import { useTranslation } from 'react-i18next';
 import { yupResolver } from '@hookform/resolvers/yup';
+import { CloudType } from '../../../../../features/universe/universe-form/utils/dto';
 import {
   UniverseNameField,
   ProviderConfigurationField,
@@ -22,54 +24,89 @@ import { generateUniqueName } from '../../../../../helpers/utils';
 import {
   CreateUniverseContext,
   CreateUniverseContextMethods,
-  initialCreateUniverseFormState,
   StepsRef
 } from '../../CreateUniverseContext';
+import {
+  resetProviderDependentSettings,
+  usePersistStepFormValues
+} from '../../helpers/persistStepFormValues';
+import { useGeneralSettingsDefaults } from '../../helpers/useGeneralSettingsDefaults';
+import {
+  buildGeneralSettingsDefaults,
+  CREATE_UNIVERSE_DB_VERSIONS_QUERY_KEY,
+  CREATE_UNIVERSE_PROVIDERS_QUERY_KEY,
+  fetchCreateUniverseDbVersions,
+  fetchCreateUniverseProviders,
+  transformDbVersionQueryData
+} from '../../helpers/generalSettingsDefaults';
 import { GeneralSettingsValidationSchema } from './ValidationSchema';
 import { GeneralSettingsProps } from './dtos';
-import { ResilienceType, ResilienceFormMode, FaultToleranceType } from '../resilence-regions/dtos';
 import {
   CLOUD,
   DATABASE_VERSION,
-  PROVIDER_CONFIGURATION,
-  UNIVERSE_NAME,
-  REGIONS_FIELD,
-  RESILIENCE_TYPE,
-  RESILIENCE_FORM_MODE,
-  RESILIENCE_FACTOR,
-  FAULT_TOLERANCE_TYPE,
-  NODE_COUNT,
-  SINGLE_AVAILABILITY_ZONE
+  PROVIDER_CONFIGURATIONS,
+  UNIVERSE_NAME
 } from '../../fields/FieldNames';
 import ShuffleIcon from '../../../../../assets/shuffle.svg';
 import { StyledPanel, StyledHeader, StyledContent } from '../../components/DefaultComponents';
+import { Box } from '@material-ui/core';
+import {
+  cloudCodes,
+  crossedProviderCountBoundary,
+  ENABLE_MULTI_PROVIDER_CREATE,
+  includesKubernetesCloud
+} from '../../helpers/providerConfigurations';
+import { providerUuidSetKey } from '../../helpers/instanceByProvider';
 
 const CONTROL_WIDTH = '480px';
 
 export const GeneralSettings = forwardRef<StepsRef>((_, forwardRef) => {
   const [
-    { generalSettings, resilienceAndRegionsSettings },
+    { generalSettings },
     {
       moveToNextPage,
       saveGeneralSettings,
       saveResilienceAndRegionsSettings,
-      saveInstanceSettings
+      saveNodesAvailabilitySettings,
+      saveInstanceSettings,
+      saveInstanceByProvider,
+      clearProviderSlots
     }
   ] = (useContext(CreateUniverseContext) as unknown) as CreateUniverseContextMethods;
 
   const { t } = useTranslation('translation', { keyPrefix: 'createUniverseV2.generalSettings' });
+
+  const { data: providers } = useQuery(
+    CREATE_UNIVERSE_PROVIDERS_QUERY_KEY,
+    fetchCreateUniverseProviders
+  );
+  const { data: dbVersions } = useQuery(
+    CREATE_UNIVERSE_DB_VERSIONS_QUERY_KEY,
+    fetchCreateUniverseDbVersions,
+    { select: transformDbVersionQueryData }
+  );
+
+  const defaultValues = useMemo(
+    () => buildGeneralSettingsDefaults(providers, dbVersions, generalSettings),
+    // First paint only: providers/DB versions are already in the React Query cache from CreateUniverse.
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+    []
+  );
+
   const methods = useForm<GeneralSettingsProps>({
     resolver: yupResolver(GeneralSettingsValidationSchema(t)),
-    defaultValues: generalSettings,
+    defaultValues,
     mode: 'onChange'
   });
+
+  usePersistStepFormValues(methods.watch, methods.getValues, saveGeneralSettings);
+  useGeneralSettingsDefaults(methods);
 
   useImperativeHandle(
     forwardRef,
     () => ({
       onNext: () => {
-        return methods.handleSubmit((data) => {
-          saveGeneralSettings(data);
+        return methods.handleSubmit(() => {
           moveToNextPage();
         })();
       },
@@ -79,22 +116,65 @@ export const GeneralSettings = forwardRef<StepsRef>((_, forwardRef) => {
   );
 
   const { errors } = methods.formState;
-  const cloud = methods.watch('cloud');
-
+  const cloud = methods.watch(CLOUD);
+  // Library toggle stores multi mode as a cloud array.
+  const multiUi = ENABLE_MULTI_PROVIDER_CREATE && Array.isArray(cloud);
+  const selectedClouds = cloudCodes(cloud);
+  const providerConfigurations = methods.watch(PROVIDER_CONFIGURATIONS);
+  const primaryProviderUuid = providerConfigurations?.[0]?.uuid;
+  const providerCount = providerConfigurations?.length ?? 0;
+  const previousPrimaryUuidRef = useRef(primaryProviderUuid);
+  const previousProviderCountRef = useRef(providerCount);
+  const providerSetKey = providerUuidSetKey(providerConfigurations);
+  const previousProviderSetKeyRef = useRef(providerSetKey);
   useEffect(() => {
-    saveResilienceAndRegionsSettings({
-      [REGIONS_FIELD]: [],
-      [SINGLE_AVAILABILITY_ZONE]: '',
-      [RESILIENCE_TYPE]: resilienceAndRegionsSettings?.[RESILIENCE_TYPE] ?? ResilienceType.REGULAR,
-      [RESILIENCE_FORM_MODE]:
-        resilienceAndRegionsSettings?.[RESILIENCE_FORM_MODE] ?? ResilienceFormMode.GUIDED,
-      [RESILIENCE_FACTOR]: resilienceAndRegionsSettings?.[RESILIENCE_FACTOR] ?? 3,
-      [FAULT_TOLERANCE_TYPE]:
-        resilienceAndRegionsSettings?.[FAULT_TOLERANCE_TYPE] ?? FaultToleranceType.AZ_LEVEL,
-      [NODE_COUNT]: resilienceAndRegionsSettings?.[NODE_COUNT] ?? 1
+    const previousPrimaryUuid = previousPrimaryUuidRef.current;
+    const previousCount = previousProviderCountRef.current;
+    previousPrimaryUuidRef.current = primaryProviderUuid;
+    previousProviderCountRef.current = providerCount;
+
+    const crossedBoundary = crossedProviderCountBoundary(previousCount, providerCount);
+    // N=1: selecting the initial provider is not a change. Returning to this step must not
+    // clear placement. Multi: crossing 1↔2+ always clears Placement/Nodes/Hardware + stubs.
+    const primaryChangedWhileSingle =
+      previousCount <= 1 &&
+      providerCount <= 1 &&
+      !!previousPrimaryUuid &&
+      previousPrimaryUuid !== primaryProviderUuid;
+
+    if (!crossedBoundary && !primaryChangedWhileSingle) return;
+
+    resetProviderDependentSettings({
+      saveResilienceAndRegionsSettings,
+      saveNodesAvailabilitySettings,
+      saveInstanceSettings,
+      clearProviderSlots
     });
-    saveInstanceSettings(initialCreateUniverseFormState.instanceSettings!);
-  }, [cloud]);
+  }, [primaryProviderUuid, providerCount]);
+
+  // Stay in multi: any uuid-set change wipes HW only (placements/nodes keep their own rules).
+  useEffect(() => {
+    const previousKey = previousProviderSetKeyRef.current;
+    previousProviderSetKeyRef.current = providerSetKey;
+    if (providerCount < 2 || previousKey === providerSetKey) return;
+    // 1↔2+ already cleared via clearProviderSlots above; skip first paint / empty→empty.
+    if (!previousKey) return;
+    saveInstanceByProvider({});
+  }, [providerSetKey, providerCount, saveInstanceByProvider]);
+
+  // The lowercase rule depends on the selected providers; resolvers only revalidate the changed field.
+  useEffect(() => {
+    if (methods.getValues(UNIVERSE_NAME)) methods.trigger(UNIVERSE_NAME);
+  }, [providerSetKey, methods]);
+
+  // The library span toggle cannot be disabled. Kubernetes stays single-cloud.
+  useEffect(() => {
+    if (!Array.isArray(cloud) || !includesKubernetesCloud(cloud)) return;
+    const rest = cloud.filter((code) => code && code !== CloudType.kubernetes);
+    methods.setValue(CLOUD, rest.length ? rest : cloud.find(Boolean) ?? '', {
+      shouldValidate: true
+    });
+  }, [cloud, methods]);
 
   return (
     <FormProvider {...methods}>
@@ -121,20 +201,38 @@ export const GeneralSettings = forwardRef<StepsRef>((_, forwardRef) => {
               }}
             />
           </div>
-          <CloudField<GeneralSettingsProps> name={CLOUD} label={t('cloudProvider')} />
-          {cloud && (
-            <ProviderConfigurationField<GeneralSettingsProps>
-              name={PROVIDER_CONFIGURATION}
-              label={t('providerconfiguration')}
-              placeholder={t('providerConfigurationPlaceholder')}
-              sx={{
-                width: CONTROL_WIDTH
-              }}
-              filterByProvider={cloud}
-              dataTestId="provider-configuration-field"
-              disabled={!cloud}
+          <Box maxWidth={740}>
+            <CloudField<GeneralSettingsProps>
+              name={CLOUD}
+              label={t('cloudProvider')}
+              showMultiToggle={ENABLE_MULTI_PROVIDER_CREATE}
+              multiToggleLabel={t('spanAcrossProviders')}
+              disableKubernetes={multiUi}
             />
-          )}
+          </Box>
+          {multiUi
+            ? selectedClouds.map((code) => (
+                <ProviderConfigurationField<GeneralSettingsProps>
+                  key={code}
+                  name={PROVIDER_CONFIGURATIONS}
+                  label={t('providerConfigurationForCloud', { cloud: code.toUpperCase() })}
+                  placeholder={t('providerConfigurationPlaceholder')}
+                  sx={{ width: CONTROL_WIDTH }}
+                  filterByProvider={code}
+                  dataTestId={`provider-configuration-field-${code}`}
+                />
+              ))
+            : !!selectedClouds[0] && (
+                <ProviderConfigurationField<GeneralSettingsProps>
+                  name={PROVIDER_CONFIGURATIONS}
+                  label={t('providerconfiguration')}
+                  placeholder={t('providerConfigurationPlaceholder')}
+                  sx={{ width: CONTROL_WIDTH }}
+                  filterByProvider={selectedClouds[0]}
+                  dataTestId="provider-configuration-field"
+                  disabled={!selectedClouds[0]}
+                />
+              )}
           <DatabaseVersionField<GeneralSettingsProps>
             name={DATABASE_VERSION}
             label={t('databaseVersion')}
@@ -143,7 +241,7 @@ export const GeneralSettings = forwardRef<StepsRef>((_, forwardRef) => {
               width: CONTROL_WIDTH
             }}
             dataTestId="database-version-field"
-            disabled={!cloud}
+            disabled={!selectedClouds.length}
           />
         </StyledContent>
       </StyledPanel>

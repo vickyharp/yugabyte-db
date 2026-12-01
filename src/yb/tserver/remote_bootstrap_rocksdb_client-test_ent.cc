@@ -13,11 +13,15 @@
 #include <algorithm>
 #include <set>
 
+#include "yb/gutil/dynamic_annotations.h"
+
 #include "yb/tserver/remote_bootstrap_client-test.h"
 
 #include "yb/tablet/tablet_snapshots.h"
 #include "yb/tablet/operations/snapshot_operation.h"
 #include "yb/tserver/remote_snapshot_transfer_client.h"
+
+DECLARE_bool(enable_tiered_storage);
 
 namespace yb {
 namespace tserver {
@@ -29,6 +33,12 @@ using std::vector;
 class RemoteBootstrapRocksDBClientTest : public RemoteBootstrapClientTest {
  public:
   RemoteBootstrapRocksDBClientTest() : RemoteBootstrapClientTest(YQL_TABLE_TYPE) {}
+
+  void SetUp() override {
+    // TierPathsUpdatedOnDestination expects the destination to record tier_paths.
+    ANNOTATE_UNPROTECTED_WRITE(FLAGS_enable_tiered_storage) = true;
+    RemoteBootstrapClientTest::SetUp();
+  }
 
   void SetUpRemoteBootstrapClient() override {
     // Create 5 snapshots.
@@ -178,6 +188,39 @@ TEST_F(RemoteBootstrapRocksDBClientTest, TestDownloadSnapshotFilesFailure) {
 
     const string src_snapshot_dir = JoinPathSegments(src_top_snapshots_dir_, snapshot_id);
     ASSERT_NO_FATAL_FAILURE(VerifySameSnapshotFiles(src_snapshot_dir, snapshot_dir));
+  }
+}
+
+// Tiered storage: remote-bootstrapping a tablet onto a new node must rewrite the tablet metadata's
+// tier_paths to THIS node's disk layout (not the source node's), and persist them to the on-disk
+// superblock so the persisted superblock matches the in-memory metadata.
+TEST_F(RemoteBootstrapRocksDBClientTest, TierPathsUpdatedOnDestination) {
+  ASSERT_NO_FATAL_FAILURE(CheckSnapshotsInSrc());
+
+  TabletStatusListener listener(meta_);
+  ASSERT_OK(client_->FetchAll(&listener));
+
+  // The destination metadata carries tier_paths, and path_id 0 is this node's local rocksdb_dir.
+  const auto& tier_paths = meta_->tier_paths();
+  ASSERT_FALSE(tier_paths.empty());
+  ASSERT_EQ(tier_paths[0].path_id, 0u);
+  ASSERT_EQ(tier_paths[0].path, meta_->rocksdb_dir());
+
+  // Paths point at THIS node (the client fs root), not the source tablet's directory.
+  ASSERT_NE(meta_->rocksdb_dir(), src_rocksdb_dir_);
+  for (const auto& tp : tier_paths) {
+    ASSERT_NE(tp.path.find("client_tablet"), std::string::npos) << tp.path;
+  }
+
+  // Regression guard: FetchAll writes new_superblock_ to disk, so the persisted superblock's
+  // tier_paths must match the in-memory metadata.
+  tablet::RaftGroupReplicaSuperBlockPB on_disk;
+  ASSERT_OK(meta_->ReadSuperBlockFromDisk(&on_disk));
+  ASSERT_EQ(on_disk.kv_store().tier_paths_size(), static_cast<int>(tier_paths.size()));
+  for (int i = 0; i < on_disk.kv_store().tier_paths_size(); ++i) {
+    ASSERT_EQ(on_disk.kv_store().tier_paths(i).path_id(), tier_paths[i].path_id);
+    ASSERT_EQ(on_disk.kv_store().tier_paths(i).tier(), tier_paths[i].tier);
+    ASSERT_EQ(on_disk.kv_store().tier_paths(i).path(), tier_paths[i].path);
   }
 }
 

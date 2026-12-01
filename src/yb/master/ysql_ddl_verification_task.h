@@ -31,6 +31,8 @@
 
 #include "yb/rpc/rpc.h"
 
+#include "yb/server/server_fwd.h"
+
 #include "yb/util/async_util.h"
 #include "yb/util/status_fwd.h"
 #include "yb/util/threadpool.h"
@@ -65,19 +67,30 @@ namespace master {
  * or use DDL entities created by uncommitted transactions.
  */
 
+// Callbacks for DdlRequesterLivenessTask to interact with the background DDL operation
+// (e.g. BackfillTable) that it is monitoring.
+struct BackgroundDdlCallbacks {
+  // Returns true when the operation has completed and no further polling is needed.
+  std::function<bool()> done_;
+  // Cancels the operation. Called when the initiating PG backend is detected as killed.
+  std::function<Status()> abort_;
+};
+
 // Helper class that encapsulates the logic to poll the transaction status.
 class PollTransactionStatusBase {
  public:
+  // clock, if set, is updated with the hybrid time propagated on transaction status responses, so
+  // that it is past the commit time of a committed transaction once polling finds it complete.
   PollTransactionStatusBase(
       const TransactionMetadata& transaction, std::shared_future<client::YBClient*> client_future,
-      const std::string& description);
+      const std::string& description, server::Clock* clock = nullptr);
 
   virtual ~PollTransactionStatusBase();
 
  protected:
   Status VerifyTransaction();
   virtual void TransactionPending() = 0;
-  virtual void FinishPollTransaction() = 0;
+  virtual void FinishPollTransaction(bool aborted) = 0;
   void Shutdown();
   std::string LogPrefix() const;
 
@@ -89,6 +102,7 @@ class PollTransactionStatusBase {
                            const tserver::GetTransactionStatusResponsePB& response);
 
   std::shared_future<client::YBClient*> client_future_;
+  server::Clock* const clock_;
   rpc::Rpcs rpcs_;
   Synchronizer sync_;
 
@@ -136,7 +150,7 @@ class NamespaceVerificationTask : public MultiStepNamespaceTaskBase,
   Status FirstStep() override;
   void TransactionPending() override;
   Status ValidateRunnable() override;
-  void FinishPollTransaction() override;
+  void FinishPollTransaction(bool aborted) override;
   Status CheckNsExists();
   void TaskCompleted(const Status& status) override;
   void PerformAbort() override;
@@ -189,13 +203,99 @@ class TableSchemaVerificationTask : public MultiStepTableTaskBase,
   Status CheckTableExists();
   Status CompareSchema();
   Status FinishTask(Result<std::optional<bool>> is_committed);
-  void FinishPollTransaction() override;
+  void FinishPollTransaction(bool aborted) override;
   void TaskCompleted(const Status& status) override;
   void PerformAbort() override;
 
   SysCatalogTable& sys_catalog_;
   bool ddl_atomicity_enabled_;
   std::optional<bool> is_committed_{std::nullopt};
+};
+
+// Polls the transaction of a publication DDL whose master RPC has answered OK, or was lost with an
+// earlier leader, and once the transaction has finished, reads pg_publication / pg_publication_rel
+// to tell whether it committed. Usually the tserver's commit/abort report resolves the record
+// first, and the task then stops.
+class PublicationVerificationTask : public MultiStepCatalogEntityTask,
+                                    public PollTransactionStatusBase {
+ public:
+  static void CreateAndStartTask(
+      CatalogManager& catalog_manager, std::shared_ptr<CdcsdkPublicationDdlStateInfo> ddl_state,
+      const TransactionMetadata& transaction, std::function<void(Result<bool>)> complete_callback,
+      SysCatalogTable* sys_catalog, std::shared_future<client::YBClient*> client_future,
+      rpc::Messenger& messenger, const LeaderEpoch& epoch);
+
+  server::MonitoredTaskType type() const override {
+    return server::MonitoredTaskType::kPublicationVerification;
+  }
+
+  std::string type_name() const override { return "Publication verification"; }
+
+  std::string description() const override {
+    return Format("PublicationVerificationTask for $0", ddl_state_->id());
+  }
+
+  ~PublicationVerificationTask() = default;
+
+  PublicationVerificationTask(
+      CatalogManager& catalog_manager, std::shared_ptr<CdcsdkPublicationDdlStateInfo> ddl_state,
+      const TransactionMetadata& transaction, std::function<void(Result<bool>)> complete_callback,
+      SysCatalogTable* sys_catalog, std::shared_future<client::YBClient*> client_future,
+      rpc::Messenger& messenger, const LeaderEpoch& epoch);
+
+ private:
+  Status FirstStep() override;
+  void TransactionPending() override;
+  Status ValidateRunnable() override;
+  void FinishPollTransaction(bool aborted) override;
+  Status CheckPublication();
+  void TaskCompleted(const Status& status) override;
+  void PerformAbort() override;
+
+  CatalogManager& catalog_manager_;
+  const std::shared_ptr<CdcsdkPublicationDdlStateInfo> ddl_state_;
+  SysCatalogTable& sys_catalog_;
+  bool committed_ = false;
+};
+
+// Periodically polls a DDL backend's transaction and calls BackgroundDdlCallbacks::abort
+// when the transaction is detected as ABORTED (e.g. pg_terminate_backend killed the session).
+// Can be attached to any long-running background DDL operation.
+class DdlRequesterLivenessTask : public MultiStepTableTaskBase,
+                                 public PollTransactionStatusBase {
+ public:
+  static std::shared_ptr<DdlRequesterLivenessTask> CreateAndStartTask(
+        CatalogManager& catalog_manager,
+        scoped_refptr<TableInfo> table,
+        const TransactionMetadata& transaction,
+        BackgroundDdlCallbacks callbacks,
+        std::shared_future<client::YBClient*> client_future,
+        rpc::Messenger& messenger,
+        const LeaderEpoch& epoch);
+  DdlRequesterLivenessTask(
+      CatalogManager& catalog_manager,
+      scoped_refptr<TableInfo> table,
+      const TransactionMetadata& transaction,
+      BackgroundDdlCallbacks callbacks,
+      std::shared_future<client::YBClient*> client_future,
+      rpc::Messenger& messenger,
+      const LeaderEpoch& epoch);
+
+  server::MonitoredTaskType type() const override {
+    return server::MonitoredTaskType::kDdlRequesterLiveness;
+  }
+  std::string type_name() const override { return "DdlRequesterLivenessTask"; }
+  std::string description() const override;
+
+ private:
+  Status FirstStep() override;
+  void TransactionPending() override;
+  void FinishPollTransaction(bool aborted) override;
+  void TaskCompleted(const Status& status) override;
+  Status ValidateRunnable() override;
+  void PerformAbort() override;
+
+  BackgroundDdlCallbacks callbacks_;
 };
 
 }  // namespace master

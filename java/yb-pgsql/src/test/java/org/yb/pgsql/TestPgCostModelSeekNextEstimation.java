@@ -1,6 +1,5 @@
 package org.yb.pgsql;
 
-import static org.junit.Assume.assumeTrue;
 import static org.yb.pgsql.ExplainAnalyzeUtils.NODE_BITMAP_AND;
 import static org.yb.pgsql.ExplainAnalyzeUtils.NODE_BITMAP_INDEX_SCAN;
 import static org.yb.pgsql.ExplainAnalyzeUtils.NODE_BITMAP_OR;
@@ -22,10 +21,10 @@ import org.junit.runner.RunWith;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 import org.yb.YBTestRunner;
-import org.yb.client.TestUtils;
 import org.yb.pgsql.ExplainAnalyzeUtils.MetricsCheckerBuilder;
 import org.yb.pgsql.ExplainAnalyzeUtils.PlanCheckerBuilder;
 import org.yb.pgsql.ExplainAnalyzeUtils.TopLevelCheckerBuilder;
+import org.yb.util.RequiresReleaseBuild;
 import org.yb.util.json.Checkers;
 import org.yb.util.json.JsonUtil;
 import org.yb.util.json.ObjectChecker;
@@ -55,12 +54,13 @@ public class TestPgCostModelSeekNextEstimation extends BasePgSQLTest {
   private static final String T_K2_INDEX_NAME = "t_k2_idx";
   private static final double SEEK_FAULT_TOLERANCE_OFFSET = 1;
   private static final double SEEK_FAULT_TOLERANCE_RATE = 0.2;
-  private static final double SEEK_LOWER_BOUND_FACTOR = 1 - SEEK_FAULT_TOLERANCE_RATE;
-  private static final double SEEK_UPPER_BOUND_FACTOR = 1 + SEEK_FAULT_TOLERANCE_RATE;
-  private static final double NEXT_FAULT_TOLERANCE_OFFSET = 2;
-  private static final double NEXT_FAULT_TOLERANCE_RATE = 0.5;
-  private static final double NEXT_LOWER_BOUND_FACTOR = 1 - NEXT_FAULT_TOLERANCE_RATE;
-  private static final double NEXT_UPPER_BOUND_FACTOR = 1 + NEXT_FAULT_TOLERANCE_RATE;
+  // The estimate is deterministic, so it is checked with a much tighter band than the measured
+  // count whenever the two are decoupled.
+  private static final double SEEK_ESTIMATE_TOLERANCE_RATE = 0.02;
+  private static final double NEXT_PREV_FAULT_TOLERANCE_OFFSET = 2;
+  private static final double NEXT_PREV_FAULT_TOLERANCE_RATE = 0.5;
+  private static final double NEXT_PREV_LOWER_BOUND_FACTOR = 1 - NEXT_PREV_FAULT_TOLERANCE_RATE;
+  private static final double NEXT_PREV_UPPER_BOUND_FACTOR = 1 + NEXT_PREV_FAULT_TOLERANCE_RATE;
   private static final String METRIC_NUM_DB_SEEK = "rocksdb_number_db_seek";
   private static final String METRIC_NUM_DB_NEXT = "rocksdb_number_db_next";
 
@@ -83,18 +83,22 @@ public class TestPgCostModelSeekNextEstimation extends BasePgSQLTest {
   }
 
   private ValueChecker<Double> expectedSeeksRange(double expected_seeks) {
-    double expected_lower_bound = expected_seeks * SEEK_LOWER_BOUND_FACTOR
+    return expectedSeeksRange(expected_seeks, SEEK_FAULT_TOLERANCE_RATE);
+  }
+
+  private ValueChecker<Double> expectedSeeksRange(double expected_seeks, double tolerance_rate) {
+    double expected_lower_bound = expected_seeks * (1 - tolerance_rate)
         - SEEK_FAULT_TOLERANCE_OFFSET;
-    double expected_upper_bound = expected_seeks * SEEK_UPPER_BOUND_FACTOR
+    double expected_upper_bound = expected_seeks * (1 + tolerance_rate)
         + SEEK_FAULT_TOLERANCE_OFFSET;
     return Checkers.closed(expected_lower_bound, expected_upper_bound);
   }
 
-  private ValueChecker<Double> expectedNextsRange(double expected_nexts) {
-    double expected_lower_bound = expected_nexts * NEXT_LOWER_BOUND_FACTOR
-        - NEXT_FAULT_TOLERANCE_OFFSET;
-    double expected_upper_bound = expected_nexts * NEXT_UPPER_BOUND_FACTOR
-        + NEXT_FAULT_TOLERANCE_OFFSET;
+  private ValueChecker<Double> expectedNextsOrPrevsRange(double expected_nexts_or_prevs) {
+    double expected_lower_bound = expected_nexts_or_prevs * NEXT_PREV_LOWER_BOUND_FACTOR
+        - NEXT_PREV_FAULT_TOLERANCE_OFFSET;
+    double expected_upper_bound = expected_nexts_or_prevs * NEXT_PREV_UPPER_BOUND_FACTOR
+        + NEXT_PREV_FAULT_TOLERANCE_OFFSET;
     return Checkers.closed(expected_lower_bound, expected_upper_bound);
   }
 
@@ -189,14 +193,16 @@ public class TestPgCostModelSeekNextEstimation extends BasePgSQLTest {
                   .nodeType(node_type)
                   .relationName(table_name)
                   .indexName(index_name)
-                  .estimatedSeeks(expectedSeeksRange(expected_seeks))
-                  .estimatedNextsAndPrevs(expectedNextsRange(expected_nexts))
+// TODO(#28919): Fix cost model to take into account changes in DocDB seek/next behaviour made by
+// https://github.com/yugabyte/yugabyte-db/issues/28618 and uncomment this line:
+//                   .estimatedSeeks(expectedSeeksRange(expected_seeks))
+                  .estimatedNexts(expectedNextsOrPrevsRange(expected_nexts))
                   .estimatedIndexRoundtrips(expectedRoundtripsRange(expected_index_roundtrips))
                   .estimatedTableRoundtrips(expectedRoundtripsRange(expected_table_roundtrips))
                   .estimatedDocdbResultWidth(Checkers.equal(expected_docdb_result_width))
                   .readMetrics(makeMetricsBuilder()
                     .metric(METRIC_NUM_DB_SEEK, expectedSeeksRange(expected_seeks))
-                    .metric(METRIC_NUM_DB_NEXT, expectedNextsRange(expected_nexts))
+                    .metric(METRIC_NUM_DB_NEXT, expectedNextsOrPrevsRange(expected_nexts))
                     .build())
                   .totalCost(Checkers.greater(0))
                   .build())
@@ -217,10 +223,10 @@ public class TestPgCostModelSeekNextEstimation extends BasePgSQLTest {
       .nodeType(NODE_BITMAP_INDEX_SCAN)
       .indexName(index_name)
       .estimatedSeeks(expectedSeeksRange(expected_seeks))
-      .estimatedNextsAndPrevs(expectedNextsRange(expected_nexts))
+      .estimatedNexts(expectedNextsOrPrevsRange(expected_nexts))
       .readMetrics(makeMetricsBuilder()
         .metric(METRIC_NUM_DB_SEEK, expectedSeeksRange(expected_seeks))
-        .metric(METRIC_NUM_DB_NEXT, expectedNextsRange(expected_nexts))
+        .metric(METRIC_NUM_DB_NEXT, expectedNextsOrPrevsRange(expected_nexts))
         .build())
       .build();
   }
@@ -234,7 +240,7 @@ public class TestPgCostModelSeekNextEstimation extends BasePgSQLTest {
       .nodeType(NODE_BITMAP_INDEX_SCAN)
       .indexName(index_name)
       .estimatedSeeks(expectedSeeksRange(expected_seeks))
-      .estimatedNextsAndPrevs(expectedNextsRange(expected_nexts))
+      .estimatedNexts(expectedNextsOrPrevsRange(expected_nexts))
       .estimatedTableRoundtrips(JsonUtil.absenceCheckerOnNull(null))
       .estimatedIndexRoundtrips(expectedRoundtripsRange(expected_index_roundtrips))
       .build();
@@ -247,20 +253,37 @@ public class TestPgCostModelSeekNextEstimation extends BasePgSQLTest {
       double expected_nexts,
       Integer expected_docdb_result_width,
       ObjectChecker bitmap_index_checker) throws Exception {
+    testSeekAndNextEstimationBitmapScanHelper(stmt, query, table_name, expected_seeks,
+        expected_seeks, expected_nexts, expected_docdb_result_width, bitmap_index_checker);
+  }
+
+  // TODO(#28919): Fix cost model to take into account the seeks DocDB saves by using nexts
+  // instead, and drop expected_actual_seeks, which decouples the measured seek count from the
+  // estimate while the model does not account for those savings.
+  private void testSeekAndNextEstimationBitmapScanHelper(
+      Statement stmt, String query,
+      String table_name,
+      double expected_seeks,
+      double expected_actual_seeks,
+      double expected_nexts,
+      Integer expected_docdb_result_width,
+      ObjectChecker bitmap_index_checker) throws Exception {
     try {
       testExplainDebug(stmt, query,
           makeTopLevelBuilder()
               .plan(makePlanBuilder()
                   .nodeType(NODE_YB_BITMAP_TABLE_SCAN)
                   .relationName(table_name)
-                  .estimatedSeeks(expectedSeeksRange(expected_seeks))
+                  .estimatedSeeks(expected_actual_seeks == expected_seeks
+                      ? expectedSeeksRange(expected_seeks)
+                      : expectedSeeksRange(expected_seeks, SEEK_ESTIMATE_TOLERANCE_RATE))
 // TODO(#28919): Fix cost model to take into account changes in DocDB seek/next behaviour made by
 // https://github.com/yugabyte/yugabyte-db/issues/28616 and uncomment this line:
-//                   .estimatedNextsAndPrevs(expectedNextsRange(expected_nexts))
+//                   .estimatedNexts(expectedNextsOrPrevsRange(expected_nexts))
                   .estimatedDocdbResultWidth(Checkers.equal(expected_docdb_result_width))
                   .readMetrics(makeMetricsBuilder()
-                    .metric(METRIC_NUM_DB_SEEK, expectedSeeksRange(expected_seeks))
-                    .metric(METRIC_NUM_DB_NEXT, expectedNextsRange(expected_nexts))
+                    .metric(METRIC_NUM_DB_SEEK, expectedSeeksRange(expected_actual_seeks))
+                    .metric(METRIC_NUM_DB_NEXT, expectedNextsOrPrevsRange(expected_nexts))
                     .build())
                   .plans(bitmap_index_checker)
                   .build())
@@ -287,7 +310,7 @@ public class TestPgCostModelSeekNextEstimation extends BasePgSQLTest {
                   .nodeType(NODE_YB_BITMAP_TABLE_SCAN)
                   .relationName(table_name)
                   .estimatedSeeks(expectedSeeksRange(expected_seeks))
-                  .estimatedNextsAndPrevs(expectedNextsRange(expected_nexts))
+                  .estimatedNexts(expectedNextsOrPrevsRange(expected_nexts))
                   .estimatedDocdbResultWidth(Checkers.equal(expected_docdb_result_width))
                   .totalCost(Checkers.greater(0))
                   .plans(bitmap_index_checker)
@@ -318,7 +341,7 @@ public class TestPgCostModelSeekNextEstimation extends BasePgSQLTest {
                   .relationName(table_name)
                   .indexName(index_name)
                   .estimatedSeeks(expectedSeeksRange(expected_seeks))
-                  .estimatedNextsAndPrevs(expectedNextsRange(expected_nexts))
+                  .estimatedNexts(expectedNextsOrPrevsRange(expected_nexts))
                   .estimatedIndexRoundtrips(expectedRoundtripsRange(expected_index_roundtrips))
                   .estimatedTableRoundtrips(expectedRoundtripsRange(expected_table_roundtrips))
                   .estimatedDocdbResultWidth(Checkers.equal(expected_docdb_result_width))
@@ -346,12 +369,12 @@ public class TestPgCostModelSeekNextEstimation extends BasePgSQLTest {
                   .nodeType(NODE_SEQ_SCAN)
                   .relationName(table_name)
                   .estimatedSeeks(expectedSeeksRange(expected_seeks))
-                  .estimatedNextsAndPrevs(expectedNextsRange(expected_nexts))
+                  .estimatedNexts(expectedNextsOrPrevsRange(expected_nexts))
                   .estimatedIndexRoundtrips(expectedRoundtripsRange(0))
                   .estimatedTableRoundtrips(expectedRoundtripsRange(expected_table_roundtrips))
                   .estimatedDocdbResultWidth(Checkers.equal(expected_docdb_result_width))
                   .readMetrics(makeMetricsBuilder()
-                    .metric(METRIC_NUM_DB_NEXT, expectedNextsRange(expected_nexts))
+                    .metric(METRIC_NUM_DB_NEXT, expectedNextsOrPrevsRange(expected_nexts))
                     .metric(METRIC_NUM_DB_SEEK, expectedSeeksRange(expected_seeks))
                     .build())
                   .totalCost(Checkers.greater(0))
@@ -378,7 +401,7 @@ public class TestPgCostModelSeekNextEstimation extends BasePgSQLTest {
                   .nodeType(NODE_SEQ_SCAN)
                   .relationName(table_name)
                   .estimatedSeeks(expectedSeeksRange(expected_seeks))
-                  .estimatedNextsAndPrevs(expectedNextsRange(expected_nexts))
+                  .estimatedNexts(expectedNextsOrPrevsRange(expected_nexts))
                   .estimatedTableRoundtrips(expectedRoundtripsRange(expected_table_roundtrips))
                   .estimatedDocdbResultWidth(Checkers.equal(expected_docdb_result_width))
                   .totalCost(Checkers.greater(0))
@@ -409,14 +432,14 @@ public class TestPgCostModelSeekNextEstimation extends BasePgSQLTest {
                           .relationName(outer_table_name)
                           .nodeType(outer_table_scan_type)
                           .estimatedSeeks(expectedSeeksRange(outer_expected_seeks))
-                          .estimatedNextsAndPrevs(expectedNextsRange(outer_expected_nexts))
+                          .estimatedNexts(expectedNextsOrPrevsRange(outer_expected_nexts))
                           .totalCost(Checkers.greater(0))
                           .build(),
                       makePlanBuilder()
                           .relationName(inner_table_name)
                           .nodeType(inner_table_scan_type)
                           .estimatedSeeks(expectedSeeksRange(inner_expected_seeks))
-                          .estimatedNextsAndPrevs(expectedNextsRange(inner_expected_nexts))
+                          .estimatedNexts(expectedNextsOrPrevsRange(inner_expected_nexts))
                           .totalCost(Checkers.greater(0))
                           .build())
                       .build())
@@ -736,13 +759,13 @@ public class TestPgCostModelSeekNextEstimation extends BasePgSQLTest {
       testSeekAndNextEstimationIndexScanHelper(stmt,
         String.format("/*+IndexScan(%s %s)*/ SELECT * FROM %s "
         + "WHERE k1 < 10 /* t5 query 1 */", T5_NAME, T5_K1_INDEX_NAME, T5_NAME),
-        T5_NAME, T5_K1_INDEX_NAME, 178, 384, 1, 1, 10);
+        T5_NAME, T5_K1_INDEX_NAME, 120, 384, 1, 1, 10);
     }
   }
 
   @Test
+  @RequiresReleaseBuild // BitmapScan has much fewer nexts in fastdebug (#22052)
   public void testSeekNextEstimationBitmapScan() throws Exception {
-    assumeTrue("BitmapScan has much fewer nexts in fastdebug (#22052)", TestUtils.isReleaseBuild());
 
     // (DB-12674) Allow tests to run in round-robin allocation mode when
     // using a pool of warmed up connections to allow for deterministic results.
@@ -788,7 +811,7 @@ public class TestPgCostModelSeekNextEstimation extends BasePgSQLTest {
         T4_NAME, 6400, 6540, 20, makeBitmapIndexScanChecker(T4_INDEX_NAME, 22, 6436));
       testSeekAndNextEstimationBitmapScanHelper(stmt, String.format("/*+BitmapScan(%s)*/ SELECT * "
         + "FROM %s WHERE k1 >= 4 and k1 < 14", T1_NAME, T1_NAME),
-        T1_NAME, 10, 30, 5, makeBitmapIndexScanChecker(T1_INDEX_NAME, 1, 10));
+        T1_NAME, 10, 10, 5, makeBitmapIndexScanChecker(T1_INDEX_NAME, 1, 10));
       testSeekAndNextEstimationBitmapScanHelper(stmt, String.format("/*+BitmapScan(%s)*/ SELECT * "
         + "FROM %s WHERE k1 >= 4 and k1 < 14", T2_NAME, T2_NAME),
         T2_NAME, 200, 220, 10, makeBitmapIndexScanChecker(T2_INDEX_NAME, 1, 200));
@@ -871,58 +894,58 @@ public class TestPgCostModelSeekNextEstimation extends BasePgSQLTest {
       final String query = "/*+ BitmapScan(t) */ SELECT * FROM %s AS t WHERE %s";
       testSeekAndNextEstimationBitmapScanHelper_IgnoreActualResults(stmt,
         String.format(query, T2_NAME, "k1 IN (4, 8, 12) OR k2 IN (4, 8, 12)"),
-        T2_NAME, 111, 333, 10,
+        T2_NAME, 111, 111, 10,
         makePlanBuilder().nodeType(NODE_BITMAP_OR).plans(
-          makeBitmapIndexScanChecker_IgnoreActualResults(T2_INDEX_NAME, 3, 68, 1),
-          makeBitmapIndexScanChecker_IgnoreActualResults(T2_INDEX_NAME, 80, 162, 1)).build());
+          makeBitmapIndexScanChecker_IgnoreActualResults(T2_INDEX_NAME, 3, 66, 1),
+          makeBitmapIndexScanChecker_IgnoreActualResults(T2_INDEX_NAME, 80, 160, 1)).build());
 
       testSeekAndNextEstimationBitmapScanHelper_IgnoreActualResults(stmt,
         String.format(query, T2_NAME, "k1 < 2 OR k2 < 4"),
-        T2_NAME, 77, 231, 10,
+        T2_NAME, 77, 77, 10,
         makePlanBuilder().nodeType(NODE_BITMAP_OR).plans(
-          makeBitmapIndexScanChecker_IgnoreActualResults(T2_INDEX_NAME, 1, 22, 1),
-          makeBitmapIndexScanChecker_IgnoreActualResults(T2_INDEX_NAME, 20, 102, 1)).build());
+          makeBitmapIndexScanChecker_IgnoreActualResults(T2_INDEX_NAME, 1, 20, 1),
+          makeBitmapIndexScanChecker_IgnoreActualResults(T2_INDEX_NAME, 20, 100, 1)).build());
 
       testSeekAndNextEstimationBitmapScanHelper_IgnoreActualResults(stmt,
         String.format(query, T4_NAME, "k1 IN (4, 8, 12) OR k2 IN (4, 8, 12)"),
-        T4_NAME, 44400, 133200, 20,
+        T4_NAME, 44430, 44387, 20,
         makePlanBuilder().nodeType(NODE_BITMAP_OR).plans(
-          makeBitmapIndexScanChecker_IgnoreActualResults(T4_INDEX_NAME, 10, 24000, 1),
+          makeBitmapIndexScanChecker_IgnoreActualResults(T4_INDEX_NAME, 26, 24000, 1),
           makeBitmapIndexScanChecker_IgnoreActualResults(T4_INDEX_NAME, 86, 24000, 1)).build());
 
       testSeekAndNextEstimationBitmapScanHelper_IgnoreActualResults(stmt,
         String.format(query, T4_NAME, "k1 IN (4, 8, 12) OR k3 IN (4, 8, 12)"),
-        T4_NAME, 44400, 133200, 20,
+        T4_NAME, 44353, 44310, 20,
         makePlanBuilder().nodeType(NODE_BITMAP_OR).plans(
-          makeBitmapIndexScanChecker_IgnoreActualResults(T4_INDEX_NAME, 10, 24000, 1),
+          makeBitmapIndexScanChecker_IgnoreActualResults(T4_INDEX_NAME, 26, 24000, 1),
           makeBitmapIndexScanChecker_IgnoreActualResults(T4_INDEX_NAME, 1600, 24000, 1)).build());
 
       testSeekAndNextEstimationBitmapScanHelper_IgnoreActualResults(stmt,
         String.format(query, T4_NAME, "k1 IN (4, 8, 12) OR k4 IN (4, 8, 12)"),
-        T4_NAME, 44400, 133200, 20,
+        T4_NAME, 44185, 44142, 20,
         makePlanBuilder().nodeType(NODE_BITMAP_OR).plans(
-          makeBitmapIndexScanChecker_IgnoreActualResults(T4_INDEX_NAME, 10, 24000, 1),
+          makeBitmapIndexScanChecker_IgnoreActualResults(T4_INDEX_NAME, 26, 24000, 1),
           makeBitmapIndexScanChecker_IgnoreActualResults(T4_INDEX_NAME, 32000, 88250, 1)).build());
 
       testSeekAndNextEstimationBitmapScanHelper_IgnoreActualResults(stmt,
         String.format(query, T4_NAME, "k1 < 2 OR k2 < 4"),
-        T4_NAME, 30800, 92400, 20,
+        T4_NAME, 30906, 30876, 20,
         makePlanBuilder().nodeType(NODE_BITMAP_OR).plans(
-          makeBitmapIndexScanChecker_IgnoreActualResults(T4_INDEX_NAME, 2, 8000, 1),
-          makeBitmapIndexScanChecker_IgnoreActualResults(T4_INDEX_NAME, 20, 24000, 1)).build());
+          makeBitmapIndexScanChecker_IgnoreActualResults(T4_INDEX_NAME, 8, 8000, 1),
+          makeBitmapIndexScanChecker_IgnoreActualResults(T4_INDEX_NAME, 43, 24000, 1)).build());
 
       testSeekAndNextEstimationBitmapScanHelper_IgnoreActualResults(stmt,
         String.format(query, T4_NAME, "k1 < 2 OR k3 < 4"),
-        T4_NAME, 30800, 92400, 20,
+        T4_NAME, 31078, 31048, 20,
         makePlanBuilder().nodeType(NODE_BITMAP_OR).plans(
-          makeBitmapIndexScanChecker_IgnoreActualResults(T4_INDEX_NAME, 2, 8000, 1),
+          makeBitmapIndexScanChecker_IgnoreActualResults(T4_INDEX_NAME, 8, 8000, 1),
           makeBitmapIndexScanChecker_IgnoreActualResults(T4_INDEX_NAME, 400, 24000, 1)).build());
 
       testSeekAndNextEstimationBitmapScanHelper_IgnoreActualResults(stmt,
         String.format(query, T4_NAME, "k1 < 2 OR k4 < 4"),
-        T4_NAME, 30800, 92400, 20,
+        T4_NAME, 30382, 30353, 20,
         makePlanBuilder().nodeType(NODE_BITMAP_OR).plans(
-          makeBitmapIndexScanChecker_IgnoreActualResults(T4_INDEX_NAME, 2, 8000, 1),
+          makeBitmapIndexScanChecker_IgnoreActualResults(T4_INDEX_NAME, 8, 8000, 1),
           makeBitmapIndexScanChecker_IgnoreActualResults(T4_INDEX_NAME, 8000, 40000, 1)).build());
 
       // Secondary index on both colocated and non-colocated table.
@@ -932,7 +955,7 @@ public class TestPgCostModelSeekNextEstimation extends BasePgSQLTest {
 
       testSeekAndNextEstimationBitmapScanHelper_IgnoreActualResults(stmt,
         String.format(query, T2_NO_PKEY_NAME, "k1 <= 4 OR k2 IN (1, 5, 10, 15, 20)"),
-        T2_NO_PKEY_NAME, 160, 480, 10,
+        T2_NO_PKEY_NAME, 160, 160, 10,
         makePlanBuilder().nodeType(NODE_BITMAP_OR).plans(
           makeBitmapIndexScanChecker_IgnoreActualResults(T2_NO_PKEY_SINDEX_K1_NAME,
                                                          8, 80, 8),
@@ -941,12 +964,14 @@ public class TestPgCostModelSeekNextEstimation extends BasePgSQLTest {
 
       testSeekAndNextEstimationBitmapScanHelper_IgnoreActualResults(stmt,
         String.format(query, T5_NAME, "k1 <= 4 OR k2 IN (1, 5, 10, 15, 20)"),
-        T5_NAME, 160, 480, 10,
+        T5_NAME, 160, 160, 10,
         makePlanBuilder().nodeType(NODE_BITMAP_OR).plans(
           makeBitmapIndexScanChecker_IgnoreActualResults(T5_K1_INDEX_NAME,
                                                          8, 80, 8),
           makeBitmapIndexScanChecker_IgnoreActualResults(T5_K2_INDEX_NAME,
                                                          14, 105, 10)).build());
+      stmt.execute("reset yb_fetch_row_limit");
+      stmt.execute("reset yb_fetch_size_limit");
     }
   }
 
@@ -966,6 +991,10 @@ public class TestPgCostModelSeekNextEstimation extends BasePgSQLTest {
       + "generate_series(1, 100) s2", T_NO_PKEY_NAME));
       stmt.execute(String.format("ANALYZE %s", T_NO_PKEY_NAME));
 
+      // Unlimited fetch size to minimize pagination costs discouraging multi scan node bitmap plans
+      stmt.execute("SET yb_fetch_row_limit = 0");
+      stmt.execute("SET yb_fetch_size_limit = 0");
+
       final String query = "/*+ BitmapScan(t) */ SELECT * FROM %s AS t WHERE %s";
       testSeekAndNextEstimationBitmapScanHelper(stmt,
         String.format(query, T_NO_PKEY_NAME, "k1 <= 1 AND k2 <= 1"),
@@ -974,7 +1003,7 @@ public class TestPgCostModelSeekNextEstimation extends BasePgSQLTest {
 
       testSeekAndNextEstimationBitmapScanHelper(stmt,
         String.format(query, T_NO_PKEY_NAME, "k1 <= 2 AND k2 <= 2"),
-        T_NO_PKEY_NAME, 200, 220, 10,
+        T_NO_PKEY_NAME, 200, 200, 10,
         makePlanBuilder().nodeType(NODE_BITMAP_INDEX_SCAN).build());
 
       testSeekAndNextEstimationBitmapScanHelper(stmt,
@@ -994,12 +1023,16 @@ public class TestPgCostModelSeekNextEstimation extends BasePgSQLTest {
 
       testSeekAndNextEstimationBitmapScanHelper(stmt,
         String.format(query, T_NO_PKEY_NAME, "k1 <= 40 AND k2 <= 40"),
-        T_NO_PKEY_NAME, 1600, 1640, 10,
-        makePlanBuilder().nodeType(NODE_BITMAP_AND).build());
+        T_NO_PKEY_NAME, 4080, 4000, 10,
+        makePlanBuilder().nodeType(NODE_BITMAP_INDEX_SCAN).build());
 
       testSeekAndNextEstimationBitmapScanHelper(stmt,
         String.format(query, T_NO_PKEY_NAME, "k1 <= 80 AND k2 <= 80"),
-        T_NO_PKEY_NAME, 8000, 8160, 10,
+        // TODO(#28919): The estimate is 8000, one seek per ybctid, but DocDB uses nexts instead of
+        // a seek when the next ybctid is 2 or 3 rows ahead in key order, which at this 80% density
+        // saves 19.2% of the seeks: 6464 = 8000 * (1 - 0.192). Gaps of 1 row are not saved because
+        // of #28635, which has to land before the model is fixed.
+        T_NO_PKEY_NAME, 8000, 6464, 8160, 10,
         makePlanBuilder().nodeType(NODE_BITMAP_INDEX_SCAN).build());
 
       // If the two sets of ybctids are not similar sizes, it doesn't make sense
@@ -1014,6 +1047,9 @@ public class TestPgCostModelSeekNextEstimation extends BasePgSQLTest {
         String.format(query, T_NO_PKEY_NAME, "k1 <= 20 AND k2 <= 10"),
         T_NO_PKEY_NAME, 1000, 1020, 10,
         makePlanBuilder().nodeType(NODE_BITMAP_INDEX_SCAN).indexName(T_K2_INDEX_NAME).build());
+
+      stmt.execute("RESET yb_fetch_row_limit");
+      stmt.execute("RESET yb_fetch_size_limit");
     }
   }
 
@@ -1296,13 +1332,20 @@ public class TestPgCostModelSeekNextEstimation extends BasePgSQLTest {
         "t1_26462", NODE_INDEX_SCAN, 10.0, 10000.0,
         "t2_26462", NODE_INDEX_SCAN, 1024.0, 2048.0);
 
+      /*
+       * A two-column key is batched as one row comparison and estimated at one
+       * target per tuple of the batch: 1024 seeks and 2048 nexts in the index,
+       * and a seek and a next in the table for each of the 1024 rows the batch
+       * matches.  The scan walks the batch's consecutive index entries with
+       * nexts, so it takes about 1000 fewer seeks and nexts than estimated.
+       */
       testSeekAndNextEstimationJoinHelper_IgnoreActualResults(stmt,
         "/*+ YbBatchedNL(t1_26462 t2_26462) IndexScan(t1_26462 t1_26462_idx) "
         + "IndexScan(t2_26462 t2_26462_idx) */ SELECT * FROM t1_26462 JOIN t2_26462 "
         + "ON t1_26462.k1 = t2_26462.k1 AND t1_26462.k2 = t2_26462.k2;",
         NODE_YB_BATCHED_NESTED_LOOP,
         "t1_26462", NODE_INDEX_SCAN, 10010.0, 20000.0,
-        "t2_26462", NODE_INDEX_SCAN, 1024.0, 2048.0);
+        "t2_26462", NODE_INDEX_SCAN, 2048.0, 3072.0);
 
       testSeekAndNextEstimationJoinHelper_IgnoreActualResults(stmt,
         "/*+ YbBatchedNL(t1_26462 t2_26462) IndexScan(t1_26462 t1_26462_idx) "
@@ -1310,7 +1353,7 @@ public class TestPgCostModelSeekNextEstimation extends BasePgSQLTest {
         + "ON ROW(t1_26462.k1, t1_26462.k2) = ROW(t2_26462.k1, t2_26462.k2);",
         NODE_YB_BATCHED_NESTED_LOOP,
         "t1_26462", NODE_INDEX_SCAN, 10010.0, 20000.0,
-        "t2_26462", NODE_INDEX_SCAN, 1024.0, 2048.0);
+        "t2_26462", NODE_INDEX_SCAN, 2048.0, 3072.0);
     }
   }
 

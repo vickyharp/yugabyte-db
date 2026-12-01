@@ -62,6 +62,7 @@ class LibPqTestBase : public PgWrapperTestBase {
       CoarseTimePoint deadline = CoarseMonoClock::Now() + MonoDelta::FromSeconds(10),
       bool simple_query_protocol = false);
   Result<PGConn> ConnectToDBWithReplication(const std::string& db_name);
+  Status WaitForListenNotifyBootstrap();
   void SerializableColoringHelper(int min_duration_seconds = 0);
   static bool TransactionalFailure(const Status& status);
   static Status BumpCatalogVersion(int num_bumps, PGConn* conn,
@@ -69,7 +70,7 @@ class LibPqTestBase : public PgWrapperTestBase {
   static void UpdateMiniClusterFailOnConflict(ExternalMiniClusterOptions* options);
   static std::vector<YsqlMetric> ParsePrometheusMetrics(const std::string& metrics_output);
   static std::vector<YsqlMetric> ParseJsonMetrics(const std::string& metrics_output);
-  std::vector<YsqlMetric> GetJsonMetrics();
+  std::vector<YsqlMetric> GetJsonMetrics(size_t ts_idx = 0);
   std::vector<YsqlMetric> GetPrometheusMetrics();
   static int64_t GetMetricValue(
       const std::vector<YsqlMetric>& metrics,

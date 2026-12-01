@@ -7,6 +7,8 @@ import com.google.common.collect.Iterables;
 import com.yugabyte.yw.commissioner.BaseTaskDependencies;
 import com.yugabyte.yw.commissioner.Common.CloudType;
 import com.yugabyte.yw.commissioner.tasks.UniverseDefinitionTaskBase;
+import com.yugabyte.yw.common.Util;
+import com.yugabyte.yw.common.config.UniverseConfKeys;
 import com.yugabyte.yw.forms.UniverseDefinitionTaskParams;
 import com.yugabyte.yw.forms.UniverseDefinitionTaskParams.Cluster;
 import com.yugabyte.yw.forms.UniverseDefinitionTaskParams.UserIntent;
@@ -88,9 +90,9 @@ public class ValidateNodeDiskSize extends UniverseDefinitionTaskBase {
   }
 
   private double fetchAvgDiskUsedSize(
-      CloudType cloudType, ServerType serverType, int numCurrentNodes) {
+      boolean isKubernetes, ServerType serverType, int numCurrentNodes) {
     String query;
-    if (cloudType == CloudType.kubernetes) {
+    if (isKubernetes) {
       query =
           String.format(
               DB_DISK_USAGE_QUERY_FORMAT_K8S,
@@ -129,7 +131,7 @@ public class ValidateNodeDiskSize extends UniverseDefinitionTaskBase {
       throw new RuntimeException(errMsg);
     }
     double size = pair.getRight();
-    if (cloudType == CloudType.kubernetes) {
+    if (isKubernetes) {
       size /= numCurrentNodes;
     }
     return size;
@@ -177,7 +179,8 @@ public class ValidateNodeDiskSize extends UniverseDefinitionTaskBase {
   }
 
   private void validateNodeDiskSize(Cluster cluster, ServerType serverType) {
-    CloudType cloudType = cluster.userIntent.providerType;
+    boolean isKubernetes = Util.isKubernetesBased(cluster);
+
     Function<NodeDetails, Boolean> serverTypeFilter =
         (nD) ->
             serverType.equals(ServerType.EITHER)
@@ -193,7 +196,7 @@ public class ValidateNodeDiskSize extends UniverseDefinitionTaskBase {
     int totalTargetNodes =
         (int) clusterNodes.stream().filter(n -> n.state != NodeState.ToBeRemoved).count();
 
-    double avgCurrentDiskUsage = fetchAvgDiskUsedSize(cloudType, serverType, totalCurrentNodes);
+    double avgCurrentDiskUsage = fetchAvgDiskUsedSize(isKubernetes, serverType, totalCurrentNodes);
     if (avgCurrentDiskUsage == 0.0) {
       log.info("Average disk usage is 0.00 GB. Skipping disk validation");
       return;
@@ -204,15 +207,33 @@ public class ValidateNodeDiskSize extends UniverseDefinitionTaskBase {
         (totalCurrentDiskUsage * taskParams().targetDiskUsagePercentage) / 100;
     // Additional disk size needed to distribute the surplus.
     double additionalDiskSizeNeeded = totalTargetDiskSizeNeeded - totalTargetDiskUsage;
+
+    log.info(
+        "For {}: current nodes: {}, target nodes: {}, average disk usage: {}, total current disk"
+            + " usage: {}, total target disk usage: {}, total target disk size needed: {},"
+            + " additional disk size needed: {}",
+        serverType,
+        totalCurrentNodes,
+        totalTargetNodes,
+        avgCurrentDiskUsage,
+        totalCurrentDiskUsage,
+        totalTargetDiskUsage,
+        totalTargetDiskSizeNeeded,
+        additionalDiskSizeNeeded);
     double avgDiskFreeSize = 0.0;
-    if (cloudType == CloudType.onprem) {
+    if (cluster.userIntent.getAllCloudTypes().contains(CloudType.onprem)) {
       // Fetch the average free disk size per node. ToBeAdded nodes are automatically excluded as
       // they do not belong to the universe as this is run before freezing.
       Map<String, Set<String>> rootMounts =
           getOnpremNodeMountPoints(
-              cluster, n -> serverTypeFilter.apply(n) && n.state != NodeState.ToBeAdded);
+              cluster,
+              n ->
+                  serverTypeFilter.apply(n)
+                      && n.state != NodeState.ToBeAdded
+                      && cluster.getProviderCloudType(n) == CloudType.onprem);
       log.debug("Root mount points are {}", rootMounts);
       avgDiskFreeSize = fetchAvgDiskFreeSize(rootMounts);
+      log.info("Average free disk size for on-prem nodes is {} GB", avgDiskFreeSize);
     }
     // If the volumes already have some non-db data, total disk size cannot be used to compare.
     // It is better to compare the additional required disk size against the total free size.
@@ -221,6 +242,7 @@ public class ValidateNodeDiskSize extends UniverseDefinitionTaskBase {
       if (node.state == NodeState.ToBeRemoved) {
         continue;
       }
+      CloudType cloudType = cluster.getProviderCloudType(node);
       if (node.state == NodeState.ToBeAdded) {
         // For cloud, get the size from the config as this can change.
         // For on-prem, average usage is added to the average free to arrive at the total estimate.
@@ -229,11 +251,20 @@ public class ValidateNodeDiskSize extends UniverseDefinitionTaskBase {
                 ? (avgDiskFreeSize + avgCurrentDiskUsage)
                 : fetchDiskSizeLocally(cluster, node);
       } else {
-        // Free size can become -ve if it is a downsize.
-        totalTargetDiskFreeSize +=
+        double freeDiskSize =
             (cloudType == CloudType.onprem)
                 ? avgDiskFreeSize
-                : (fetchDiskSizeLocally(cluster, node) - avgCurrentDiskUsage);
+                : fetchDiskSizeLocally(cluster, node) - avgCurrentDiskUsage;
+        if (freeDiskSize < 0) {
+          // Free size can become -ve if it is a downsize.
+          log.warn(
+              "For node {} (cloud = {}): Free disk size is negative ({} GB). This can happen if"
+                  + " metrics report a higher average disk usage than the actual disk size",
+              node.getNodeName(),
+              cloudType,
+              freeDiskSize);
+        }
+        totalTargetDiskFreeSize += freeDiskSize;
       }
     }
     String msg =
@@ -244,16 +275,23 @@ public class ValidateNodeDiskSize extends UniverseDefinitionTaskBase {
     if (additionalDiskSizeNeeded > totalTargetDiskFreeSize) {
       String errMsg =
           String.format(
-              "For %s: Additional disk size of %,.2f GB is needed, but only %,.2f GB is available",
-              serverType, additionalDiskSizeNeeded, Math.max(0.0, totalTargetDiskFreeSize));
+              "For %s: Additional disk size of %,.2f GB is needed, but only %,.2f GB is available."
+                  + " If metrics are inflated, this can happen. To disable this check, set the"
+                  + " runtime config %s to 0",
+              serverType,
+              additionalDiskSizeNeeded,
+              Math.max(0.0, totalTargetDiskFreeSize),
+              UniverseConfKeys.targetNodeDiskUsagePercentage.getKey());
       throw new RuntimeException(errMsg);
     }
   }
 
   private double fetchDiskSizeLocally(Cluster cluster, NodeDetails node) {
     // The method getDeviceInfoForNode takes care of dedicated masters case
-    DeviceInfo deviceInfo = cluster.userIntent.getDeviceInfoForNode(node);
-    return deviceInfo.volumeSize == null ? -1.0 : deviceInfo.volumeSize;
+    DeviceInfo deviceInfo = cluster.userIntent.evaluateDeviceInfoForNode(node);
+    double diskSize = deviceInfo.volumeSize == null ? -1.0 : deviceInfo.volumeSize;
+    log.info("Disk size for node {} is {} GB", node.getNodeName(), diskSize);
+    return diskSize;
   }
 
   private Map<String, Set<String>> getOnpremNodeMountPoints(
@@ -264,7 +302,7 @@ public class ValidateNodeDiskSize extends UniverseDefinitionTaskBase {
         .forEach(
             n -> {
               UserIntent userIntent = taskParams().getClusterByUuid(n.placementUuid).userIntent;
-              DeviceInfo deviceInfo = userIntent.getDeviceInfoForNode(n);
+              DeviceInfo deviceInfo = userIntent.evaluateDeviceInfoForNode(n);
               if (deviceInfo != null && StringUtils.isNotEmpty(deviceInfo.mountPoints)) {
                 nodeMountPoints.put(
                     n.getNodeName(),
@@ -279,9 +317,8 @@ public class ValidateNodeDiskSize extends UniverseDefinitionTaskBase {
   @Override
   public void run() {
     Cluster cluster = taskParams().getClusterByUuid(taskParams().clusterUuid);
-    CloudType cloudType = cluster.userIntent.providerType;
     boolean isDedicated = cluster.userIntent.dedicatedNodes;
-    if ((cloudType == CloudType.kubernetes) || isDedicated) {
+    if (Util.isKubernetesBased(cluster) || isDedicated) {
       if (taskParams().mastersChanged) {
         validateNodeDiskSize(cluster, ServerType.MASTER);
       }

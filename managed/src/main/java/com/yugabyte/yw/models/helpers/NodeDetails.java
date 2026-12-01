@@ -13,11 +13,13 @@ import static com.yugabyte.yw.common.NodeActionType.REMOVE;
 import static com.yugabyte.yw.common.NodeActionType.REPLACE;
 import static com.yugabyte.yw.common.NodeActionType.REPROVISION;
 import static com.yugabyte.yw.common.NodeActionType.START;
+import static com.yugabyte.yw.common.NodeActionType.START_MASTER;
 import static com.yugabyte.yw.common.NodeActionType.STOP;
 
 import com.fasterxml.jackson.annotation.JsonFormat;
 import com.fasterxml.jackson.annotation.JsonIgnore;
 import com.fasterxml.jackson.annotation.JsonIgnoreProperties;
+import com.fasterxml.jackson.annotation.JsonInclude;
 import com.google.common.collect.ImmutableSet;
 import com.yugabyte.yw.commissioner.tasks.UniverseTaskBase;
 import com.yugabyte.yw.commissioner.tasks.UniverseTaskBase.ServerType;
@@ -30,6 +32,7 @@ import io.swagger.annotations.ApiModelProperty.AccessMode;
 import java.util.Arrays;
 import java.util.Date;
 import java.util.LinkedHashSet;
+import java.util.Map;
 import java.util.Set;
 import java.util.UUID;
 import java.util.stream.Collectors;
@@ -98,6 +101,15 @@ public class NodeDetails {
   @ApiModelProperty(hidden = true, value = "YbaApi Internal. OSS migration pending for this node")
   public boolean migrationPending;
 
+  // Mount path to filesystem UUID of the data disks, read from /etc/fstab before a VM image upgrade
+  // replaces the root volume, whose new fstab doesn't have them. A retry or rerun reuses it only
+  // while the node is in state VMImageUpgrade, to remount the disks on a node that may already be
+  // on its new root volume; it's cleared once the node's upgrade finishes. Not cloned: the UUIDs
+  // belong to this node's disks.
+  @ApiModelProperty(hidden = true, value = "YbaApi Internal. Data disk mount path to fs UUID")
+  @JsonInclude(JsonInclude.Include.NON_NULL)
+  public Map<String, String> pathToUUIDMapping;
+
   // Possible states in which this node can exist.
   public enum NodeState {
     // Set when a new node needs to be added into a Universe and has not yet been created.
@@ -128,7 +140,7 @@ public class NodeDetails {
     UpdateGFlags(),
     // Set after all the services (master, tserver, etc) on a node are successfully running.
     // Setting state to Live must be towards the end as ADD cannot be an option here.
-    Live(STOP, REMOVE, QUERY, REBOOT, HARD_REBOOT, REPLACE, DECOMMISSION),
+    Live(STOP, REMOVE, QUERY, REBOOT, HARD_REBOOT, REPLACE, DECOMMISSION, START_MASTER),
     // Set when node is about to enter the stopped state.
     // The actions in Live state should apply because of the transition from Live to Stopping.
     Stopping(STOP, REMOVE),
@@ -283,6 +295,24 @@ public class NodeDetails {
   @ApiModelProperty(value = "Node exporter port")
   public int nodeExporterPort = 9300;
 
+  /** Systemd scope node_exporter runs in on a node. */
+  public enum NodeExporterSystemdLevel {
+    // Root-level unit running as prometheus, laid out by YBA versions before 2026.2.
+    ROOT,
+    // Unit in the DB user's systemd scope, the only layout that can serve TLS.
+    USER
+  }
+
+  // Unset on nodes laid out before this field existed. Only USER counts towards exporter TLS, so
+  // their universe stays on plain HTTP until the node is recorded as USER. Not cloned: a new node's
+  // layout is known only once it is provisioned.
+  @ApiModelProperty(
+      value =
+          "YbaApi Internal. Systemd scope of node_exporter on this node: ROOT or USER. Unset if"
+              + " not known.")
+  @YbaApi(visibility = YbaApiVisibility.INTERNAL, sinceYBAVersion = "2026.2.0.0")
+  public NodeExporterSystemdLevel nodeExporterSystemdLevel;
+
   @ApiModelProperty(value = "Otel collector metrics port")
   public int otelCollectorMetricsPort = 8889;
 
@@ -406,6 +436,11 @@ public class NodeDetails {
     }
   }
 
+  /**
+   * This checks the status of the VM or the pod.
+   *
+   * @return true if the node is running, false otherwise.
+   */
   @JsonIgnore
   public boolean isNodeRunning() {
     return !(state == NodeState.Unreachable
@@ -415,7 +450,9 @@ public class NodeDetails {
         || state == NodeState.BeingDecommissioned
         || state == NodeState.Decommissioned
         || state == NodeState.Terminating
-        || state == NodeState.Terminated);
+        || state == NodeState.Terminated
+        || state == NodeState.InstanceStopping
+        || state == NodeState.InstanceStopped);
   }
 
   @JsonIgnore
@@ -425,6 +462,11 @@ public class NodeDetails {
         || state == NodeState.Terminated;
   }
 
+  /**
+   * Checks if the node is active based on the DB processes. VM may still be running.
+   *
+   * @return true if the node is active, false otherwise.
+   */
   @JsonIgnore
   public boolean isActive() {
     // TODO For some reason ToBeAdded node is treated as 'Active', which it's not the case.

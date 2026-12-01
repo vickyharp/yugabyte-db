@@ -1,4 +1,5 @@
 import { useContext, useRef } from 'react';
+import { useTranslation } from 'react-i18next';
 import { UniverseActionButtons } from '../../../create-universe/components/UniverseActionButtons';
 import {
   CreateUniverseContext,
@@ -21,7 +22,9 @@ import {
   navigateToUniverseSettingsFromWizard,
   useGeoPartitionNavigation
 } from '../AddGeoPartitionUtils';
+import { getPrimaryCluster } from '@app/redesign/utils/universeUtils';
 import GeoPartitionBreadCrumb from '../GeoPartitionBreadCrumbs';
+import { CloudType } from '@app/redesign/helpers/dtos';
 
 const { Box } = mui;
 
@@ -30,6 +33,11 @@ export const GeoPartitionNodesAndAvailability = () => {
     AddGeoPartitionContext
   ) as unknown) as AddGeoPartitionContextMethods;
   const { geoPartitions, activeGeoPartitionIndex, isNewGeoPartition } = addGeoPartitionContext;
+  const { t } = useTranslation('translation', { keyPrefix: 'geoPartition.steps' });
+  const { t: tc } = useTranslation('translation', { keyPrefix: 'common' });
+  const isK8s =
+    getPrimaryCluster(addGeoPartitionContext.universeData?.spec?.clusters ?? [])
+      ?.placement_spec?.cloud_list?.[0]?.code === CloudType.kubernetes;
   const { addGeoPartition, updateGeoPartition } = addGeoPartitionMethods;
   const nodesAndAvailabilityRef = useRef<StepsRef>(null);
   const { moveToNextPage, moveToPreviousPage } = useGeoPartitionNavigation();
@@ -86,21 +94,21 @@ export const GeoPartitionNodesAndAvailability = () => {
       <Box sx={{ display: 'flex', gap: '24px', flexDirection: 'column' }}>
         <GeoPartitionBreadCrumb
           groupTitle={<>{geoPartitions[activeGeoPartitionIndex].name}</>}
-          subTitle={<>Availability Zones and Nodes</>}
+          subTitle={<>{t(isK8s ? 'podsAndAvailabilityZone' : 'nodesAndAvailabilityZone')}</>}
         />
         <NodesAvailability ref={nodesAndAvailabilityRef} isGeoPartition />
         <UniverseActionButtons
           prevButton={{
-            text: 'Back',
+            text: tc('back'),
             onClick: moveToPreviousPage
           }}
           cancelButton={{
-            text: 'Cancel',
+            text: tc('cancel'),
             onClick: () =>
               navigateToUniverseSettingsFromWizard(addGeoPartitionContext.universeData)
           }}
           nextButton={{
-            text: 'Next',
+            text: tc('next'),
             onClick: () => {
               nodesAndAvailabilityRef.current?.onNext();
             }

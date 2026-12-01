@@ -36,7 +36,7 @@ import java.util.UUID;
 import java.util.stream.Collectors;
 import javax.inject.Inject;
 import lombok.extern.slf4j.Slf4j;
-import org.yb.client.YBClient;
+import org.yb.client.YBClientApi;
 
 @Slf4j
 public abstract class SoftwareUpgradeTaskBase extends UpgradeTaskBase {
@@ -266,7 +266,7 @@ public abstract class SoftwareUpgradeTaskBase extends UpgradeTaskBase {
           ServerType.MASTER);
     } else {
       targetUniverseDetails.xClusterInfo.sourceRootCertDirPath =
-          XClusterConfigTaskBase.getProducerCertsDir(targetPrimaryUserIntent.provider);
+          XClusterConfigTaskBase.getProducerCertsDir(targetPrimaryUserIntent);
     }
     log.debug(
         "sourceRootCertDirPath={} will be used", targetUniverseDetails.getSourceRootCertDirPath());
@@ -378,7 +378,9 @@ public abstract class SoftwareUpgradeTaskBase extends UpgradeTaskBase {
   }
 
   /**
-   * Returns a pair of list of nodes which have same DB version or in Live state.
+   * Returns the masters/tservers that still need processing for the upgrade/rollback. Filters OUT
+   * nodes that are already on {@code requiredVersion} AND in Live state; keeps nodes on a different
+   * version, or on the right version but not Live (e.g. left stopped by a prior aborted run).
    *
    * @param universe
    * @param nodes
@@ -416,7 +418,7 @@ public abstract class SoftwareUpgradeTaskBase extends UpgradeTaskBase {
     if (!Util.isYbVersionFormatValid(requiredVersion)) {
       return new HashSet<>();
     }
-    try (YBClient client = ybService.getUniverseClient(universe)) {
+    try (YBClientApi client = ybService.getUniverseClient(universe)) {
       return nodeDetails.stream()
           .filter(node -> isDBVersionSameOnNode(client, node, serverType, requiredVersion))
           .collect(Collectors.toSet());
@@ -427,7 +429,7 @@ public abstract class SoftwareUpgradeTaskBase extends UpgradeTaskBase {
   }
 
   private boolean isDBVersionSameOnNode(
-      YBClient client, NodeDetails node, ServerType serverType, String softwareVersion) {
+      YBClientApi client, NodeDetails node, ServerType serverType, String softwareVersion) {
     int port = serverType.equals(ServerType.MASTER) ? node.masterRpcPort : node.tserverRpcPort;
     try {
 

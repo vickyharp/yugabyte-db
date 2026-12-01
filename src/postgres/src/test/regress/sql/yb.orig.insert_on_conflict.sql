@@ -195,6 +195,18 @@ ROLLBACK;
 -- Reset.
 DROP INDEX expr_idx;
 
+--- Covering indexes
+CREATE UNIQUE INDEX NONCONCURRENTLY covering_single_key_idx ON ab_tab (a) INCLUDE (b, b, b, b, b, b, b);
+CREATE UNIQUE INDEX NONCONCURRENTLY covering_multi_key_idx ON ab_tab (b, b) INCLUDE (b, b, b, b, b, b, b);
+BEGIN;
+INSERT INTO ab_tab VALUES (0, 0) ON CONFLICT DO NOTHING;
+INSERT INTO ab_tab VALUES (1, 1) ON CONFLICT (a) DO NOTHING;
+INSERT INTO ab_tab VALUES (11, 11) ON CONFLICT (b) DO NOTHING;
+SELECT * FROM ab_tab ORDER BY a, b;
+ROLLBACK;
+DROP INDEX covering_single_key_idx;
+DROP INDEX covering_multi_key_idx;
+
 --- Partial indexes
 CREATE UNIQUE INDEX NONCONCURRENTLY b1_idx ON ab_tab (b) WHERE a % 10 = 1;
 CREATE UNIQUE INDEX NONCONCURRENTLY b2_idx ON ab_tab (b) WHERE a % 10 = 2;
@@ -594,6 +606,65 @@ CREATE UNIQUE INDEX ON multidx (b);
 INSERT INTO multidx VALUES (1, 2);
 INSERT INTO multidx VALUES (1, 2) ON CONFLICT DO NOTHING;
 TABLE multidx;
+
+--- Single-row DO NOTHING on a PK-only table
+-- This shape is eligible for conflict-resolution pushdown; the results must be
+-- identical on the pushdown, batched, and non-batched paths.
+CREATE TABLE pk_only (i int PRIMARY KEY, j int NOT NULL CHECK (j > 0));
+INSERT INTO pk_only VALUES (1, 10);
+
+-- RETURNING emits inserted rows but not rows skipped due to a conflict.
+INSERT INTO pk_only VALUES (2, 20) ON CONFLICT (i) DO NOTHING RETURNING i, j, i + j AS sum;
+INSERT INTO pk_only VALUES (1, 99) ON CONFLICT (i) DO NOTHING RETURNING i, j;
+INSERT INTO pk_only VALUES (3, 30) ON CONFLICT (i) DO NOTHING RETURNING i, j, i + j AS sum;
+
+-- Constraints are checked before conflict resolution, including for a
+-- conflicting row.
+INSERT INTO pk_only VALUES (4, 0) ON CONFLICT (i) DO NOTHING;
+INSERT INTO pk_only VALUES (4, NULL) ON CONFLICT (i) DO NOTHING;
+INSERT INTO pk_only VALUES (1, 0) ON CONFLICT (i) DO NOTHING;
+
+-- A newly inserted row is rolled back with its transaction.
+BEGIN;
+INSERT INTO pk_only VALUES (5, 50) ON CONFLICT (i) DO NOTHING;
+ROLLBACK;
+
+-- Skipping a conflicting row does not abort the transaction.
+BEGIN;
+INSERT INTO pk_only VALUES (1, 99) ON CONFLICT (i) DO NOTHING;
+INSERT INTO pk_only VALUES (6, 60) ON CONFLICT (i) DO NOTHING;
+COMMIT;
+
+-- Conflict with an earlier uncommitted insert.
+BEGIN;
+INSERT INTO pk_only VALUES (7, 70);
+INSERT INTO pk_only VALUES (7, 99) ON CONFLICT (i) DO NOTHING;
+COMMIT;
+
+-- An earlier uncommitted delete frees the key.
+BEGIN;
+DELETE FROM pk_only WHERE i = 7;
+INSERT INTO pk_only VALUES (7, 71) ON CONFLICT (i) DO NOTHING;
+COMMIT;
+
+-- Rolling back to a savepoint frees the key.
+BEGIN;
+SAVEPOINT sp;
+INSERT INTO pk_only VALUES (8, 80) ON CONFLICT (i) DO NOTHING;
+ROLLBACK TO SAVEPOINT sp;
+INSERT INTO pk_only VALUES (8, 81) ON CONFLICT (i) DO NOTHING;
+COMMIT;
+
+-- Conflict handling under stronger isolation levels.
+BEGIN ISOLATION LEVEL REPEATABLE READ;
+INSERT INTO pk_only VALUES (1, 99) ON CONFLICT (i) DO NOTHING;
+INSERT INTO pk_only VALUES (9, 90) ON CONFLICT (i) DO NOTHING;
+COMMIT;
+BEGIN ISOLATION LEVEL SERIALIZABLE;
+INSERT INTO pk_only VALUES (1, 99) ON CONFLICT (i) DO NOTHING;
+INSERT INTO pk_only VALUES (10, 100) ON CONFLICT (i) DO NOTHING;
+COMMIT;
+SELECT * FROM pk_only ORDER BY i;
 
 --- GH-25836
 CREATE TABLE it (i int2 PRIMARY KEY, t text);

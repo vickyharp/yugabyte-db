@@ -69,7 +69,8 @@ import org.yb.minicluster.MiniYBDaemon;
 import org.yb.minicluster.YsqlSnapshotVersion;
 import org.yb.util.BuildTypeUtil;
 import org.yb.util.CatchingThread;
-import org.yb.util.YBTestRunnerNonTsanOnly;
+import org.yb.YBTestRunner;
+import org.yb.util.SkipOnTSAN;
 
 /**
  * For now, this test covers creation of system and shared system relations that should be created
@@ -81,7 +82,7 @@ import org.yb.util.YBTestRunnerNonTsanOnly;
  * <p>
  * NOTE: Each test in this suite leaves garbage tables in system catalogs!
  */
-@RunWith(value = YBTestRunnerNonTsanOnly.class)
+@RunWith(value=YBTestRunner.class)
 public class TestYsqlUpgrade extends BasePgSQLTest {
   @FunctionalInterface
   private interface TableInfoSqlFormatter {
@@ -202,7 +203,9 @@ public class TestYsqlUpgrade extends BasePgSQLTest {
   private static final String INVALIDATION_MESSAGES_TABLE  = "pg_yb_invalidation_messages";
 
   /** Guaranteed to be greated than any real OID, needed for sorted entities to appear at the end */
-  private static final long PLACEHOLDER_OID = 1234567890L;
+  private static final long PLACEHOLDER_SYS_OID = 1234567890L;
+  private static final long PLACEHOLDER_NORMAL_OID = PLACEHOLDER_SYS_OID - 1;
+
   /** Static in order to persist between tests. */
   private static int LAST_USED_SYS_OID = 9000;
 
@@ -544,6 +547,7 @@ public class TestYsqlUpgrade extends BasePgSQLTest {
     }
   }
 
+  @SkipOnTSAN
   @Test
   public void creatingSystemRelsAfterFailure() throws Exception {
     try (Connection conn = customDbCb.connect();
@@ -843,6 +847,108 @@ public class TestYsqlUpgrade extends BasePgSQLTest {
     }
   }
 
+  /**
+   * Creating a shared relation inserts its array type, with an auto-assigned OID, into every
+   * database. A backend of another database that has already assigned OIDs in upgrade mode must
+   * not assign that OID again.
+   */
+  @Test
+  public void sharedRelOidIsNotReusedByOtherDb() throws Exception {
+    String otherDbName = SHARED_ENTITY_PREFIX + "sys_tables_db2";
+    try (Statement stmt = connection.createStatement()) {
+      stmt.execute("CREATE DATABASE " + otherDbName);
+    }
+    try (Connection conOther = getConnectionBuilder().withDatabase(otherDbName).connect();
+         Connection conUsr = customDbCb.connect();
+         Statement stmtOther = conOther.createStatement();
+         Statement stmtUsr = conUsr.createStatement()) {
+      setSystemRelsModificationGuc(stmtOther, true);
+      setSystemRelsModificationGuc(stmtUsr, true);
+
+      String createViewSqlPat = "CREATE VIEW pg_catalog.%s"
+          + " WITH (use_initdb_acl = true) AS SELECT 1 AS x";
+
+      // Assign the same OIDs in both databases, as a migration does.
+      stmtOther.execute(String.format(createViewSqlPat, "test_oid_view_1"));
+      stmtUsr.execute(String.format(createViewSqlPat, "test_oid_view_1"));
+
+      // The array type gets the next OID, in every database.
+      stmtOther.execute("CREATE TABLE pg_catalog." + sharedRelName + " (v int) WITH ("
+          + "  table_oid = " + newSysOid()
+          + ", row_type_oid = " + newSysOid()
+          + ") TABLESPACE pg_global");
+
+      stmtUsr.execute(String.format(createViewSqlPat, "test_oid_view_2"));
+
+      assertNoRows(stmtUsr, "WITH o AS ("
+          + " SELECT oid FROM pg_class UNION ALL"
+          + " SELECT oid FROM pg_type UNION ALL"
+          + " SELECT oid FROM pg_rewrite)"
+          + " SELECT oid FROM o GROUP BY oid HAVING count(*) > 1");
+    }
+  }
+
+  /**
+   * Creating a shared relation inserts its array type and constraints, with OIDs that template1
+   * assigns, into every database. A database whose system OIDs are ahead of template1's, because a
+   * migration that acts only in some databases assigned OIDs there, must not end up with two
+   * objects with the same OID.
+   */
+  @Test
+  public void sharedRelOidIsFreeInEveryDb() throws Exception {
+    recreateWithYsqlVersion(YsqlSnapshotVersion.PG15_12);
+    createDbConnections();
+    // The old snapshot has no yb_system, so the bootstrap's CREATE DATABASE runs here. Let it
+    // finish before this test's CREATE DATABASE and the migrations.
+    waitForListenNotifyBootstrap();
+    String dbName = SHARED_ENTITY_PREFIX + "ahead_db";
+    try (Connection conn = template1Cb.connect(); Statement stmt = conn.createStatement()) {
+      stmt.execute("CREATE DATABASE " + dbName);
+    }
+    // Move the database's system OIDs ahead of template1's, as ALTER EXTENSION pg_hint_plan UPDATE
+    // in V82 does in the databases that have pg_hint_plan.
+    try (Connection conn = getConnectionBuilder().withDatabase(dbName).connect();
+         Statement stmt = conn.createStatement()) {
+      setSystemRelsModificationGuc(stmt, true);
+      stmt.execute("CREATE VIEW pg_catalog.test_oid_ahead_view"
+          + " WITH (use_initdb_acl = true) AS SELECT 1 AS x");
+      // Make V111, which comes after V109, assign an OID in the database: its ALTER EXTENSION
+      // pg_partman UPDATE recreates a procedure that the database lacks. pg_partman needs a
+      // function that V111 adds, so add it first.
+      stmt.execute("CREATE FUNCTION pg_catalog.yb_pg_partman_check_native_txn_ddl_and_locks()"
+          + " RETURNS boolean LANGUAGE internal"
+          + " AS 'yb_pg_partman_check_native_txn_ddl_and_locks'");
+      stmt.execute("CREATE EXTENSION pg_partman");
+      String proc = "run_analyze(boolean, boolean, text)";
+      stmt.execute("ALTER EXTENSION pg_partman DROP PROCEDURE " + proc);
+      stmt.execute("DROP PROCEDURE " + proc);
+      setAllowNonDdlTxnsGuc(stmt, true);
+      stmt.execute("UPDATE pg_extension SET extversion = '4.7.4' WHERE extname = 'pg_partman'");
+    }
+
+    // The migrations include V109, which creates a shared relation with an array type and a
+    // primary key constraint, and V111.
+    runMigrations(false /* useSingleConnection */);
+
+    for (String db : Arrays.asList("template1", dbName)) {
+      try (Connection conn = getConnectionBuilder().withDatabase(db).connect();
+           Statement stmt = conn.createStatement()) {
+        // List each duplicate OID with the objects that share it, as catalog:name. Every view's
+        // rule is named _RETURN, so name a rule's relation too.
+        List<Row> duplicates = getRowList(stmt, "WITH o AS ("
+            + " SELECT 'pg_class' cat, oid, relname::text nm FROM pg_class UNION ALL"
+            + " SELECT 'pg_type', oid, typname::text FROM pg_type UNION ALL"
+            + " SELECT 'pg_proc', oid, proname::text FROM pg_proc UNION ALL"
+            + " SELECT 'pg_constraint', oid, conname::text FROM pg_constraint UNION ALL"
+            + " SELECT 'pg_rewrite', oid, rulename || ' on ' || ev_class::regclass"
+            + " FROM pg_rewrite)"
+            + " SELECT oid, string_agg(cat || ':' || nm, ', ' ORDER BY cat) FROM o"
+            + " GROUP BY oid HAVING count(*) > 1 ORDER BY oid");
+        assertRows("Duplicate OIDs in " + db, Collections.emptyList(), duplicates);
+      }
+    }
+  }
+
   @Test
   public void insertOnConflictWithOidsWorks() throws Exception {
     try (Connection conn = customDbCb.connect();
@@ -984,10 +1090,13 @@ public class TestYsqlUpgrade extends BasePgSQLTest {
    * Clear applied migrations table, re-run migrations and expect nothing to change from reapplying
    * migrations.
    */
+  @SkipOnTSAN
   @Test
   public void upgradeIsIdempotent() throws Exception {
     recreateWithYsqlVersion(YsqlSnapshotVersion.PG15_12);
     createDbConnections();
+    // yb_system must be in both compared snapshots.
+    waitForListenNotifyBootstrap();
 
     upgradeCheckingIdempotency(false /* useSingleConnection */);
   }
@@ -999,6 +1108,7 @@ public class TestYsqlUpgrade extends BasePgSQLTest {
    * Single-connection variant of {@code upgradeIsIdempotent} test, also ensures there's never too
    * many connections opened.
    */
+  @SkipOnTSAN
   @Test
   public void upgradeIsIdempotentSingleConn() throws Exception {
     MiniYBDaemon tserver = (MiniYBDaemon) miniCluster.getTabletServers().values().toArray()[0];
@@ -1008,6 +1118,9 @@ public class TestYsqlUpgrade extends BasePgSQLTest {
 
     recreateWithYsqlVersion(YsqlSnapshotVersion.PG15_12);
     createDbConnections();
+    // yb_system must be in both compared snapshots, and the bootstrap's backend must not be counted
+    // as an upgrade connection.
+    waitForListenNotifyBootstrap();
 
     // Ensures there's never more that one connection opened by an upgrade.
     CatchingThread connCounter = new CatchingThread("Connection counter", () -> {
@@ -1057,6 +1170,7 @@ public class TestYsqlUpgrade extends BasePgSQLTest {
    * If you see this test failing, please make sure you've added a new YSQL migration as described
    * in {@code src/yb/yql/pgwrapper/ysql_migrations/README.md}.
    */
+  @SkipOnTSAN
   @Test
   public void migratingIsEquivalentToReinitdb() throws Exception {
     final SysCatalogSnapshot preSnapshotCustom, preSnapshotTemplate1;
@@ -1074,6 +1188,9 @@ public class TestYsqlUpgrade extends BasePgSQLTest {
 
     recreateWithYsqlVersion(YsqlSnapshotVersion.PG15_12);
     createDbConnections();
+
+    // yb_system must be in every snapshot compared.
+    waitForListenNotifyBootstrap();
 
     boolean snapshot_has_pg_yb_tablegroup = false;
 
@@ -1126,6 +1243,7 @@ public class TestYsqlUpgrade extends BasePgSQLTest {
   }
 
   /** Test that migrations run without error in a geo-partitioned setup. */
+  @SkipOnTSAN
   @Test
   public void migrationInGeoPartitionedSetup() throws Exception {
     setupGeoPartitioning();
@@ -1137,6 +1255,7 @@ public class TestYsqlUpgrade extends BasePgSQLTest {
   //
 
   /** Ensure migration filename comment makes sense. */
+  @SkipOnTSAN
   @Test
   public void migrationFilenameComment() throws Exception {
     Pattern commentRe = Pattern.compile("^# .*(V(\\d+)\\.?(\\d+)?__\\S+__\\S+.sql)$");
@@ -1217,6 +1336,16 @@ public class TestYsqlUpgrade extends BasePgSQLTest {
     // For pg_yb_migration, verify that all migrations were applied.
     try (Connection conn = customDbCb.connect();
          Statement stmt = conn.createStatement()) {
+      // Create an extra catalog object to push the OID high-water mark past the objects that
+      // migrations create, so this idempotency check actually exercises OID stability. An
+      // unconditional DROP VIEW + CREATE reuses the same OID only while that view is the highest
+      // (dropping it reverts the mark); once something higher exists, re-applying assigns a new
+      // OID and pg_catalog diverges. System-generated OIDs are assigned only in upgrade mode.
+      setSystemRelsModificationGuc(stmt, true);
+      stmt.execute("CREATE VIEW pg_catalog.yb_test_idempotency_oid_bump"
+          + " WITH (use_initdb_acl = true) AS SELECT 1 AS a");
+      setSystemRelsModificationGuc(stmt, false);
+
       SysCatalogSnapshot preSnapshot = takeSysCatalogSnapshot(stmt);
       final int latestMajorVersion = preSnapshot.catalog.get(MIGRATIONS_TABLE)
           .get(preSnapshot.catalog.get(MIGRATIONS_TABLE).size() - 1).getInt(0);
@@ -1433,7 +1562,7 @@ public class TestYsqlUpgrade extends BasePgSQLTest {
           .map(r -> bootstrapRelation ? excluded(r, "relfrozenxid") : r)
           .map(r -> bootstrapRelation ? excluded(r, "relminmxid") : r)
           .map(r -> (replaceSysGeneratedOid && r.getColumnName(0).equals("oid") &&
-              isSysGeneratedOid(r.getLong(0)) ? replaced(r, r.getLong(0), PLACEHOLDER_OID) : r))
+              isSysGeneratedOid(r.getLong(0)) ? replaced(r, r.getLong(0), PLACEHOLDER_SYS_OID) : r))
           .collect(Collectors.toList());
     };
 
@@ -1461,7 +1590,7 @@ public class TestYsqlUpgrade extends BasePgSQLTest {
             return r;
           })
           .map(r -> (replaceSysGeneratedOid && r.getColumnName(0).equals("oid") &
-              isSysGeneratedOid(r.getLong(0)) ? replaced(r, r.getLong(0), PLACEHOLDER_OID) : r))
+              isSysGeneratedOid(r.getLong(0)) ? replaced(r, r.getLong(0), PLACEHOLDER_SYS_OID) : r))
           .collect(Collectors.toList());
     };
 
@@ -1982,13 +2111,22 @@ public class TestYsqlUpgrade extends BasePgSQLTest {
       snapshot.catalog.forEach((tableName, rows) -> {
         simplifiedCatalog.put(tableName, copyWithResolvedOids(tableName, rows, entityNamesMap));
       });
-      // Replace auto-generated OIDs with placeholders.
+      // Replace auto-generated OIDs with placeholders so that comparison is
+      // not sensitive to the exact OID values.
       simplifiedCatalog.forEach((tableName, rows) -> {
         if (pgClassByNameMap.get(tableName).getBoolean(SysCatalogSnapshot.RELHASOIDS_COL_IDX)) {
           LOG.info("Processing table: {}", tableName);
-          rows.stream()
-              .filter((r) -> isSysGeneratedOid(r.getLong(0)))
-              .forEach((r) -> r.elems.set(0, PLACEHOLDER_OID));
+          rows.forEach((r) -> {
+            long oid = r.getLong(0);
+            // yb_system is a system database but gets a normal OID on
+            // upgraded clusters where the bg task creates it at runtime.
+            boolean isSystemOid = isSysGeneratedOid(oid)
+                || (tableName.equals("pg_database") && "yb_system".equals(r.getString(1)));
+            if (isSystemOid)
+              r.elems.set(0, PLACEHOLDER_SYS_OID);
+            else if (oid >= FIRST_NORMAL_OID)
+              r.elems.set(0, PLACEHOLDER_NORMAL_OID);
+          });
           Collections.sort(rows);
         }
       });
@@ -2137,6 +2275,9 @@ public class TestYsqlUpgrade extends BasePgSQLTest {
     final long pgTypeOid = 1247;
     final long pgProcOid = 1255;
     final long pgClassOid = 1259;
+    final long pgLanguageOid = 2612;
+    final long pgForeignServerOid = 1417;
+    final long pgForeignDataWrapperOid = 2328;
     final long pgNamespaceOid = 2615;
     final long pgTsDictOid = 3600;
     final long pgTsConfigOid = 3602;
@@ -2187,7 +2328,11 @@ public class TestYsqlUpgrade extends BasePgSQLTest {
      */
     Consumer<Integer> simplifyPgNodeTree = (nodeTreeColIdx) -> {
       for (Row row : copy) {
-        String nodeTree = ((PGobject) row.get(nodeTreeColIdx)).getValue();
+        Object nodeTreeObj = row.get(nodeTreeColIdx);
+        if (nodeTreeObj == null) {
+          continue;
+        }
+        String nodeTree = ((PGobject) nodeTreeObj).getValue();
         String[] nodeTreeParts = nodeTree.split("\\s+");
         for (int i = 0; i < nodeTreeParts.length; i++) {
           if (nodeTreeParts[i].matches("1\\d{4}\\)?" /* 10000 to 19999 for simplicity */)) {
@@ -2250,6 +2395,8 @@ public class TestYsqlUpgrade extends BasePgSQLTest {
         break;
       case "pg_proc":
         replace.accept(2 /* pronamespace */, entityNamesMap.get(pgNamespaceOid));
+        replace.accept(4 /* prolang */, entityNamesMap.get(pgLanguageOid));
+        simplifyPgNodeTree.accept(23 /* proargdefaults */);
         break;
       case "pg_ts_dict":
         replace.accept(4 /* dicttemplate */, entityNamesMap.get(pgTsTemplateOid));
@@ -2257,6 +2404,17 @@ public class TestYsqlUpgrade extends BasePgSQLTest {
       case "pg_ts_config_map":
         replace.accept(0 /* mapcfg */, entityNamesMap.get(pgTsConfigOid));
         replace.accept(3 /* mapdict */, entityNamesMap.get(pgTsDictOid));
+        break;
+      case "pg_foreign_data_wrapper":
+        replace.accept(3 /* fdwhandler */, entityNamesMap.get(pgProcOid));
+        replace.accept(4 /* fdwvalidator */, entityNamesMap.get(pgProcOid));
+        break;
+      case "pg_foreign_server":
+        replace.accept(3 /* srvfdw */, entityNamesMap.get(pgForeignDataWrapperOid));
+        break;
+      case "pg_foreign_table":
+        replace.accept(0 /* ftrelid */, entityNamesMap.get(pgClassOid));
+        replace.accept(1 /* ftserver */, entityNamesMap.get(pgForeignServerOid));
         break;
       default:
         return copy;
@@ -2284,6 +2442,13 @@ public class TestYsqlUpgrade extends BasePgSQLTest {
     if (!joined.toLowerCase().contains("successfully upgraded")) {
       throw new IllegalStateException("Unexpected migrations result: " + joined);
     }
+
+    // upgrade_ysql applies migrations through a single tserver. Other tservers learn about new
+    // catalog versions from master only on their next heartbeat.
+    // Wait for the heartbeat to propagate to ensure that backends on other tservers don't have a
+    // stale catalog version. This is useful in tests where such backends issue DDLs soon after the
+    // migrations to test the upgrade.
+    waitForTServerHeartbeat();
   }
 
   private void setupGeoPartitioning() throws Exception {

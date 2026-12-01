@@ -34,9 +34,15 @@ type: indexpage
 
   {{<index/item
     title="Active Session History"
-    body="Leran about YSQL views, query identifiers, and wait events that are exposed via active sessions captured by ASH."
+    body="Learn about YSQL views, query identifiers, and wait events that are exposed via active sessions captured by ASH."
     href="active-session-history-monitor/"
     icon="fa-thin fa-monitor-waveform">}}
+
+  {{<index/item
+    title="Tablet metadata"
+    body="Look up tablets on the node you are connected to."
+    href="tablet-metadata/"
+    icon="fa-thin fa-table-cells">}}
 
   {{<index/item
     title="Query tuning"

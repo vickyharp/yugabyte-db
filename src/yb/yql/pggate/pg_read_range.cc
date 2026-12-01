@@ -14,14 +14,12 @@
 
 #include "yb/yql/pggate/pg_read_range.h"
 
-#include "yb/client/yb_op.h"
 #include "yb/common/schema.h"
 #include "yb/dockv/doc_key.h"
 #include "yb/dockv/partition.h"
 
 #include "yb/yql/pggate/pg_table.h"
 #include "yb/yql/pggate/pg_tabledesc.h"
-#include "yb/yql/pggate/util/pg_tuple.h"
 #include "yb/yql/pggate/util/ybc_guc.h"
 
 namespace yb::pggate {
@@ -37,6 +35,39 @@ dockv::KeyBytes ToKeyBytes(const dockv::DocKey& doc_key) {
 
 } // namespace
 
+bool PgReadRange::Equals(const PgReadRange& other) const {
+  return (empty_ && other.empty_) ||
+         (!empty_ && !other.empty_ &&
+          lower_bound_.CompareTo(other.lower_bound_) == 0 &&
+          upper_bound_.CompareTo(other.upper_bound_) == 0 &&
+          lower_bound_is_inclusive_ == other.lower_bound_is_inclusive_ &&
+          upper_bound_is_inclusive_ == other.upper_bound_is_inclusive_);
+}
+
+bool PgReadRange::Intersects(const PgReadRange& other) const {
+  if (empty_ || other.empty_) {
+    return false;
+  }
+  // No intersection if the lower bound is higher than other's upper bound.
+  // Special case: empty upper bound is higher than anything.
+  if (!other.upper_bound_.empty()) {
+    auto cmp = lower_bound_.CompareTo(other.upper_bound_);
+    if (cmp > 0 ||
+        (cmp == 0 && !(lower_bound_is_inclusive_ && other.upper_bound_is_inclusive_))) {
+      return false;
+    }
+  }
+  // Same, other way around.
+  if (!upper_bound_.empty()) {
+    auto cmp = upper_bound_.CompareTo(other.lower_bound_);
+    if (cmp < 0 ||
+        (cmp == 0 && !(upper_bound_is_inclusive_ && other.lower_bound_is_inclusive_))) {
+      return false;
+    }
+  }
+  return true;
+}
+
 void PgReadRange::SetHashCodeBound(uint16_t hash_code, bool is_inclusive, bool is_lower) {
   if (!is_inclusive) {
     if (is_lower) {
@@ -47,23 +78,35 @@ void PgReadRange::SetHashCodeBound(uint16_t hash_code, bool is_inclusive, bool i
       --hash_code;
     }
   }
-  if (is_lower) {
-    SetLowerBound(HashCodeToBound(hash_code, true /* is_lower */), false /* is_inclusive */);
-  } else {
-    SetUpperBound(HashCodeToBound(hash_code, false /* is_lower */), false /* is_inclusive */);
+  // Edge cases when the respective bound is empty and hence does not change the range.
+  if ((is_lower && hash_code == 0) || (!is_lower && hash_code == UINT16_MAX)) {
+    return;
   }
-  ComputeEmpty();
+  SetBound(
+      dockv::PartitionSchema::HashCodeToDocKeyBound(table_->schema(), hash_code, is_lower),
+      false /* is_inclusive */, is_lower);
 }
 
 template <class T>
 void PgReadRange::SetDocKeyBound(const T& doc_key, bool is_inclusive, bool is_lower) {
-  auto bound = ToKeyBytes(doc_key);
-  if (is_lower) {
-    SetLowerBound(std::move(bound), is_inclusive);
-  } else {
-    SetUpperBound(std::move(bound), is_inclusive);
+  auto key_bytes = ToKeyBytes(doc_key);
+  if (table_->schema().num_hash_key_columns() > 0) {
+    auto opt_hash_code = dockv::PartitionSchema::DecodeEncodedHashPartitionKeyBound(key_bytes);
+    if (opt_hash_code) {
+      // If the document key is found to be a hash partition key, original is_inclusive value
+      // does not matter, as valid document key can't be equal to a hash partition key.
+      // Conventionally, lower hash code bound is inclusive, and upper hash code bound is exclusive.
+      // Specially handle zero upper bound hash code. It may be a legit doc key making an empty
+      // range, but SetHashCodeBound would treat it as error.
+      if (*opt_hash_code == 0 && !is_lower) {
+        empty_ = true;
+      } else {
+        SetHashCodeBound(*opt_hash_code, /* is_inclusive = */ is_lower, is_lower);
+      }
+      return;
+    }
   }
-  ComputeEmpty();
+  SetBound(std::move(key_bytes), is_inclusive, is_lower);
 }
 
 void PgReadRange::SetPartitionBounds(size_t partition) {
@@ -83,17 +126,31 @@ void PgReadRange::SetPartitionBounds(size_t partition) {
     // Partition key is a hash code
     if (partition > 0) {
       auto hash = dockv::PartitionSchema::DecodeMultiColumnHashValue(partition_keys[partition]);
-      auto bound = HashCodeToBound(hash, true /* is_lower */);
+      auto bound = dockv::PartitionSchema::HashCodeToDocKeyBound(
+          table_->schema(), hash, true /* is_lower */);
       // Hash code bound is not a document key, inclusivity does not matter
       SetLowerBound(std::move(bound), false /* is_inclusive */);
     }
     if (partition < partition_keys.size() - 1) {
       auto hash =
           dockv::PartitionSchema::DecodeMultiColumnHashValue(partition_keys[partition + 1]) - 1;
-      auto bound = HashCodeToBound(hash, false /* is_lower */);
+      auto bound = dockv::PartitionSchema::HashCodeToDocKeyBound(
+          table_->schema(), hash, false /* is_lower */);
       // Hash code bound is not a document key, inclusivity does not matter
       SetUpperBound(std::move(bound), false /* is_inclusive */);
     }
+  }
+  ComputeEmpty();
+}
+
+void PgReadRange::SetRequestBounds(const LWPgsqlReadRequestPB& req) {
+  if (req.has_lower_bound()) {
+    auto bound = ToKeyBytes(req.lower_bound().key());
+    SetLowerBound(std::move(bound), req.lower_bound().is_inclusive());
+  }
+  if (req.has_upper_bound()) {
+    auto bound = ToKeyBytes(req.upper_bound().key());
+    SetUpperBound(std::move(bound), req.upper_bound().is_inclusive());
   }
   ComputeEmpty();
 }
@@ -108,6 +165,11 @@ bool PgReadRange::ApplyBounds(LWPgsqlReadRequestPB& req) const {
 }
 
 Status PgReadRange::ConvertBoundsToHashCode(LWPgsqlReadRequestPB& req) {
+  constexpr auto kErrorMessage =
+      "The request's $0 bound ($1) does not appear to be a correctly encoded hash code. "
+      "The auto flag 'yb_allow_dockey_bounds' is likely false. "
+      "This typically happens during an upgrade to the version that introduced this flag. "
+      "Please re-try after the upgrade is complete and the AutoFlag is set to true.";
   DCHECK(!yb_allow_dockey_bounds);
 
   // If the bounds are empty, there is nothing to do.
@@ -115,62 +177,35 @@ Status PgReadRange::ConvertBoundsToHashCode(LWPgsqlReadRequestPB& req) {
     return Status::OK();
   }
 
-  // If the bounds are hash code already, there is nothing to do.
-  if (client::AreBoundsHashCode(req)) {
-    return Status::OK();
-  }
-
-  if (req.has_lower_bound()) {
-    RETURN_NOT_OK(CheckBoundDerivedFromHashCode(req.lower_bound().key(), /* is_lower = */ true));
-    const auto hash_code = VERIFY_RESULT(dockv::DocKey::DecodeHash(req.lower_bound().key()));
-    const auto& bound = dockv::PartitionSchema::EncodeMultiColumnHashValue(hash_code);
+  // Skip if the bound is a hash code bound already.
+  if (req.has_lower_bound() &&
+      !dockv::PartitionSchema::IsValidHashPartitionKeyBound(req.lower_bound().key())) {
+    auto hash_code =
+        dockv::PartitionSchema::DecodeEncodedHashPartitionKeyBound(req.lower_bound().key());
+    if (!hash_code) {
+      return STATUS_FORMAT(
+          RuntimeError, kErrorMessage, "lower", req.lower_bound().key().ToDebugString());
+    }
+    const auto bound = dockv::PartitionSchema::EncodeMultiColumnHashValue(*hash_code);
     req.mutable_lower_bound()->dup_key(bound);
     req.mutable_lower_bound()->set_is_inclusive(true);
   }
 
-  if (req.has_upper_bound()) {
-    RETURN_NOT_OK(CheckBoundDerivedFromHashCode(req.upper_bound().key(), /* is_lower = */ false));
-    const auto hash_code = VERIFY_RESULT(dockv::DocKey::DecodeHash(req.upper_bound().key()));
-    const auto& bound = dockv::PartitionSchema::EncodeMultiColumnHashValue(hash_code);
+  // Skip if the bound is a hash code bound already.
+  if (req.has_upper_bound() &&
+      !dockv::PartitionSchema::IsValidHashPartitionKeyBound(req.upper_bound().key())) {
+    auto hash_code =
+        dockv::PartitionSchema::DecodeEncodedHashPartitionKeyBound(req.upper_bound().key());
+    if (!hash_code || *hash_code == 0) {
+      return STATUS_FORMAT(
+          RuntimeError, kErrorMessage, "upper", req.upper_bound().key().ToDebugString());
+    }
+    // Upper bound partition key is exclusive, but request's hash code upper bound is inclusive.
+    const auto bound = dockv::PartitionSchema::EncodeMultiColumnHashValue(*hash_code - 1);
     req.mutable_upper_bound()->dup_key(bound);
     req.mutable_upper_bound()->set_is_inclusive(true);
   }
   return Status::OK();
-}
-
-// Make sure the bound matches the format produced by the HashCodeToBound function below,
-// and therefore represents a bare hash code bound.
-Status PgReadRange::CheckBoundDerivedFromHashCode(Slice bound, bool is_lower) {
-  dockv::DocKey dockey;
-  RETURN_NOT_OK(
-      dockey.DecodeFrom(bound, dockv::DocKeyPart::kWholeDocKey, dockv::AllowSpecial::kTrue));
-  const auto& hashed_components = dockey.hashed_group();
-  const auto& range_components = dockey.range_group();
-
-  const auto expected_type =
-      is_lower ? dockv::KeyEntryType::kLowest : dockv::KeyEntryType::kHighest;
-
-  if (hashed_components.size() != 1 || hashed_components[0].type() != expected_type ||
-      range_components.size() != 1 || range_components[0].type() != expected_type) {
-    return STATUS(
-        RuntimeError,
-        "This feature is not supported because the AutoFlag 'yb_allow_dockey_bounds' is false. "
-        "This typically happends during an upgrade to the version that introduced this flag. "
-        "Please re-try after the upgrade is complete and the AutoFlag is set to true.");
-  }
-  return Status::OK();
-}
-
-// The format produced by this function must be recognized by the CheckBoundDerivedFromHashCode
-// function above. If modified, the CheckBoundDerivedFromHashCode function must be updated
-// accordingly.
-dockv::KeyBytes PgReadRange::HashCodeToBound(uint16_t hash_code, bool is_lower) const {
-  static const dockv::KeyEntryValues kLowest{dockv::KeyEntryValue{dockv::KeyEntryType::kLowest}};
-  static const dockv::KeyEntryValues kHighest{dockv::KeyEntryValue{dockv::KeyEntryType::kHighest}};
-
-  const auto& hash_range_components = is_lower ? kLowest : kHighest;
-  return dockv::DocKey(
-      table_->schema(), hash_code, hash_range_components, hash_range_components).Encode();
 }
 
 void PgReadRange::ComputeEmpty() {
@@ -224,9 +259,11 @@ void PgReadRange::ApplyLowerBound(LWPgsqlReadRequestPB& req) const {
       return;
     }
 
-    if (diff == 0 && !lower_bound_is_inclusive_) {
-      // The bound may be already exclusive, but assignment won't hurt.
-      req.mutable_lower_bound()->set_is_inclusive(false);
+    if (diff == 0) {
+      // Keys are equal, update only inclusivity if necessary.
+      if (!lower_bound_is_inclusive_) {
+        req.mutable_lower_bound()->set_is_inclusive(false);
+      }
       return;
     }
   }
@@ -250,9 +287,11 @@ void PgReadRange::ApplyUpperBound(LWPgsqlReadRequestPB& req) const {
       return;
     }
 
-    if (diff == 0 && !upper_bound_is_inclusive_) {
-      // The bound may be already exclusive, but assignment won't hurt.
-      req.mutable_upper_bound()->set_is_inclusive(false);
+    if (diff == 0) {
+      // Keys are equal, update only inclusivity if necessary.
+      if (!upper_bound_is_inclusive_) {
+        req.mutable_upper_bound()->set_is_inclusive(false);
+      }
       return;
     }
   }

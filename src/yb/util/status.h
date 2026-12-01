@@ -27,13 +27,20 @@
 #pragma once
 
 #include <atomic>
+#include <cstddef>
+#include <cstdint>
 #include <functional>
+#include <iosfwd>
 #include <mutex>
 #include <string>
 #include <string_view>
+#include <utility>
 
 #include <boost/intrusive_ptr.hpp>
+#include <boost/preprocessor/cat.hpp>
+#include <boost/preprocessor/stringize.hpp>
 
+#include "yb/gutil/port.h"
 #include "yb/gutil/thread_annotations.h"
 
 #include "yb/util/slice.h"
@@ -296,6 +303,9 @@ class StatusHolder {
   void SetError(const Status& status);
   void Reset();
 
+  // Keeps the first error: ignores an OK status, and any error once one is set.
+  void UpdateError(const Status& status);
+
  private:
   std::atomic<bool> is_ok_{true};
   mutable std::mutex mutex_;
@@ -313,5 +323,3 @@ class StatusHolder {
       } \
     } while (0)
 
-#include "yb/util/status_format.h"
-#include "yb/util/status_log.h"

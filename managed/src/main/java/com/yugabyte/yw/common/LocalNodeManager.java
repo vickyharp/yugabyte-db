@@ -21,7 +21,6 @@ import com.google.common.base.Predicate;
 import com.google.common.collect.Sets;
 import com.google.common.hash.Hashing;
 import com.google.inject.Inject;
-import com.typesafe.config.Config;
 import com.yugabyte.yw.commissioner.tasks.UniverseTaskBase;
 import com.yugabyte.yw.commissioner.tasks.params.NodeTaskParams;
 import com.yugabyte.yw.commissioner.tasks.subtasks.AnsibleClusterServerCtl;
@@ -57,6 +56,7 @@ import java.net.ServerSocket;
 import java.nio.charset.Charset;
 import java.nio.file.Files;
 import java.nio.file.LinkOption;
+import java.nio.file.Path;
 import java.nio.file.Paths;
 import java.nio.file.StandardCopyOption;
 import java.nio.file.attribute.PosixFileAttributeView;
@@ -74,9 +74,9 @@ import java.util.Optional;
 import java.util.Set;
 import java.util.UUID;
 import java.util.concurrent.ConcurrentHashMap;
+import java.util.concurrent.TimeUnit;
 import java.util.stream.Collectors;
 import java.util.stream.IntStream;
-import java.util.stream.Stream;
 import javax.inject.Singleton;
 import lombok.Setter;
 import lombok.extern.slf4j.Slf4j;
@@ -97,8 +97,6 @@ public class LocalNodeManager {
   private static final String MAX_MEM_RATIO_MASTER = "0.05";
 
   private static final int ERROR_LINES_TO_DUMP = 200;
-  private static final int OUT_LINES_TO_DUMP = 200;
-  private static final int EXIT_LINES_TO_DUMP = 10;
 
   private static final String LOOPBACK_PREFIX = "127.0.";
   public static final String COMMAND_OUTPUT_PREFIX = "Command output:";
@@ -183,12 +181,15 @@ public class LocalNodeManager {
           processMap.forEach(
               (serverType, process) -> {
                 try {
+                  String baseDir = nodeFSByNameMap.get(name);
                   if (serverType == UniverseTaskBase.ServerType.TSERVER) {
-                    String baseDir = nodeFSByNameMap.get(name);
                     killPostMasterProcess(baseDir);
                   }
                   log.debug("Destroying {}", process.pid());
                   killProcess(process.pid(), false);
+                  if (serverType == UniverseTaskBase.ServerType.TSERVER) {
+                    killLeftoverPostgresProcesses(baseDir);
+                  }
                 } catch (Exception e) {
                   log.error("Failed to destroy process " + process, e);
                 }
@@ -258,14 +259,27 @@ public class LocalNodeManager {
     }
   }
 
+  private void destroyProcess(ProcessHandle processHandle) {
+    long pid = processHandle.pid();
+    processHandle.destroy();
+    log.info("Waiting for PID {} to exit", pid);
+    processHandle.onExit().completeOnTimeout(null, 5, TimeUnit.SECONDS).join();
+    if (processHandle.isAlive()) {
+      processHandle.destroyForcibly();
+      processHandle.onExit().join();
+    }
+  }
+
   private void terminateProcessAndSubprocesses(long pid, boolean throwIfAbsent) {
     ProcessHandle.of(pid)
         .ifPresentOrElse(
             process -> {
-              // Terminate the process and all its subprocesses
-              Stream<ProcessHandle> descendants = process.descendants();
-              descendants.forEach(ProcessHandle::destroy);
-              process.destroy();
+              // Collect the child processes first.
+              // Terminating the parent process should gracefully shutdown child processes.
+              List<ProcessHandle> descendants = process.descendants().toList();
+              destroyProcess(process);
+              descendants.stream().filter(ProcessHandle::isAlive).forEach(this::destroyProcess);
+              log.info("Process {} is stopped", pid);
             },
             () -> {
               if (throwIfAbsent) {
@@ -283,6 +297,9 @@ public class LocalNodeManager {
       if (process != null) {
         log.debug("Destroying process with pid {} for {}", process.pid(), nodeInfo.ip);
         killProcess(process.pid(), true);
+        if (serverType == UniverseTaskBase.ServerType.TSERVER) {
+          killLeftoverPostgresProcesses(nodeFSByNameMap.get(nodeName));
+        }
       }
     }
   }
@@ -407,7 +424,7 @@ public class LocalNodeManager {
   }
 
   public static LocalCloudInfo getCloudInfo(UniverseDefinitionTaskParams.UserIntent userIntent) {
-    Provider provider = Provider.getOrBadRequest(UUID.fromString(userIntent.provider));
+    Provider provider = Util.getSingleProvider(userIntent);
     return CloudInfoInterface.get(provider);
   }
 
@@ -428,10 +445,11 @@ public class LocalNodeManager {
       NodeManager.NodeCommandType type, NodeTaskParams nodeTaskParam, List<String> commandArgs) {
     Universe universe = Universe.getOrBadRequest(nodeTaskParam.getUniverseUUID());
     NodeDetails nodeDetails = universe.getNode(nodeTaskParam.nodeName);
+    UUID providerUUID =
+        universe.getCluster(nodeDetails.placementUuid).getProviderUUIDForNode(nodeDetails);
     UniverseDefinitionTaskParams.UserIntent userIntent =
         universe.getUniverseDetails().getClusterByUuid(nodeDetails.placementUuid).userIntent;
     ShellResponse response = null;
-    Config config = confGetter.getStaticConf();
     final NodeInfo nodeInfo = nodesByNameMap.get(nodeTaskParam.nodeName);
     if (nodeInfo != null) {
       response = successResponse(convertNodeInfoToJson(nodeInfo));
@@ -467,7 +485,9 @@ public class LocalNodeManager {
       case Tags:
         InstanceActions.Params taskParam = (InstanceActions.Params) nodeTaskParam;
         Map<String, String> tags =
-            taskParam.tags != null ? taskParam.tags : userIntent.instanceTags;
+            taskParam.tags != null
+                ? taskParam.tags
+                : userIntent.getInstanceTagsForProvider(providerUUID);
         if (MapUtils.isEmpty(tags) && taskParam.deleteTags.isEmpty()) {
           throw new RuntimeException("Invalid params: no tags to add or remove");
         }
@@ -517,6 +537,12 @@ public class LocalNodeManager {
         }
         break;
       case Destroy:
+        if (nodeInfo == null) {
+          // Create never ran for this node, or an earlier Destroy already removed it.
+          log.info("Node {} does not exist, nothing to destroy", nodeTaskParam.nodeName);
+          response = ShellResponse.create(ERROR_CODE_SUCCESS, "Success!");
+          break;
+        }
         for (UniverseTaskBase.ServerType serverType :
             nodeInfo.processMap.keySet().toArray(new UniverseTaskBase.ServerType[0])) {
           stopProcessForNode(userIntent, serverType, nodeInfo, true);
@@ -619,7 +645,6 @@ public class LocalNodeManager {
       NodeInfo nodeInfo,
       UniverseDefinitionTaskParams.UserIntent userIntent) {
     TransferXClusterCerts.Params tParams = (TransferXClusterCerts.Params) taskParams;
-    String homeDir = getNodeRoot(userIntent, nodeInfo);
     String destinationCertsDir =
         replaceYbHome(tParams.destinationCertsDir.getAbsolutePath(), userIntent, nodeInfo);
     String replicationGroupName = tParams.replicationGroupName;
@@ -708,15 +733,8 @@ public class LocalNodeManager {
           args.get("--server_cert_path_client_to_server"),
           args.get("--server_key_path_client_to_server"));
     }
-    if (args.containsKey("--client_cert_path")) {
-      // These certs will be used for testing the connectivity of `yugabyte` client with postgres.
-      String certsForYSQLClientDir = homeDir + "/.yugabytedb";
-      copyCerts(
-          certsForYSQLClientDir,
-          args.get("--client_cert_path"),
-          args.get("--client_key_path"),
-          args.get("--root_cert_path_client_to_server"));
-    }
+    // Do not deploy client certs to ~/.yugabytedb on DB nodes. Leftovers are cleaned
+    // only during ROTATE_CERTS via cleanup_client_certs on remote nodes.
   }
 
   private void copyCerts(String baseDir, String... certs) throws IOException {
@@ -744,7 +762,10 @@ public class LocalNodeManager {
 
   private synchronized void updateSoftwareOnNode(
       UniverseDefinitionTaskParams.UserIntent userIntent, String version) {
-    Provider provider = Provider.getOrBadRequest(UUID.fromString(userIntent.provider));
+    // This returns the cached bean from the database.
+    Provider provider = Util.getSingleProvider(userIntent);
+    // Reload from the DB.
+    provider.refresh();
     String newYBBinDir = versionBinPathMap.get(version);
     LocalCloudInfo localCloudInfo = getCloudInfo(userIntent);
     if (StringUtils.isNotEmpty(newYBBinDir)) {
@@ -830,13 +851,7 @@ public class LocalNodeManager {
       boolean isDestroy) {
     Process process = nodeInfo.processMap.remove(serverType);
     if (process == null) {
-      // Only show warning here, as "createDisableMasterOnNonMasterNodesTasks" can run
-      // on nodes that do not have a master process
-      if (serverType == UniverseTaskBase.ServerType.MASTER) {
-        log.warn("No process of type {} for {}", serverType, nodeInfo.name);
-        return;
-      }
-      throw new IllegalStateException("No process of type " + serverType + " for " + nodeInfo.name);
+      return;
     }
     log.debug("Killing process {}", process.pid());
 
@@ -846,6 +861,59 @@ public class LocalNodeManager {
           "Node " + nodeInfo.ip + " is still in the dns list " + dnsSet);
     }
     killProcess(process.pid(), true);
+    if (serverType == UniverseTaskBase.ServerType.TSERVER) {
+      killLeftoverPostgresProcesses(getNodeFSRoot(userIntent, nodeInfo));
+    }
+  }
+
+  // A postgres process can outlive its tserver: the process tree of the tserver is collected before
+  // it is stopped, so a backend forked in the meantime is missed, and once the postmaster is gone
+  // its children are reparented and cannot be found from it anymore. Such a leftover keeps the
+  // shared memory of its postmaster attached. When its data directory is deleted and the postgres
+  // data directory of a later node gets the same inode, the postgres of that node refuses to start
+  // ("pre-existing shared memory block ... is still in use"). Every postgres process runs in its
+  // data directory (pg_data, or pg_data_11 etc. depending on the DB version, under the data
+  // directory of the node), so kill whatever still does. Only works where /proc is available.
+  private void killLeftoverPostgresProcesses(String nodeFSRoot) {
+    if (nodeFSRoot == null || !Files.isDirectory(Paths.get("/proc"))) {
+      return;
+    }
+    Path nodeDataDir = Paths.get(nodeFSRoot).toAbsolutePath().normalize();
+    for (int attempt = 0; attempt < 5; attempt++) {
+      List<ProcessHandle> leftovers =
+          ProcessHandle.allProcesses()
+              .filter(p -> isRunningInPgDataDir(p, nodeDataDir))
+              .collect(Collectors.toList());
+      if (leftovers.isEmpty()) {
+        return;
+      }
+      for (ProcessHandle leftover : leftovers) {
+        log.info("Killing leftover postgres process {} of {}", leftover.pid(), nodeDataDir);
+        leftover.destroyForcibly();
+      }
+      for (ProcessHandle leftover : leftovers) {
+        leftover.onExit().completeOnTimeout(null, 5, TimeUnit.SECONDS).join();
+      }
+    }
+    log.warn("Postgres processes of {} are still running", nodeDataDir);
+  }
+
+  // Whether the working directory of the process is a postgres data directory (pg_data*) of the
+  // node, or below one.
+  private static boolean isRunningInPgDataDir(ProcessHandle process, Path nodeDataDir) {
+    try {
+      String cwd =
+          Files.readSymbolicLink(Paths.get("/proc", String.valueOf(process.pid()), "cwd"))
+              .toString();
+      // The link of a process whose working directory has been deleted ends with " (deleted)".
+      Path cwdPath = Paths.get(StringUtils.removeEnd(cwd, " (deleted)"));
+      return cwdPath.startsWith(nodeDataDir)
+          && cwdPath.getNameCount() > nodeDataDir.getNameCount()
+          && cwdPath.getName(nodeDataDir.getNameCount()).toString().startsWith("pg_data");
+    } catch (IOException | SecurityException | UnsupportedOperationException e) {
+      // The process is gone or belongs to another user.
+      return false;
+    }
   }
 
   private static List<String> readProcessIdsFromFile(String filePath) {
@@ -935,7 +1003,7 @@ public class LocalNodeManager {
     thread.start();
   }
 
-  private String pickNewIP(NodeDetails nodeDetails) {
+  private synchronized String pickNewIP(NodeDetails nodeDetails) {
     if (predefinedConfig != null) {
       return predefinedConfig.get(nodeDetails.getNodeIdx());
     }

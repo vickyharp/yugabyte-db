@@ -42,6 +42,8 @@ class YsqlConnMgrConf : public ProcessWrapperCommonConfig {
   const std::string conf_file_name_ = "ysql_conn_mgr.conf";
   std::string data_dir_;
   std::string pid_file_;
+  std::string pg_data_dir_;
+  std::string log_dir_;
   std::string ysql_pgconf_file_;
   std::string quantiles_ = "0.99,0.95,0.5";
   HostPort postgres_address_;
@@ -52,25 +54,29 @@ class YsqlConnMgrConf : public ProcessWrapperCommonConfig {
     uint16_t global_pool_size = 10;
     uint16_t control_connection_pool_size;
     int ysql_max_connections = 0;
+    std::map<std::string, std::string> pg_config_map = {};
   };
   std::optional<CachedConf> conf_;
 
   uint num_resolver_threads_ = 1;
   bool log_debug_ = false;
-  bool log_config_ = false;
   bool log_session_ = false;
   bool log_query_ = false;
   bool log_stats_ = false;
 
   Status UpdateConfigFromGFlags();
+  Status UpdateConfigFromYsqlPgConf();
   std::string GetBindAddress();
-  void AddSslConfig(std::map<std::string, std::string>* ysql_conn_mgr_configs);
+  Status AddSslConfig(std::map<std::string, std::string>& ysql_conn_mgr_configs);
   void UpdateLogSettings(const std::string& log_settings_str);
 };
 
 class YsqlConnMgrWrapper : public yb::ProcessWrapper {
  public:
-  explicit YsqlConnMgrWrapper(const YsqlConnMgrConf& conf, key_t stat_shm_key);
+  using PgProcessStartWaiter = std::function<Status(MonoDelta)>;
+
+  YsqlConnMgrWrapper(
+      const YsqlConnMgrConf& conf, key_t stat_shm_key, PgProcessStartWaiter pg_start_waiter);
   Status PreflightCheck() override;
   Status Start() override;
 
@@ -78,6 +84,7 @@ class YsqlConnMgrWrapper : public yb::ProcessWrapper {
   std::string GetYsqlConnMgrExecutablePath();
   YsqlConnMgrConf conf_;
   key_t stat_shm_key_;
+  PgProcessStartWaiter pg_start_waiter_;
 
   Status ReloadConfig() override;
   Status UpdateAndReloadConfig() override;
@@ -87,7 +94,9 @@ class YsqlConnMgrWrapper : public yb::ProcessWrapper {
 // and restarting if needed.
 class YsqlConnMgrSupervisor : public yb::ProcessSupervisor {
  public:
-  YsqlConnMgrSupervisor(const YsqlConnMgrConf& conf, key_t stat_shm_key);
+  YsqlConnMgrSupervisor(
+      const YsqlConnMgrConf& conf, key_t stat_shm_key,
+      YsqlConnMgrWrapper::PgProcessStartWaiter pg_start_waiter = {});
   ~YsqlConnMgrSupervisor() {}
 
 
@@ -105,6 +114,7 @@ class YsqlConnMgrSupervisor : public yb::ProcessSupervisor {
 
   YsqlConnMgrConf conf_;
   key_t stat_shm_key_;
+  YsqlConnMgrWrapper::PgProcessStartWaiter pg_start_waiter_;
   std::vector<FlagCallbackRegistration> flag_callbacks_ GUARDED_BY(mtx_);
   std::string GetProcessName() override {
     return "Ysql Connection Manager";

@@ -18,13 +18,15 @@ import java.util.List;
 import java.util.Map;
 import org.junit.Test;
 import org.junit.runner.RunWith;
+import org.yb.YBTestRunner;
 import org.yb.minicluster.MiniYBClusterBuilder;
-import org.yb.util.YBTestRunnerNonTsanOnly;
+import org.yb.util.SkipOnTSAN;
 
 /**
  * Runs the pg_regress test suite on YB code.
  */
-@RunWith(value = YBTestRunnerNonTsanOnly.class)
+@SkipOnTSAN
+@RunWith(value=YBTestRunner.class)
 public class TestPgRegressColocatedTablesWithTablespaces extends BasePgRegressTest {
   private List<Map<String, String>> perTserverZonePlacementFlags =
       Arrays.asList(ImmutableMap.of("placement_cloud", "cloud1", "placement_region", "region1",
@@ -56,20 +58,6 @@ public class TestPgRegressColocatedTablesWithTablespaces extends BasePgRegressTe
     builder.perTServerFlags(perTserverZonePlacementFlags);
     builder.numTservers(perTserverZonePlacementFlags.size());
     builder.addMasterFlags(masterFlags);
-  }
-
-  @Override
-  protected Map<String, String> getTServerFlags() {
-    Map<String, String> flagMap = super.getTServerFlags();
-    flagMap.put("ysql_enable_colocated_tables_with_tablespaces", "true");
-    return flagMap;
-  }
-
-  @Override
-  protected Map<String, String> getMasterFlags() {
-    Map<String, String> flagMap = super.getMasterFlags();
-    flagMap.put("ysql_enable_colocated_tables_with_tablespaces", "true");
-    return flagMap;
   }
 
   @Override

@@ -25,6 +25,7 @@ import com.google.common.collect.ImmutableSet;
 import com.yugabyte.yw.common.AlertTemplate;
 import com.yugabyte.yw.common.BeanValidator;
 import com.yugabyte.yw.common.PlatformServiceException;
+import com.yugabyte.yw.common.Util;
 import com.yugabyte.yw.common.alerts.impl.AlertTemplateService;
 import com.yugabyte.yw.common.alerts.impl.AlertTemplateService.AlertTemplateDescription;
 import com.yugabyte.yw.common.concurrent.MultiKeyLock;
@@ -607,8 +608,18 @@ public class AlertConfigurationService {
               List<AlertDefinition> universeDefinitions =
                   definitionsByUniverseUuid.get(universeUuid);
               // In case universe still exists and is in our target - we need to have definition.
+              // Universes that never successfully finished the initial Create task are excluded:
+              // there's nothing to alert on until the universe actually comes up, and creating a
+              // definition would cause the writer to produce alerts against a universe that has
+              // never had a healthy state.
               boolean shouldHaveDefinition =
-                  (target.isAll() || target.getUuids().contains(universeUuid)) && universe != null;
+                  (target.isAll() || target.getUuids().contains(universeUuid))
+                      && universe != null
+                      && universe.getUniverseDetails() != null
+                      && universe.getUniverseDetails().creationSucceeded
+                      && templateDescription
+                          .getUniverseType()
+                          .matches(Util.isKubernetesBasedUniverse(universe));
               AlertDefinition universeDefinition;
               if (shouldHaveDefinition) {
                 if (CollectionUtils.isEmpty(universeDefinitions)) {
@@ -742,8 +753,12 @@ public class AlertConfigurationService {
     List<AlertConfiguration> alertConfigurations =
         Arrays.stream(AlertTemplate.values())
             .filter(
-                template ->
-                    alertTemplateService.getTemplateDescription(template).isCreateForNewCustomer())
+                template -> {
+                  AlertTemplateDescription description =
+                      alertTemplateService.getTemplateDescription(template);
+                  return description.isCreateForNewCustomer()
+                      && description.isApplicableToCurrentEnvironment();
+                })
             .map(template -> createConfigurationTemplate(customer, template))
             .map(AlertConfigurationTemplate::getDefaultConfiguration)
             .collect(Collectors.toList());

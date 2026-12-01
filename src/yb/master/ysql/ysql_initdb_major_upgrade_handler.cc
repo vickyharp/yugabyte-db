@@ -13,6 +13,9 @@
 
 #include "yb/master/ysql/ysql_initdb_major_upgrade_handler.h"
 
+#include <signal.h>
+#include <unistd.h>
+
 #include "yb/common/version_info.h"
 
 #include "yb/master/catalog_manager.h"
@@ -30,12 +33,14 @@
 #include "yb/tablet/tablet_peer.h"
 
 #include "yb/util/async_util.h"
+#include "yb/util/backoff_waiter.h"
 #include "yb/util/env_util.h"
 #include "yb/util/is_operation_done_result.h"
 #include "yb/util/net/net_util.h"
 #include "yb/util/pg_util.h"
 #include "yb/util/scope_exit.h"
 #include "yb/util/status.h"
+#include "yb/util/status_format.h"
 
 #include "yb/yql/pgwrapper/pg_wrapper.h"
 
@@ -48,11 +53,19 @@ DECLARE_string(rpc_bind_addresses);
 DECLARE_bool(ysql_enable_auth);
 DECLARE_int32(master_ts_rpc_timeout_ms);
 
+DEFINE_test_flag(int32, master_min_live_tservers_before_initdb, 0,
+    "If positive, the master waits for at least this many tablet servers to "
+    "register before launching initdb in RunNewClusterGlobalInitDB. Used by "
+    "MiniYBCluster to avoid a startup race in which the postgres bootstrap "
+    "inside initdb calls CreateTable on the master before any tablet servers "
+    "are registered, which causes the bootstrap to fail with "
+    "\"Not enough live tablet servers ...\" and the master to LOG(FATAL) in "
+    "SetInitDbDone. Production code path is unchanged at the default value 0.");
+
 DEFINE_RUNTIME_uint32(ysql_upgrade_postgres_port, 5434,
   "Port used to start the postgres process for ysql upgrade");
 
-DEFINE_test_flag(
-    string, fail_ysql_catalog_upgrade_state_transition_from, "",
+DEFINE_test_flag(string, fail_ysql_catalog_upgrade_state_transition_from, "",
     "When set fail the transition to the provided state");
 
 DEFINE_RUNTIME_string(ysql_major_upgrade_user, "yugabyte_upgrade",
@@ -70,6 +83,9 @@ DEFINE_test_flag(bool, ysql_fail_cleanup_previous_version_catalog, false,
 
 DEFINE_test_flag(bool, ysql_block_writes_to_catalog, false,
     "Block writes to the catalog tables like we would during a ysql major upgrade");
+
+DEFINE_test_flag(bool, kill_master_before_ysql_pg_upgrade, false,
+    "SIGKILL the yb-master immediately before running the pg_upgrade binary");
 
 DEFINE_test_flag(bool, fail_ysql_pg_upgrade, false,
     "Fail PerformPgUpgrade immediately before running the pg_upgrade binary");
@@ -114,6 +130,16 @@ Result<std::optional<HostPort>> GetPgSocketDir(TSDescriptorPtr ts_desc) {
     return StatusFromPB(resp.error().status());
   }
   return HostPortFromPB(resp.pg_socket_dir());
+}
+
+Result<std::string> GetPgUpgradeBindAddress() {
+  const auto& bind_address =
+      FLAGS_pgsql_proxy_bind_address.empty() ? FLAGS_rpc_bind_addresses
+                                             : FLAGS_pgsql_proxy_bind_address;
+  SCHECK(
+      !bind_address.empty(), IllegalState,
+      "No bind address found. Either pgsql_proxy_bind_address or rpc_bind_addresses must be set.");
+  return bind_address;
 }
 
 }  // namespace
@@ -254,6 +280,27 @@ Status YsqlInitDBAndMajorUpgradeHandler::RollbackYsqlMajorCatalogVersion(const L
   return sync.Wait();
 }
 
+Status YsqlInitDBAndMajorUpgradeHandler::CleanupStalePgUpgradeSocketDir() {
+  if (!FLAGS_enable_ysql) {
+    return Status::OK();
+  }
+
+  auto host_port = VERIFY_RESULT(HostPort::FromString(
+      VERIFY_RESULT(GetPgUpgradeBindAddress()), pgwrapper::PgProcessConf::kDefaultPort));
+  host_port.set_port(FLAGS_ysql_upgrade_postgres_port);
+  const auto socket_dir = PgDeriveSocketDir(host_port);
+
+  auto* env = Env::Default();
+  if (!env->DirExists(socket_dir)) {
+    return Status::OK();
+  }
+
+  RETURN_NOT_OK(PgWrapper::CleanupLockFileAndKillHungPg(PgDeriveSocketLockFile(host_port)));
+
+  LOG(INFO) << "Removing stale pg_upgrade socket directory " << socket_dir;
+  return env->DeleteRecursively(socket_dir);
+}
+
 Result<YsqlMajorCatalogUpgradeState>
 YsqlInitDBAndMajorUpgradeHandler::GetYsqlMajorCatalogUpgradeState() const {
   if (!FLAGS_enable_ysql) {
@@ -329,7 +376,46 @@ Status YsqlInitDBAndMajorUpgradeHandler::RunOperationAsync(std::function<void()>
   return status;
 }
 
+void YsqlInitDBAndMajorUpgradeHandler::WaitForTServersBeforeInitDb() {
+  if (FLAGS_TEST_master_min_live_tservers_before_initdb <= 0) {
+    return;
+  }
+
+  // Generous upper bound on how long to spin waiting for tservers. MiniYBCluster tservers
+  // normally register within a few seconds (~10-20s under ASAN). 60s leaves plenty of headroom
+  // for slow builds while still letting test teardown make progress if a tserver crashes or
+  // otherwise fails to come up -- on timeout we fall through to the regular initdb-failure
+  // path rather than hanging the master thread pool indefinitely.
+  const auto kTserverRegisterWaitTimeout = MonoDelta::FromSeconds(60);
+  // Polling interval for the wait loop below. 100ms is fine-grained enough that the master
+  // proceeds promptly once tservers register, while keeping CPU cost negligible.
+  const auto kTserverRegisterPollInterval = MonoDelta::FromMilliseconds(100);
+
+  const size_t required =
+      static_cast<size_t>(FLAGS_TEST_master_min_live_tservers_before_initdb);
+  const auto deadline = MonoTime::Now() + kTserverRegisterWaitTimeout;
+  LOG(INFO) << "TEST_master_min_live_tservers_before_initdb=" << required
+            << ": waiting for tablet servers to register before running initdb";
+  while (master_.ts_manager()->NumLiveDescriptors() < required) {
+    if (MonoTime::Now() > deadline) {
+      LOG(WARNING) << "Timed out after " << kTserverRegisterWaitTimeout << " waiting for "
+                   << required << " tablet servers to register (only "
+                   << master_.ts_manager()->NumLiveDescriptors()
+                   << " registered); proceeding with initdb anyway. "
+                   << "It will likely fail with \"Not enough live tablet servers ...\". "
+                   << "Falling through avoids hanging the master thread pool during test "
+                   << "teardown if a tserver fails to come up.";
+      break;
+    }
+    SleepFor(kTserverRegisterPollInterval);
+  }
+  LOG(INFO) << master_.ts_manager()->NumLiveDescriptors()
+            << " live tablet servers registered, proceeding with initdb";
+}
+
 void YsqlInitDBAndMajorUpgradeHandler::RunNewClusterGlobalInitDB(const LeaderEpoch& epoch) {
+  WaitForTServersBeforeInitDb();
+
   auto status =
       InitDBAndSnapshotSysCatalog(/*db_name_to_oid_list=*/{}, /*is_major_upgrade=*/false, epoch);
   ERROR_NOT_OK(
@@ -447,11 +533,7 @@ Status YsqlInitDBAndMajorUpgradeHandler::PerformPgUpgrade(const LeaderEpoch& epo
 
   RETURN_NOT_OK(PgWrapper::CleanupPgData(pg_upgrade_data_dir));
 
-  auto bind_address = FLAGS_pgsql_proxy_bind_address.empty() ? FLAGS_rpc_bind_addresses
-                                                             : FLAGS_pgsql_proxy_bind_address;
-  SCHECK(
-      !bind_address.empty(), IllegalState,
-      "No bind address found. Either pgsql_proxy_bind_address or rpc_bind_addresses must be set.");
+  auto bind_address = VERIFY_RESULT(GetPgUpgradeBindAddress());
 
   // Run local initdb to prepare the node for starting postgres.
   auto pg_conf = VERIFY_RESULT(pgwrapper::PgProcessConf::CreateValidateAndRunInitDb(
@@ -529,6 +611,17 @@ Status YsqlInitDBAndMajorUpgradeHandler::PerformPgUpgrade(const LeaderEpoch& epo
     }
   }
   pg_upgrade_params.old_version_pg_port = closest_ts_hp.port();
+
+  if (FLAGS_TEST_kill_master_before_ysql_pg_upgrade) {
+    // postgres sets its parent-death signal before it writes postmaster.pid, so waiting for the
+    // file ensures postgres exits with us, as it would after a real kill.
+    const auto pid_file = JoinPathSegments(pg_upgrade_data_dir, "postmaster.pid");
+    auto s = WaitFor(
+        [&pid_file]() -> Result<bool> { return Env::Default()->FileExists(pid_file); },
+        MonoDelta::FromSeconds(30), "postgres to write " + pid_file);
+    LOG(INFO) << "TEST: Killing yb-master before running pg_upgrade, postmaster.pid wait: " << s;
+    kill(getpid(), SIGKILL);
+  }
 
   SCHECK(!FLAGS_TEST_fail_ysql_pg_upgrade, InternalError, "TEST: Injected pg_upgrade failure");
 

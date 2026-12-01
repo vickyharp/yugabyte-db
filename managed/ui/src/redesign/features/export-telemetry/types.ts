@@ -12,6 +12,11 @@ export enum TelemetryProviderType {
   OTLP = 'OTLP'
 }
 
+export interface HeaderKeyValue {
+  key: string;
+  value: string;
+}
+
 export interface ExportLogFormFields {
   name: string;
   config: {
@@ -42,6 +47,16 @@ export interface ExportLogFormFields {
     basicAuth?: BasicAuth;
     // Dynatrace
     apiToken?: string;
+    // S3 (roleArn is distinct from CloudWatch roleARN)
+    bucket?: string;
+    directoryPrefix?: string;
+    filePrefix?: string;
+    partition?: 'hour' | 'minute';
+    marshaler?: 'OTLP_JSON' | 'SUMO_IC';
+    roleArn?: string;
+    disableSSL?: boolean;
+    forcePathStyle?: boolean;
+    includeUniverseAndNodeInPrefix?: boolean;
     // OTLP
     protocol?: string;
     bearerToken?: { token?: string };
@@ -49,7 +64,10 @@ export interface ExportLogFormFields {
     metricsEndpoint?: string;
     compression?: string;
     timeoutSeconds?: number;
+    /** API / collector payload shape */
     headers?: Record<string, string>;
+    /** Form-only key/value rows for editing headers */
+    headerItems?: HeaderKeyValue[];
   };
 }
 

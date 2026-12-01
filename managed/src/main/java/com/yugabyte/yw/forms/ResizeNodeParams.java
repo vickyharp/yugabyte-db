@@ -7,6 +7,7 @@ import com.fasterxml.jackson.databind.annotation.JsonDeserialize;
 import com.yugabyte.yw.cloud.PublicCloudConstants;
 import com.yugabyte.yw.commissioner.Common;
 import com.yugabyte.yw.common.PlatformServiceException;
+import com.yugabyte.yw.common.Util;
 import com.yugabyte.yw.common.config.CustomerConfKeys;
 import com.yugabyte.yw.common.config.GlobalConfKeys;
 import com.yugabyte.yw.common.config.ProviderConfKeys;
@@ -20,19 +21,23 @@ import com.yugabyte.yw.models.Provider;
 import com.yugabyte.yw.models.Universe;
 import com.yugabyte.yw.models.helpers.DeviceInfo;
 import com.yugabyte.yw.models.helpers.NodeDetails;
+import io.swagger.annotations.ApiModelProperty;
+import java.time.Duration;
+import java.time.Instant;
 import java.util.Collection;
 import java.util.Date;
-import java.util.EnumSet;
 import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.Objects;
-import java.util.Set;
 import java.util.UUID;
 import java.util.concurrent.atomic.AtomicReference;
 import java.util.function.Consumer;
+import java.util.function.Function;
+import lombok.AllArgsConstructor;
 import lombok.Data;
 import lombok.EqualsAndHashCode;
+import lombok.Getter;
 import lombok.extern.slf4j.Slf4j;
 import org.apache.commons.lang3.time.DateUtils;
 import play.mvc.Http.Status;
@@ -46,15 +51,24 @@ public class ResizeNodeParams extends UpgradeWithGFlags {
 
   public static final int AZU_DISK_LIMIT_NO_DOWNTIME = 4 * 1024; // 4 TiB
 
-  private static final Set<Common.CloudType> SUPPORTED_CLOUD_TYPES =
-      EnumSet.of(
-          Common.CloudType.gcp,
-          Common.CloudType.aws,
-          Common.CloudType.kubernetes,
-          Common.CloudType.azu,
-          Common.CloudType.local);
+  /**
+   * Azure Premium SSD performance-tier downgrade cooldown. Azure holds the disk in the new tier for
+   * 12 hours before it can be shrunk back. Constant here because the forward smart-resize path
+   * never downgrades and therefore has no runtime flag.
+   */
+  public static final int AZU_PREMIUM_PERF_TIER_COOLDOWN_HOURS = 12;
 
   private boolean forceResizeNode;
+
+  // Set only on RollbackResizeNode params. Azure disk cooldown starts at the later of this and the
+  // node's lastVolumeUpdateTime, which can be older than a modify the failed resize never saved.
+  @ApiModelProperty(hidden = true)
+  private Date failedTaskCreateTime;
+
+  // Set only on RollbackResizeNode params, which clear forceResizeNode. A forced resize stops every
+  // node, so the rollback needs it to find nodes the failed resize may have left stopped.
+  @ApiModelProperty(hidden = true)
+  private boolean failedResizeForced;
 
   @Override
   public boolean isKubernetesUpgradeSupported() {
@@ -102,12 +116,18 @@ public class ResizeNodeParams extends UpgradeWithGFlags {
     for (Cluster cluster : clusters) {
       Collection<NodeDetails> nodesInCluster = universe.getNodesInCluster(cluster.uuid);
       UserIntent newUserIntent = cluster.userIntent;
+      Util.validateSpecificationsIfPresent(
+          newUserIntent.dedicatedNodes, newUserIntent.providerSpecifications, true);
       UserIntent currentUserIntent =
           universe.getUniverseDetails().getClusterByUuid(cluster.uuid).userIntent;
+      String masterDeviceInfoError =
+          getDedicatedMasterDeviceInfoErasedError(currentUserIntent, newUserIntent);
+      if (masterDeviceInfoError != null) {
+        throw new PlatformServiceException(Status.BAD_REQUEST, masterDeviceInfoError);
+      }
       if (!hasResizeChanges(currentUserIntent, newUserIntent, nodesInCluster)) {
         continue;
       }
-
       String errorStr =
           getResizeIsPossibleError(
               cluster.uuid, currentUserIntent, newUserIntent, universe, runtimeConfGetter);
@@ -126,6 +146,19 @@ public class ResizeNodeParams extends UpgradeWithGFlags {
     }
   }
 
+  /** Dedicated universes must keep masterDeviceInfo once set. */
+  private static String getDedicatedMasterDeviceInfoErasedError(
+      UserIntent currentUserIntent, UserIntent newUserIntent) {
+
+    if (currentUserIntent != null
+        && currentUserIntent.dedicatedNodes
+        && currentUserIntent.masterDeviceInfo != null
+        && (newUserIntent != null && newUserIntent.masterDeviceInfo == null)) {
+      return "Cannot clear masterDeviceInfo for a dedicated nodes universe";
+    }
+    return null;
+  }
+
   private boolean hasResizeChanges(
       UserIntent currentUserIntent,
       UserIntent newUserIntent,
@@ -139,8 +172,8 @@ public class ResizeNodeParams extends UpgradeWithGFlags {
               String oldInstanceType = currentUserIntent.getInstanceTypeForNode(n);
               String newInstanceType = newUserIntent.getInstanceTypeForNode(n);
 
-              DeviceInfo oldDevice = currentUserIntent.getDeviceInfoForNode(n);
-              DeviceInfo newDevice = newUserIntent.getDeviceInfoForNode(n);
+              DeviceInfo oldDevice = currentUserIntent.evaluateDeviceInfoForNode(n);
+              DeviceInfo newDevice = newUserIntent.evaluateDeviceInfoForNode(n);
 
               Integer newCgroupSize = newUserIntent.getCGroupSize(n);
               Integer oldCgroupSize = currentUserIntent.getCGroupSize(n);
@@ -212,24 +245,23 @@ public class ResizeNodeParams extends UpgradeWithGFlags {
       UserIntent newUserIntent,
       Universe universe,
       RuntimeConfGetter runtimeConfGetter) {
-    Provider provider = Provider.getOrBadRequest(UUID.fromString(currentUserIntent.provider));
-    boolean allowUnsupportedInstances =
-        runtimeConfGetter.getConfForScope(provider, ProviderConfKeys.allowUnsupportedInstances);
     if (currentUserIntent == null || newUserIntent == null) {
       return "Should have both intents, but got: " + currentUserIntent + ", " + newUserIntent;
-    }
-    // Check valid provider.
-    if (!SUPPORTED_CLOUD_TYPES.contains(currentUserIntent.providerType)) {
-      return "Smart resizing is only supported for AWS / GCP / K8S/ Azu, It is: "
-          + currentUserIntent.providerType.toString();
     }
     if (currentUserIntent.dedicatedNodes != newUserIntent.dedicatedNodes) {
       return "Smart resize is not possible if is dedicated mode changed";
     }
+    String masterDeviceInfoError =
+        getDedicatedMasterDeviceInfoErasedError(currentUserIntent, newUserIntent);
+    if (masterDeviceInfoError != null) {
+      return masterDeviceInfoError;
+    }
     Collection<NodeDetails> nodes = universe.getUniverseDetails().getNodesInCluster(clusterUUID);
     boolean hasChanges = false;
     Map<String, InstanceType> instanceTypeMap = new HashMap<>();
+    Function<NodeDetails, Provider> providerGetter = Util.getProviderGetter(universe);
     for (NodeDetails node : nodes) {
+      Provider provider = providerGetter.apply(node);
       Integer newCgroupSize = newUserIntent.getCGroupSize(node);
       Integer oldCgroupSize = currentUserIntent.getCGroupSize(node);
       hasChanges = hasChanges || !Objects.equals(oldCgroupSize, newCgroupSize);
@@ -238,15 +270,18 @@ public class ResizeNodeParams extends UpgradeWithGFlags {
       boolean instanceTypeChanged = false;
       if (!Objects.equals(newInstanceTypeCode, currentInstanceTypeCode)) {
         if (!instanceTypeMap.containsKey(newInstanceTypeCode)) {
+          boolean allowUnsupportedInstances =
+              runtimeConfGetter.getConfForScope(
+                  provider, ProviderConfKeys.allowUnsupportedInstances);
           InstanceType newInstanceType =
-              getInstanceType(currentUserIntent, newInstanceTypeCode, allowUnsupportedInstances);
+              getInstanceType(provider, newInstanceTypeCode, allowUnsupportedInstances);
           instanceTypeMap.put(newInstanceTypeCode, newInstanceType);
           if (newInstanceType == null) {
             return String.format(
                 "Provider %s of type %s does not contain the intended instance type '%s'",
-                currentUserIntent.provider, currentUserIntent.providerType, newInstanceTypeCode);
+                provider.getUuid(), provider.getCloudCode(), newInstanceTypeCode);
           }
-          if (currentUserIntent.providerType == Common.CloudType.azu) {
+          if (provider.getCloudCode() == Common.CloudType.azu) {
             InstanceType currentInstanceType =
                 InstanceType.getOrBadRequest(provider.getUuid(), currentInstanceTypeCode);
             if (newInstanceType.isAzureDiskless() != currentInstanceType.isAzureDiskless())
@@ -255,25 +290,26 @@ public class ResizeNodeParams extends UpgradeWithGFlags {
                   currentInstanceTypeCode, newInstanceTypeCode);
           }
         }
+        if (provider.getCloudCode() == Common.CloudType.onprem) {
+          return "Instance resizing is not supported for onprem providers";
+        }
         instanceTypeChanged = true;
         hasChanges = true;
       }
-      DeviceInfo curDeviceInfo = currentUserIntent.getDeviceInfoForNode(node);
-      DeviceInfo newDeviceInfo = newUserIntent.getDeviceInfoForNode(node);
+      DeviceInfo curDeviceInfo = currentUserIntent.evaluateDeviceInfoForNode(node);
+      DeviceInfo newDeviceInfo = newUserIntent.evaluateDeviceInfoForNode(node);
       AtomicReference<String> error = new AtomicReference<>();
       boolean nodeDiskChanged =
-          checkDiskChanged(
-              currentUserIntent.providerType, curDeviceInfo, newDeviceInfo, error::set);
+          checkDiskChanged(provider.getCloudCode(), curDeviceInfo, newDeviceInfo, error::set);
       if (error.get() != null) {
         return error.get();
       }
       if (nodeDiskChanged) {
-        if (curDeviceInfo.storageType == PublicCloudConstants.StorageType.UltraSSD_LRS
-            || curDeviceInfo.storageType == PublicCloudConstants.StorageType.PremiumV2_LRS) {
-          return String.format(
-              "%s doesn't support resizing without downtime", curDeviceInfo.storageType);
+        if (provider.getCloudCode() == Common.CloudType.onprem) {
+          return "Disk resizing is not supported for onprem providers";
         }
-        if (currentUserIntent.providerType == Common.CloudType.azu
+        if (provider.getCloudCode() == Common.CloudType.azu
+            && !isAzureDiskWithoutLiveExpandLimit(curDeviceInfo.storageType)
             && curDeviceInfo.volumeSize <= AZU_DISK_LIMIT_NO_DOWNTIME
             && newDeviceInfo.volumeSize > AZU_DISK_LIMIT_NO_DOWNTIME) {
           return "Cannot expand from "
@@ -285,27 +321,24 @@ public class ResizeNodeParams extends UpgradeWithGFlags {
         hasChanges = true;
       }
       boolean isHyperdisks =
-          currentUserIntent.providerType == Common.CloudType.gcp
+          provider.getCloudCode() == Common.CloudType.gcp
               && (curDeviceInfo.storageType == PublicCloudConstants.StorageType.Hyperdisk_Balanced
                   || curDeviceInfo.storageType
                       == PublicCloudConstants.StorageType.Hyperdisk_Extreme);
-      if ((currentUserIntent.providerType == Common.CloudType.aws || isHyperdisks)
-          && nodeDiskChanged) {
-        int cooldownInHours =
-            currentUserIntent.providerType == Common.CloudType.aws
-                ? runtimeConfGetter.getGlobalConf(GlobalConfKeys.awsDiskResizeCooldownHours)
-                : runtimeConfGetter.getGlobalConf(GlobalConfKeys.gcpHyperdiskResizeCooldownHours);
-        if (node.lastVolumeUpdateTime != null
-            && DateUtils.addHours(node.lastVolumeUpdateTime, cooldownInHours).after(new Date())) {
-          return String.format(
-              "Resize cooldown in %s (%d hours) is still active",
-              currentUserIntent.providerType, cooldownInHours);
+      if ((provider.getCloudCode() == Common.CloudType.aws || isHyperdisks) && nodeDiskChanged) {
+        DiskResizeCooldownStatus status =
+            evaluateDiskResizeCooldown(
+                provider.getCloudCode(),
+                curDeviceInfo,
+                node.lastVolumeUpdateTime,
+                runtimeConfGetter);
+        if (status != null && status.isActive()) {
+          return status.getMessage();
         }
       }
 
       if ((instanceTypeChanged || nodeDiskChanged)
-          && hasEphemeralStorage(
-              currentUserIntent.providerType, currentInstanceTypeCode, curDeviceInfo)) {
+          && hasEphemeralStorage(provider.getCloudCode(), currentInstanceTypeCode, curDeviceInfo)) {
         return "ResizeNode operation is not supported for instances with ephemeral drives";
       }
     }
@@ -314,6 +347,100 @@ public class ResizeNodeParams extends UpgradeWithGFlags {
     }
 
     return null;
+  }
+
+  /**
+   * Azure expands Premium SSD v2 and Ultra disks while they are attached to a running VM, with
+   * either an NVMe or a SCSI disk controller, and the rule that a disk of up to 4 TiB cannot grow
+   * past 4 TiB without deallocating the VM does not apply to them. Only the size can be changed
+   * this way: IOPS and throughput changes on Azure are rejected by {@code checkDiskChanged}.
+   */
+  private static boolean isAzureDiskWithoutLiveExpandLimit(
+      PublicCloudConstants.StorageType storageType) {
+    return storageType == PublicCloudConstants.StorageType.UltraSSD_LRS
+        || storageType == PublicCloudConstants.StorageType.PremiumV2_LRS;
+  }
+
+  /**
+   * Cloud disk-modify cooldown status. {@code active=true} means the caller must reject an
+   * IOPS/throughput/size change on this node right now; the operator retries after {@code
+   * remainingMinutes}. Shared between forward {@code getResizeIsPossibleError} and {@code
+   * ResizeNodeRollbackComputer} / {@code RollbackResizeNode} precheck.
+   */
+  @Getter
+  @AllArgsConstructor
+  public static class DiskResizeCooldownStatus {
+    private final boolean active;
+    private final int cooldownHours;
+    private final long remainingMinutes;
+    private final Common.CloudType cloudType;
+    private final String message;
+  }
+
+  /**
+   * Evaluates whether the cloud disk-modify cooldown is still active for a node. Returns {@code
+   * null} when the cloud/storage type has no cooldown (nothing to check). Uses {@code
+   * lastVolumeUpdateTime} when set; callers can fall back to the failed task create time (see
+   * {@link #evaluateDiskResizeCooldown(Common.CloudType, DeviceInfo, Date, Date,
+   * RuntimeConfGetter)}) when it is not.
+   */
+  public static DiskResizeCooldownStatus evaluateDiskResizeCooldown(
+      Common.CloudType cloudType,
+      DeviceInfo currentDeviceInfo,
+      Date lastVolumeUpdateTime,
+      RuntimeConfGetter runtimeConfGetter) {
+    return evaluateDiskResizeCooldown(
+        cloudType, currentDeviceInfo, lastVolumeUpdateTime, null, runtimeConfGetter);
+  }
+
+  /**
+   * Same as {@link #evaluateDiskResizeCooldown(Common.CloudType, DeviceInfo, Date,
+   * RuntimeConfGetter)} but uses {@code fallbackStart} (typically the failed ResizeNode task create
+   * time) when {@code lastVolumeUpdateTime} is null - {@code PersistResizeNode} never ran, so the
+   * disk was still modified in cloud but YBA never recorded the timestamp.
+   */
+  public static DiskResizeCooldownStatus evaluateDiskResizeCooldown(
+      Common.CloudType cloudType,
+      DeviceInfo currentDeviceInfo,
+      Date lastVolumeUpdateTime,
+      Date fallbackStart,
+      RuntimeConfGetter runtimeConfGetter) {
+    if (currentDeviceInfo == null) {
+      return null;
+    }
+    int cooldownHours;
+    if (cloudType == Common.CloudType.aws) {
+      cooldownHours = runtimeConfGetter.getGlobalConf(GlobalConfKeys.awsDiskResizeCooldownHours);
+    } else if (cloudType == Common.CloudType.gcp
+        && (currentDeviceInfo.storageType == PublicCloudConstants.StorageType.Hyperdisk_Balanced
+            || currentDeviceInfo.storageType
+                == PublicCloudConstants.StorageType.Hyperdisk_Extreme)) {
+      cooldownHours =
+          runtimeConfGetter.getGlobalConf(GlobalConfKeys.gcpHyperdiskResizeCooldownHours);
+    } else if (cloudType == Common.CloudType.azu
+        && currentDeviceInfo.storageType == PublicCloudConstants.StorageType.Premium_LRS) {
+      cooldownHours = AZU_PREMIUM_PERF_TIER_COOLDOWN_HOURS;
+    } else {
+      return null;
+    }
+    Date start = lastVolumeUpdateTime != null ? lastVolumeUpdateTime : fallbackStart;
+    if (start == null) {
+      return new DiskResizeCooldownStatus(false, cooldownHours, 0, cloudType, null);
+    }
+    Date cooldownEnd = DateUtils.addHours(start, cooldownHours);
+    Duration remaining = Duration.between(Instant.now(), cooldownEnd.toInstant());
+    if (remaining.isZero() || remaining.isNegative()) {
+      return new DiskResizeCooldownStatus(false, cooldownHours, 0, cloudType, null);
+    }
+    long remainingMinutes = remaining.toMinutes();
+    if (remaining.compareTo(Duration.ofMinutes(remainingMinutes)) > 0) {
+      remainingMinutes++;
+    }
+    String message =
+        String.format(
+            "Resize cooldown in %s (%d hours) is still active, retry in %d minute(s)",
+            cloudType, cooldownHours, remainingMinutes);
+    return new DiskResizeCooldownStatus(true, cooldownHours, remainingMinutes, cloudType, message);
   }
 
   private static boolean checkDiskChanged(
@@ -410,11 +537,10 @@ public class ResizeNodeParams extends UpgradeWithGFlags {
   }
 
   private static InstanceType getInstanceType(
-      UserIntent userIntent, String instanceTypeCode, boolean allowUnsupportedInstances) {
-    String provider = userIntent.provider;
+      Provider provider, String instanceTypeCode, boolean allowUnsupportedInstances) {
     List<InstanceType> instanceTypes =
         InstanceType.findByProvider(
-            Provider.getOrBadRequest(UUID.fromString(provider)),
+            provider,
             StaticInjectorHolder.injector().instanceOf(RuntimeConfGetter.class),
             allowUnsupportedInstances);
     return instanceTypes.stream()

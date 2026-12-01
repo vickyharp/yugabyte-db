@@ -14,7 +14,6 @@
 #include "yb/cdc/cdc_service.pb.h"
 #include "yb/cdc/xrepl_stream_metadata.h"
 
-#include "yb/common/entity_ids.h"
 #include "yb/common/transaction.h"
 #include "yb/common/wire_protocol.h"
 
@@ -28,15 +27,15 @@
 #include "yb/dockv/value.h"
 #include "yb/dockv/value_type.h"
 
-#include "yb/master/master_defaults.h"
+#include "yb/gutil/stl_util.h"
 
 #include "yb/tablet/tablet.h"
 #include "yb/tablet/tablet_metadata.h"
 #include "yb/tablet/tablet_peer.h"
 #include "yb/tablet/transaction_participant.h"
 
+#include "yb/util/debug.h"
 #include "yb/util/flags.h"
-#include "yb/gutil/stl_util.h"
 
 DEPRECATE_FLAG(int32, cdc_transaction_timeout_ms, "05_2021");
 DEPRECATE_FLAG(bool, cdc_enable_replicate_intents, "05_2021");
@@ -57,8 +56,7 @@ DEFINE_RUNTIME_AUTO_bool(xcluster_enable_subtxn_abort_propagation, kExternal, fa
 DEFINE_test_flag(int32, xcluster_producer_modify_sent_apply_safe_time_ms, 0,
     "If set, will modify the apply safe time by this many milliseconds.");
 
-namespace yb {
-namespace cdc {
+namespace yb::cdc {
 
 using namespace std::chrono_literals;
 using consensus::ReplicateMsgPtr;
@@ -150,6 +148,9 @@ Status PopulateWriteRecord(
 
       // Process intent records.
       record->set_time(msg.hybrid_time());
+      if (msg.write().has_external_hybrid_time()) {
+        record->set_external_hybrid_time(msg.write().external_hybrid_time());
+      }
       if (batch.has_transaction()) {
         auto* transaction_state = record->mutable_transaction_state();
         transaction_state->set_transaction_id(batch.transaction().transaction_id().ToBuffer());
@@ -264,6 +265,22 @@ Result<bool> PopulateChangeMetadataRecord(
     return false;
   }
 
+  if (kIsDebug) {
+    // Today the target skips CM ops that have a colocation id in a non-colocated tablet,
+    // assuming they are for a vector index (XClusterOutputClient::ProcessChangeMetadataOp).
+    const auto& colocated_table_id =
+        msg.change_metadata_request().schema().colocated_table_id();
+    auto metadata = context.tablet_peer->tablet_metadata();
+    if (colocated_table_id.has_colocation_id() &&
+        colocated_table_id.colocation_id() != kColocationIdNotSet && !metadata->colocated()) {
+      auto table_info = metadata->GetTableInfo(colocated_table_id.colocation_id());
+      DCHECK(!table_info.ok() || (*table_info)->IsVectorIndex())
+          << "Table with colocation id " << colocated_table_id.colocation_id()
+          << " in non-colocated tablet " << context.tablet_id
+          << " is not a vector index, but the xCluster target would skip its schema changes";
+    }
+  }
+
   auto* record = context.resp->add_records();
   record->set_operation(CDCRecordPB::CHANGE_METADATA);
   record->set_time(msg.hybrid_time());
@@ -321,7 +338,7 @@ Status GetChangesForXCluster(const XClusterGetChangesContext& context) {
   // In order to provide a transactionally consistent WAL, we need to perform the below steps:
   // If last_apply_safe_time is kInvalid
   //  1. last_apply_safe_time = Tablet Safe time
-  //  2. Resolve all intents and apply all the committed intents
+  //  2. Resolve all intents, so the APPLY records of committed transactions are in the WAL
   //  3. Set apply_safe_time_checkpoint_op_id = max raft-replicated opId
   //  4. If we send all records including apply_safe_time_checkpoint_op_id in the
   //     GetChangesResponsePB
@@ -329,7 +346,10 @@ Status GetChangesForXCluster(const XClusterGetChangesContext& context) {
   //    b. Reset last_apply_safe_time and apply_safe_time_checkpoint_op_id
   //  5. Else don't set any response.apply_safe_time. The next GetChanges RPC will reuse the
   //     computed last_apply_safe_time and apply_safe_time_checkpoint_op_id
-  if (transactional && !stream_tablet_metadata->last_apply_safe_time_.is_valid()) {
+  // ResolveIntents waits for the transaction loader, so while it loads, records are sent without
+  // an apply safe time instead of blocking the poll.
+  if (transactional && !stream_tablet_metadata->last_apply_safe_time_.is_valid() &&
+      txn_participant->AllTransactionsLoaded()) {
     // See if its time to update the apply safe time.
     if (txn_participant->GetNumRunningTransactions() == 0 ||
         !stream_tablet_metadata->last_apply_safe_time_update_time_ ||
@@ -337,8 +357,10 @@ Status GetChangesForXCluster(const XClusterGetChangesContext& context) {
                 (FLAGS_xcluster_consistent_wal_safe_time_frequency_ms * 1ms) <
             now) {
       update_apply_safe_time = true;
-      // Resolve and apply intents to make the leader_safe_time a valid apply_safe_time candidate.
-      RETURN_NOT_OK(txn_participant->ResolveIntents(leader_safe_time, context.deadline));
+      // Resolve intents, so the APPLY records of transactions committed at or before
+      // leader_safe_time are in the WAL, making it a valid apply_safe_time candidate.
+      RETURN_NOT_OK(txn_participant->ResolveIntents(
+          leader_safe_time, context.deadline, tablet::WaitForApply::kFalse));
     }
   }
 
@@ -371,8 +393,19 @@ Status GetChangesForXCluster(const XClusterGetChangesContext& context) {
   // Get the last checkpoint of records read, even if it is external.
   OpId last_checkpoint =
       messages.empty() ? context.from_op_id : OpId::FromPB(messages.back()->id());
-  // Filter out WAL records that are external.
-  EraseIf([](const auto& msg) { return msg->write().has_external_hybrid_time(); }, &messages);
+  // Loop-prevention filter. Streams stamped with xcluster_use_target_applied_filter drop only WAL
+  // entries that were applied by an xCluster consumer; legacy streams use the historical
+  // external_hybrid_time filter.
+  const bool use_target_applied_filter = context.stream_metadata->UseTargetAppliedFilter();
+  EraseIf(
+      [use_target_applied_filter](const auto& msg) {
+        const auto& write = msg->write();
+        if (use_target_applied_filter) {
+          return write.xcluster_target_applied();
+        }
+        return write.has_external_hybrid_time();
+      },
+      &messages);
 
   *context.have_more_messages =
       PREDICT_FALSE(FLAGS_TEST_xcluster_simulate_have_more_records) ? HaveMoreMessages::kTrue
@@ -445,14 +478,23 @@ Status GetChangesForXCluster(const XClusterGetChangesContext& context) {
       }
     }
   } else {
-    auto safe_time =
-        GetSafeTimeForTarget(leader_safe_time, ht_of_last_returned_message,
-                             *context.have_more_messages);
-    context.resp->set_safe_hybrid_time(safe_time.ToUint64());
+    // Non-transactional path: used for non-transactional tables (currently sequences_data), as well
+    // as non-transactional YCQL and non-transactional semi-automatic YSQL xCluster streams.
+    auto safe_time = GetSafeTimeForTarget(
+        leader_safe_time, ht_of_last_returned_message, *context.have_more_messages);
+    // safe_time is invalid when have_more_messages is true but every message in this batch was an
+    // external write that EraseIf filtered out (e.g., during the transient bidirectional window of
+    // an xCluster DR switchover).  Leave safe_hybrid_time unset rather than sending an invalid
+    // value: the consumer guards on has_safe_hybrid_time() and would discard it anyway (logging a
+    // spurious WARNING), and the checkpoint has already advanced past the external writes so the
+    // next poll returns a valid safe time.
+    if (safe_time.is_valid()) {
+      context.resp->set_safe_hybrid_time(safe_time.ToUint64());
+    }
   }
 
   *context.msgs_holder = consensus::ReplicateMsgsHolder(
-      nullptr, std::move(messages), std::move(consumption));
+      /*ops=*/nullptr, std::move(messages), std::move(consumption));
   (checkpoint.index > 0 ? checkpoint : context.from_op_id).ToPB(
       context.resp->mutable_checkpoint()->mutable_op_id());
 
@@ -471,5 +513,4 @@ Status GetChangesForXCluster(const XClusterGetChangesContext& context) {
   return Status::OK();
 }
 
-}  // namespace cdc
-}  // namespace yb
+} // namespace yb::cdc

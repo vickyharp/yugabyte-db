@@ -12,6 +12,7 @@ import java.sql.Statement;
 import java.util.Map;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.atomic.AtomicBoolean;
+import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicReference;
 
 import org.junit.After;
@@ -35,16 +36,29 @@ public class TestPgParallelReadIsolation extends BasePgSQLTest {
       LoggerFactory.getLogger(TestPgParallelReadIsolation.class);
   private static final String COLOCATED_DB = "codb";
   private static final String MAIN_TABLE = "foo";
-  private static final int NUM_ROWS = 100000;
+  // Under sanitizers the full-size table keeps ~1GB per tserver resident in the colocated
+  // tablet's memtable and intents.  Several copies of the test running in parallel then exhaust
+  // the host, starving reactor threads past the consensus stuck-RPC threshold, which FATALs the
+  // daemons.  Row count does not affect what any of the tests here assert: parallelism is forced
+  // via yb_parallel_range_rows, which yields the same two workers for either size.
+  private static final int NUM_ROWS = BuildTypeUtil.nonSanitizerVsSanitizer(100000, 10000);
 
   @Override
   protected Map<String, String> getTServerFlags() {
     Map<String, String> flagMap = super.getTServerFlags();
     flagMap.put("yb_enable_read_committed_isolation", "true");
-    flagMap.put("enable_object_locking_for_table_locks", "true");
-    flagMap.put("ysql_yb_ddl_transaction_block_enabled", "true");
-    flagMap.put("allowed_preview_flags_csv", "ysql_enable_concurrent_ddl");
-    flagMap.put("ysql_enable_concurrent_ddl", "true");
+    // testParallelReadWithConcurrentAlters runs ALTER TABLE alongside parallel readers, and
+    // testFreshUserSnapshotInConcurrentDDLMode needs the concurrent DDL mode. Without object
+    // locking to serialize the DDL against the readers, a worker can target a just-dropped
+    // attribute and trip Assert(!attr->attisdropped) in YbDmlAppendTargetRegularAttr.
+    toggleDDLMode(flagMap, /* useLegacy */ false);
+    return flagMap;
+  }
+
+  @Override
+  protected Map<String, String> getMasterFlags() {
+    Map<String, String> flagMap = super.getMasterFlags();
+    toggleDDLMode(flagMap, /* useLegacy */ false);
     return flagMap;
   }
 
@@ -309,9 +323,9 @@ public class TestPgParallelReadIsolation extends BasePgSQLTest {
 
   @Test
   public void testParallelReadWithConcurrentAlters() throws Exception {
-    final int NUM_ITERATIONS =
-        (BuildTypeUtil.isASAN() || BuildTypeUtil.isTSAN()) ? 20 : 100;
+    final int NUM_ITERATIONS = 100;
     final AtomicBoolean stop = new AtomicBoolean(false);
+    final AtomicInteger ddlIterations = new AtomicInteger(0);
     final AtomicReference<Exception> readerError = new AtomicReference<>();
     final AtomicReference<Exception> ddlError = new AtomicReference<>();
     final CountDownLatch readerStarted = new CountDownLatch(1);
@@ -331,6 +345,8 @@ public class TestPgParallelReadIsolation extends BasePgSQLTest {
         }
       } catch (Exception e) {
         readerError.set(e);
+      } finally {
+        stop.set(true);
       }
     });
 
@@ -342,7 +358,7 @@ public class TestPgParallelReadIsolation extends BasePgSQLTest {
                  .withAutoCommit(ENABLED)
                  .connect();
              Statement stmt = conn.createStatement()) {
-          for (int i = 0; i < NUM_ITERATIONS && readerError.get() == null; i++) {
+          for (int i = 0; i < NUM_ITERATIONS && !stop.get(); i++) {
             String colName = "ddl_col_" + i;
             stmt.execute(String.format(
                 "ALTER TABLE %s ADD COLUMN %s INT DEFAULT %d",
@@ -352,6 +368,7 @@ public class TestPgParallelReadIsolation extends BasePgSQLTest {
             stmt.execute(String.format(
                 "ALTER TABLE %s DROP COLUMN %s", MAIN_TABLE, colName));
             LOG.info("Dropped column {}", colName);
+            ddlIterations.incrementAndGet();
           }
         }
       } catch (Exception e) {
@@ -365,7 +382,13 @@ public class TestPgParallelReadIsolation extends BasePgSQLTest {
     ddlThread.start();
 
     ddlThread.join(120_000);
-    readerThread.join(10_000);
+    // Signal stop to the reader thread so it can exit if ddlThread is stuck.
+    LOG.info("Stopping the threads");
+    stop.set(true);
+    readerThread.join(30_000);
+    LOG.info("Reader thread has joined or timed out");
+    ddlThread.join(30_000);
+    LOG.info("DDL thread has joined or timed out");
 
     if (ddlError.get() != null) {
       throw new AssertionError("DDL thread failed", ddlError.get());
@@ -374,6 +397,16 @@ public class TestPgParallelReadIsolation extends BasePgSQLTest {
       throw new AssertionError(
           "Parallel reader failed during concurrent DDL",
           readerError.get());
+    }
+    if (ddlIterations.get() == 0) {
+      throw new AssertionError("DDL thread failed to execute any DDLs");
+    }
+
+    if (ddlThread.isAlive() || readerThread.isAlive()) {
+      throw new AssertionError(String.format(
+          "Worker threads did not exit before timeout "
+              + "(ddlAlive=%s, readerAlive=%s); @After cleanup may fail",
+          ddlThread.isAlive(), readerThread.isAlive()));
     }
   }
 }

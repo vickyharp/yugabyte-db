@@ -70,6 +70,7 @@ public class NodeScriptRunner {
     private String nodeAddress;
     private int exitCode;
     private String stdout;
+    private String stderr;
     private long executionTimeMs;
     private boolean success;
     private String errorMessage;
@@ -210,7 +211,9 @@ public class NodeScriptRunner {
         // Run script from file path using runScript which handles Node Agent and SSH fallback
         response =
             nodeUniverseManager.runScript(
-                node, universe, scriptParams.getScriptFile(), params, context);
+                NodeUniverseContext.of(universe, node, context),
+                scriptParams.getScriptFile(),
+                params);
       } else {
         List<String> cmd = new ArrayList<>();
         cmd.add("bash");
@@ -220,18 +223,28 @@ public class NodeScriptRunner {
           cmd.add("--"); // $0 placeholder required by bash -c for positional args to work
           cmd.addAll(params); // become $1, $2, ...
         }
-        response = nodeUniverseManager.runCommand(node, universe, cmd, context, false);
+        response =
+            nodeUniverseManager.runCommand(
+                NodeUniverseContext.of(universe, node, context), cmd, false);
       }
 
       long executionTime = System.currentTimeMillis() - nodeStartTime;
+
+      // The node agent transmits only one stream per command: stdout on success, stderr on
+      // failure (the other is dropped on the node before it is ever sent). ShellResponse collapses
+      // that single transmitted stream into message, so we route it to the correct field by exit
+      // code. There is no second stream to recover here.
+      boolean succeeded = response.getCode() == 0;
+      String output = response.getMessage();
 
       return NodeResult.builder()
           .nodeName(node.nodeName)
           .nodeAddress(node.cloudInfo.private_ip)
           .exitCode(response.getCode())
-          .stdout(response.getMessage())
+          .stdout(succeeded ? output : "")
+          .stderr(succeeded ? "" : output)
           .executionTimeMs(executionTime)
-          .success(response.getCode() == 0)
+          .success(succeeded)
           .build();
 
     } catch (Exception e) {

@@ -20,6 +20,7 @@
 
 #include "yb/tablet/tablet.h"
 #include "yb/tablet/tablet_peer.h"
+#include "yb/tablet/tablet_vector_indexes.h"
 
 #include "yb/tserver/xcluster_consumer_if.h"
 #include "yb/tserver/tablet_server.h"
@@ -43,6 +44,7 @@ DEFINE_RUNTIME_bool(tserver_heartbeat_metrics_add_leader_info, true,
             "Add leader info to metrics tserver sends to master");
 
 DECLARE_uint64(rocksdb_max_file_size_for_compaction);
+DECLARE_bool(enable_tiered_storage);
 
 using namespace std::literals;
 
@@ -91,6 +93,9 @@ void TServerMetricsHeartbeatDataProvider::DoAddData(
           storage_metadata->set_may_have_orphaned_post_split_data(
                 tablet->MayHaveOrphanedPostSplitData());
           storage_metadata->set_total_size(on_disk_size_info.total_on_disk_size);
+          storage_metadata->set_vector_index_size(on_disk_size_info.vector_index_disk_size);
+          storage_metadata->set_has_active_vector_index_backfill(
+              tablet->vector_indexes().HasActiveBackfill());
           if (FLAGS_tserver_heartbeat_metrics_add_leader_info) {
             auto consensus_result = tablet_peer->GetRaftConsensus();
             if (consensus_result) {
@@ -170,7 +175,8 @@ void TServerMetricsHeartbeatDataProvider::DoAddData(
   VLOG_WITH_PREFIX(4) << "Uptime seconds: "<< uptime_seconds;
 
   if (FLAGS_tserver_heartbeat_metrics_add_drive_data) {
-    for (const std::string& path : server().fs_manager()->GetFsRootDirs()) {
+    auto* fs_mgr = server().fs_manager();
+    for (const std::string& path : fs_mgr->GetFsRootDirs()) {
       auto stat = server().GetEnv()->GetFilesystemStatsBytes(path.c_str());
       if (!stat.ok()) {
         continue;
@@ -179,6 +185,15 @@ void TServerMetricsHeartbeatDataProvider::DoAddData(
       path_metric->set_path_id(path);
       path_metric->set_used_space(stat->used_space);
       path_metric->set_total_space(stat->total_space);
+      // Advertise the storage tier for data roots (tiered storage only). A WAL-only root has no
+      // tier: it still reports its space, which counts toward the node's capacity, but it is
+      // never counted as a data disk on any tier.
+      if (FLAGS_enable_tiered_storage) {
+        const auto& tier = fs_mgr->GetTierForDataRoot(path);
+        if (!tier.empty()) {
+          path_metric->set_storage_tier(tier);
+        }
+      }
     }
   }
 }

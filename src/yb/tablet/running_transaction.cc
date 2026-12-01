@@ -390,59 +390,71 @@ void RunningTransaction::DoStatusReceived(const TabletId& status_tablet,
   PgSessionRequestVersion pg_session_req_version = 0;
   SubtxnSet aborted_subtxn_set;
   const bool ok = status.ok();
+  const bool deleted = !ok && status.IsDeleted();
   int64_t new_request_id = -1;
   TabletId current_status_tablet;
   bool did_abort_txn = false;
+  HybridTime coordinator_safe_time;
   {
     MinRunningNotifier min_running_notifier(&context_.applier_);
     std::unique_lock<std::mutex> lock(context_.mutex_);
-    if (!ok) {
+    auto closing_status = context_.CheckClosing();
+    if (!closing_status.ok() || (!ok && !deleted)) {
       status_waiters_.swap(status_waiters);
       lock.unlock();
+      auto notify_status = ok ? closing_status : status;
       for (const auto& waiter : status_waiters) {
-        waiter.callback(status);
+        waiter.callback(notify_status);
       }
       return;
     }
 
-    if (response.status_hybrid_time().size() != 1 || response.status().size() != 1 ||
-        response.aborted_subtxn_set().size() > 1 || response.deadlock_reason().size() > 1) {
-      LOG_WITH_PREFIX(DFATAL)
-          << "Wrong number of status, status hybrid time, deadlock_reason, or aborted subtxn "
-          << "set entries, exactly one entry expected: "
-          << response.ShortDebugString();
-    } else if (PREDICT_FALSE(response.aborted_subtxn_set().empty())) {
-      YB_LOG_EVERY_N(WARNING, 1)
-          << "Empty aborted_subtxn_set in transaction status response. "
-          << "This should only happen when nodes are on different versions, e.g. during upgrade.";
+    if (deleted) {
+      transaction_status = TransactionStatus::ABORTED;
     } else {
-      auto aborted_subtxn_set_or_status = SubtxnSet::FromPB(
-          response.aborted_subtxn_set(0).set());
-      if (aborted_subtxn_set_or_status.ok()) {
-        time_of_status = HybridTime(response.status_hybrid_time()[0]);
-        transaction_status = response.status(0);
-        aborted_subtxn_set = aborted_subtxn_set_or_status.get();
-        if (!response.deadlock_reason().empty() &&
-            response.deadlock_reason(0).code() != AppStatusPB::OK) {
-          // response contains a deadlock specific error.
-          expected_deadlock_status = StatusFromPB(response.deadlock_reason(0));
-        }
-        if (!response.pg_session_req_version().empty() && response.pg_session_req_version(0)) {
-          pg_session_req_version = response.pg_session_req_version(0);
-        }
-      } else {
+      if (response.status_hybrid_time().size() != 1 || response.status().size() != 1 ||
+          response.aborted_subtxn_set().size() > 1 || response.deadlock_reason().size() > 1) {
         LOG_WITH_PREFIX(DFATAL)
-            << "Could not deserialize SubtxnSet: "
-            << "error - " << aborted_subtxn_set_or_status.status().ToString()
-            << " response - " << response.ShortDebugString();
+            << "Wrong number of status, status hybrid time, deadlock_reason, or aborted subtxn "
+            << "set entries, exactly one entry expected: "
+            << response.ShortDebugString();
+      } else if (PREDICT_FALSE(response.aborted_subtxn_set().empty())) {
+        YB_LOG_EVERY_N(WARNING, 1)
+            << "Empty aborted_subtxn_set in transaction status response. "
+            << "This should only happen when nodes are on different versions, e.g. during upgrade.";
+      } else {
+        auto aborted_subtxn_set_or_status = SubtxnSet::FromPB(
+            response.aborted_subtxn_set(0).set());
+        if (aborted_subtxn_set_or_status.ok()) {
+          time_of_status = HybridTime(response.status_hybrid_time()[0]);
+          transaction_status = response.status(0);
+          aborted_subtxn_set = aborted_subtxn_set_or_status.get();
+          if (!response.deadlock_reason().empty() &&
+              response.deadlock_reason(0).code() != AppStatusPB::OK) {
+            // response contains a deadlock specific error.
+            expected_deadlock_status = StatusFromPB(response.deadlock_reason(0));
+          }
+          if (!response.pg_session_req_version().empty() && response.pg_session_req_version(0)) {
+            pg_session_req_version = response.pg_session_req_version(0);
+          }
+        } else {
+          LOG_WITH_PREFIX(DFATAL)
+              << "Could not deserialize SubtxnSet: "
+              << "error - " << aborted_subtxn_set_or_status.status().ToString()
+              << " response - " << response.ShortDebugString();
+        }
+      }
+
+      if (const auto num_entries = response.coordinator_safe_time().size();
+          num_entries > 1) {
+        LOG_WITH_PREFIX(DFATAL)
+            << "Wrong number of coordinator safe time entries, at most one expected: "
+            << response.ShortDebugString();
+      } else if (num_entries == 1) {
+        coordinator_safe_time = HybridTime::FromPB(response.coordinator_safe_time(0));
       }
     }
 
-    LOG_IF_WITH_PREFIX(DFATAL, response.coordinator_safe_time().size() > 1)
-        << "Wrong number of coordinator safe time entries, at most one expected: "
-        << response.ShortDebugString();
-    auto coordinator_safe_time = response.coordinator_safe_time().size() == 1
-        ? HybridTime::FromPB(response.coordinator_safe_time(0)) : HybridTime();
     did_abort_txn = UpdateStatus(
         status_tablet, transaction_status, time_of_status, coordinator_safe_time,
         aborted_subtxn_set, expected_deadlock_status, pg_session_req_version);
@@ -484,9 +496,12 @@ std::vector<StatusRequest> RunningTransaction::ExtractFinishedStatusWaitersUnloc
   result.reserve(status_waiters_.size());
   auto w = status_waiters_.begin();
   for (auto it = status_waiters_.begin(); it != status_waiters_.end(); ++it) {
+    // For a waiter newer than this request, GetStatusAt returning none means the txn was PENDING
+    // at time_of_status < global_limit_ht. Even if read_ht <= time_of_status, the txn may still
+    // commit before global_limit_ht and before the waiter's read began, so keep the waiter for
+    // the next request.
     if (it->serial_no <= serial_no ||
-        GetStatusAt(it->global_limit_ht, time_of_status, transaction_status) ||
-        it->read_ht <= time_of_status) {
+        GetStatusAt(it->global_limit_ht, time_of_status, transaction_status)) {
       result.push_back(std::move(*it));
     } else {
       if (w != it) {
@@ -577,7 +592,7 @@ void RunningTransaction::AbortReceived(const TabletId& status_tablet,
     abort_waiters_.swap(abort_waiters);
     // kMax status_time means that this status is not yet replicated and could be rejected.
     // So we could use it as reply to Abort, but cannot store it as transaction status.
-    if (result.ok() && result->status_time != HybridTime::kMax) {
+    if (!context_.Closing() && result.ok() && result->status_time != HybridTime::kMax) {
       auto coordinator_safe_time = HybridTime::FromPB(response.coordinator_safe_time());
       did_abort_txn = UpdateStatus(
           status_tablet, result->status, result->status_time, coordinator_safe_time,
@@ -608,9 +623,15 @@ Status MakeAbortedStatus(const TransactionId& id) {
   return CreateAbortedStatus("Transaction aborted: $0", id);
 }
 
+void RunningTransaction::SetApplyData(const docdb::ApplyTransactionState& apply_state) {
+  SetApplyData(apply_state, /* data= */ nullptr, /* operation= */ nullptr,
+               ApplyOnCallingThread::kFalse);
+}
+
 void RunningTransaction::SetApplyData(const docdb::ApplyTransactionState& apply_state,
                                       const TransactionApplyData* data,
-                                      ScopedRWOperation* operation) {
+                                      ScopedRWOperation* operation,
+                                      ApplyOnCallingThread apply_on_calling_thread) {
   // TODO(savepoints): Add test to ensure that apply_state.aborted is properly set here.
   apply_state_ = apply_state;
   bool active = apply_state_.active();
@@ -634,7 +655,12 @@ void RunningTransaction::SetApplyData(const docdb::ApplyTransactionState& apply_
         << "Commit time does not match: " << local_commit_time_ << " vs " << data->commit_ht;
 
     if (apply_intents_task_.Prepare(shared_from_this(), operation)) {
-      context_.participant_context_.StrandEnqueue(&apply_intents_task_);
+      if (apply_on_calling_thread) {
+        apply_intents_task_.Run();
+        apply_intents_task_.Done(Status::OK());
+      } else {
+        context_.participant_context_.StrandEnqueue(&apply_intents_task_);
+      }
     } else {
       LOG_WITH_PREFIX(DFATAL) << "Unable to prepare apply intents task";
     }
@@ -652,12 +678,17 @@ void RunningTransaction::SetApplyData(const docdb::ApplyTransactionState& apply_
   }
 }
 
-void RunningTransaction::SetApplyOpId(const OpId& op_id) {
+void RunningTransaction::SetApplyInfo(const OpId& op_id, HybridTime log_ht) {
   apply_record_op_id_ = op_id;
+  apply_record_log_ht_ = log_ht;
 }
 
 bool RunningTransaction::ProcessingApply() const {
   return processing_apply_.load(std::memory_order_acquire);
+}
+
+void RunningTransaction::SetProcessingApply(bool value) {
+  processing_apply_.store(value, std::memory_order_release);
 }
 
 const TabletId& RunningTransaction::status_tablet() const {

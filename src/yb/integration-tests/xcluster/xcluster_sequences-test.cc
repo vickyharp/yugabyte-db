@@ -22,11 +22,13 @@
 #include "yb/integration-tests/xcluster/xcluster_test_utils.h"
 
 #include "yb/master/catalog_manager.h"
+#include "yb/master/mini_master.h"
 #include "yb/master/xcluster/xcluster_manager.h"
 #include "yb/master/xcluster/xcluster_status.h"
 
 #include "yb/tserver/mini_tablet_server.h"
 
+#include "yb/util/curl_util.h"
 #include "yb/util/logging_test_util.h"
 
 DECLARE_bool(TEST_simulate_EnsureSequenceUpdatesAreInWal_failure);
@@ -389,7 +391,7 @@ TEST_F(XClusterAutomaticModeTest, SequencePausingAndSafeTime) {
   ASSERT_OK(PauseResumeXClusterProducerStreams({sequences_stream_id}, /*is_paused=*/true));
   ASSERT_OK(
       StringWaiterLogSink("Replication is paused from the producer for stream").WaitFor(300s));
-  ASSERT_NOK(WaitForSafeTimeToAdvanceToNow(namespaces_to_replicate));
+  ASSERT_OK(VerifySafeTimeDoesNotAdvanceToNow(namespaces_to_replicate));
 
   ASSERT_OK(PauseResumeXClusterProducerStreams({sequences_stream_id}, /*is_paused=*/false));
   ASSERT_OK(WaitForSafeTimeToAdvanceToNow(namespaces_to_replicate));
@@ -427,7 +429,7 @@ TEST_F(XClusterAutomaticModeTest, SequencePausingIsolation) {
 
     std::vector<NamespaceName> paused_namespaces = {namespace_to_pause};
     std::vector<NamespaceName> unpaused_namespaces = {other_namespace};
-    ASSERT_NOK(WaitForSafeTimeToAdvanceToNow(paused_namespaces));
+    ASSERT_OK(VerifySafeTimeDoesNotAdvanceToNow(paused_namespaces));
     ASSERT_OK(WaitForSafeTimeToAdvanceToNow(unpaused_namespaces));
 
     LOG(INFO) << "***** Unpausing namespace: " << namespace_to_pause

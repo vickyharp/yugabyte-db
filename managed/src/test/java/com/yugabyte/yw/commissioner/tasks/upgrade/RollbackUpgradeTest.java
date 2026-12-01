@@ -5,10 +5,12 @@ package com.yugabyte.yw.commissioner.tasks.upgrade;
 import static com.yugabyte.yw.commissioner.UserTaskDetails.SubTaskGroupType.DownloadingSoftware;
 import static com.yugabyte.yw.commissioner.tasks.UniverseTaskBase.ServerType.MASTER;
 import static com.yugabyte.yw.commissioner.tasks.UniverseTaskBase.ServerType.TSERVER;
+import static com.yugabyte.yw.models.TaskInfo.State.Aborted;
 import static com.yugabyte.yw.models.TaskInfo.State.Success;
 import static org.junit.Assert.assertEquals;
 import static org.junit.Assert.assertFalse;
 import static org.junit.Assert.assertNull;
+import static org.junit.Assert.assertTrue;
 import static org.mockito.ArgumentMatchers.any;
 import static org.mockito.ArgumentMatchers.anyBoolean;
 import static org.mockito.ArgumentMatchers.anyList;
@@ -48,6 +50,7 @@ import java.util.Map;
 import java.util.UUID;
 import java.util.stream.Collectors;
 import junitparams.JUnitParamsRunner;
+import junitparams.Parameters;
 import lombok.extern.slf4j.Slf4j;
 import org.apache.commons.lang3.StringUtils;
 import org.junit.Before;
@@ -349,7 +352,7 @@ public class RollbackUpgradeTest extends UpgradeTaskTest {
   }
 
   @Test
-  public void testRollbackRetries() {
+  public void testRollbackRetries() throws Exception {
     updatePrevYbSoftwareConfig("2.21.0.0-b1", "2.21.0.0-b2");
     factory
         .forUniverse(defaultUniverse)
@@ -359,19 +362,112 @@ public class RollbackUpgradeTest extends UpgradeTaskTest {
     taskParams.expectedUniverseVersion = -1;
     taskParams.sleepAfterMasterRestartMillis = 0;
     taskParams.sleepAfterTServerRestartMillis = 0;
-    super.verifyTaskRetries(
+
+    int nodeCount = defaultUniverse.getMasters().size() + defaultUniverse.getTServers().size();
+    mockDBServerVersion("2.21.0.0-b2", "2.21.0.0-b1", nodeCount);
+
+    // Abort once mid-rollback and retry to completion. Full per-position verifyTaskRetries is not
+    // used because idempotent rollback shrinks the task graph on retry (fewer per-node rolling
+    // steps), which makes tail comparison against the first-run graph unstable.
+    setPausePosition(0);
+    UUID taskUuid = commissioner.submit(TaskType.RollbackUpgrade, taskParams);
+    CustomerTask.create(
         defaultCustomer,
-        CustomerTask.TaskType.RollbackUpgrade,
+        taskParams.getUniverseUUID(),
+        taskUuid,
         CustomerTask.TargetType.Universe,
-        defaultUniverse.getUniverseUUID(),
-        TaskType.RollbackUpgrade,
-        taskParams,
-        false);
+        CustomerTask.TaskType.RollbackUpgrade,
+        "fake-name");
+    waitForTaskPaused(taskUuid);
+    TaskInfo taskInfo = TaskInfo.getOrBadRequest(taskUuid);
+
+    clearAbortOrPausePositions();
+    setAbortPosition(10);
+    mockDBServerVersion("2.21.0.0-b2", nodeCount);
+    commissioner.resumeTask(taskUuid);
+    taskInfo = waitForTask(taskUuid);
+    assertEquals(Aborted, taskInfo.getTaskState());
+
+    clearAbortOrPausePositions();
+    CustomerTask retryCustomerTask =
+        customerTaskManager.retryCustomerTask(defaultCustomer.getUuid(), taskUuid);
+    UUID retryUuid = retryCustomerTask.getTaskUUID();
+    mockDBServerVersion("2.21.0.0-b1", nodeCount);
+    commissioner.resumeTask(retryUuid);
+    taskInfo = waitForTask(retryUuid);
+    assertEquals(Success, taskInfo.getTaskState());
+
     checkUniverseNodesStates(taskParams.getUniverseUUID());
     defaultUniverse = Universe.getOrBadRequest(defaultUniverse.getUniverseUUID());
     assertFalse(defaultUniverse.getUniverseDetails().isSoftwareRollbackAllowed);
     assertEquals(
         SoftwareUpgradeState.Ready, defaultUniverse.getUniverseDetails().softwareUpgradeState);
+  }
+
+  @Test
+  @Parameters({"PreFinalize", "UpgradeFailed", "Paused"})
+  public void testRollbackAbortedBeforeReadyFailsRollbackAndRetryCompletes(String startState)
+      throws Exception {
+    // Rollback saves the old version before the Ready state, so an abort between the two leaves
+    // RollingBack, which the failure handler turns into RollbackFailed. Paused is a canary upgrade
+    // paused between AZs.
+    updatePrevYbSoftwareConfig("2.21.0.0-b1", "2.21.0.0-b2");
+    TestHelper.updateUniverseSoftwareUpgradeState(
+        defaultUniverse, SoftwareUpgradeState.valueOf(startState));
+    factory
+        .forUniverse(defaultUniverse)
+        .setValue(UniverseConfKeys.autoFlagUpdateSleepTimeInMilliSeconds.getKey(), "0ms");
+    RollbackUpgradeParams taskParams = new RollbackUpgradeParams();
+    taskParams.setUniverseUUID(defaultUniverse.getUniverseUUID());
+    taskParams.expectedUniverseVersion = -1;
+    taskParams.sleepAfterMasterRestartMillis = 0;
+    taskParams.sleepAfterTServerRestartMillis = 0;
+    int nodeCount = defaultUniverse.getMasters().size() + defaultUniverse.getTServers().size();
+    mockDBServerVersion("2.21.0.0-b2", "2.21.0.0-b1", nodeCount);
+
+    UUID taskUuid;
+    TaskInfo taskInfo;
+    try {
+      setPausePosition(0);
+      taskUuid = commissioner.submit(TaskType.RollbackUpgrade, taskParams);
+      CustomerTask.create(
+          defaultCustomer,
+          taskParams.getUniverseUUID(),
+          taskUuid,
+          CustomerTask.TargetType.Universe,
+          CustomerTask.TaskType.RollbackUpgrade,
+          "fake-name");
+      waitForTaskPaused(taskUuid);
+      // The rollback subtasks are created only after the freeze runs.
+      setPausePosition(firstSubTaskPosition(taskUuid, TaskType.FreezeUniverse) + 1);
+      commissioner.resumeTask(taskUuid);
+      waitForTaskPaused(taskUuid);
+      setAbortPosition(lastSubTaskPosition(taskUuid, TaskType.UpdateUniverseState));
+      commissioner.resumeTask(taskUuid);
+      taskInfo = waitForTask(taskUuid);
+    } finally {
+      clearAbortOrPausePositions();
+    }
+
+    assertEquals(Aborted, taskInfo.getTaskState());
+    defaultUniverse = Universe.getOrBadRequest(defaultUniverse.getUniverseUUID());
+    assertEquals(
+        SoftwareUpgradeState.RollbackFailed,
+        defaultUniverse.getUniverseDetails().softwareUpgradeState);
+    assertEquals(
+        "2.21.0.0-b1",
+        defaultUniverse.getUniverseDetails().getPrimaryCluster().userIntent.ybSoftwareVersion);
+    assertTrue(defaultUniverse.getUniverseDetails().isSoftwareRollbackAllowed);
+
+    mockDBServerVersion("2.21.0.0-b1", nodeCount);
+    CustomerTask retry = customerTaskManager.retryCustomerTask(defaultCustomer.getUuid(), taskUuid);
+    taskInfo = waitForTask(retry.getTaskUUID());
+
+    assertEquals(Success, taskInfo.getTaskState());
+    defaultUniverse = Universe.getOrBadRequest(defaultUniverse.getUniverseUUID());
+    assertEquals(
+        SoftwareUpgradeState.Ready, defaultUniverse.getUniverseDetails().softwareUpgradeState);
+    assertFalse(defaultUniverse.getUniverseDetails().isSoftwareRollbackAllowed);
   }
 
   @Test
@@ -401,11 +497,10 @@ public class RollbackUpgradeTest extends UpgradeTaskTest {
     assertTaskType(subTasksByPosition.get(position++), TaskType.UpdateConsistencyCheck);
     assertTaskType(subTasksByPosition.get(position++), TaskType.FreezeUniverse);
     assertTaskType(subTasksByPosition.get(position++), TaskType.UpdateUniverseState);
-    assertTaskType(subTasksByPosition.get(position++), TaskType.RollbackAutoFlags);
-
     List<TaskInfo> downloadTasks = subTasksByPosition.get(position++);
     assertTaskType(downloadTasks, TaskType.AnsibleConfigureServers);
     assertEquals(5, downloadTasks.size());
+    assertTaskType(subTasksByPosition.get(position++), TaskType.RollbackAutoFlags);
     assertTaskType(subTasksByPosition.get(position++), TaskType.ModifyBlackList);
     position = assertSequence(subTasksByPosition, TSERVER, position, true, true);
     position = assertSequence(subTasksByPosition, MASTER, position, true, false);
@@ -445,11 +540,10 @@ public class RollbackUpgradeTest extends UpgradeTaskTest {
     assertTaskType(subTasksByPosition.get(position++), TaskType.UpdateConsistencyCheck);
     assertTaskType(subTasksByPosition.get(position++), TaskType.FreezeUniverse);
     assertTaskType(subTasksByPosition.get(position++), TaskType.UpdateUniverseState);
-    assertTaskType(subTasksByPosition.get(position++), TaskType.RollbackAutoFlags);
-
     List<TaskInfo> downloadTasks = subTasksByPosition.get(position++);
     assertTaskType(downloadTasks, TaskType.AnsibleConfigureServers);
     assertEquals(5, downloadTasks.size());
+    assertTaskType(subTasksByPosition.get(position++), TaskType.RollbackAutoFlags);
     position = assertSequence(subTasksByPosition, TSERVER, position, false, true);
     position = assertSequence(subTasksByPosition, MASTER, position, false, false);
     position = assertSequence(subTasksByPosition, MASTER, position, false, true);
@@ -491,10 +585,10 @@ public class RollbackUpgradeTest extends UpgradeTaskTest {
     assertTaskType(subTasksByPosition.get(position++), TaskType.UpdateConsistencyCheck);
     assertTaskType(subTasksByPosition.get(position++), TaskType.FreezeUniverse);
     assertTaskType(subTasksByPosition.get(position++), TaskType.UpdateUniverseState);
-    assertTaskType(subTasksByPosition.get(position++), TaskType.RollbackAutoFlags);
     List<TaskInfo> downloadTasks = subTasksByPosition.get(position++);
     assertTaskType(downloadTasks, TaskType.AnsibleConfigureServers);
     assertEquals(4, downloadTasks.size());
+    assertTaskType(subTasksByPosition.get(position++), TaskType.RollbackAutoFlags);
     assertEquals(100.0, taskInfo.getPercentCompleted(), 0);
     assertEquals(Success, taskInfo.getTaskState());
     defaultUniverse = Universe.getOrBadRequest(defaultUniverse.getUniverseUUID());
@@ -544,9 +638,9 @@ public class RollbackUpgradeTest extends UpgradeTaskTest {
     mockUpgrade
         .precheckTasks(getPrecheckTasks(false))
         .addTasks(TaskType.UpdateUniverseState)
-        .addTasks(TaskType.RollbackAutoFlags)
         .addSimultaneousTasks(
             TaskType.AnsibleConfigureServers, defaultUniverse.getTServers().size())
+        .addTasks(TaskType.RollbackAutoFlags)
         .addSimultaneousTasks(TaskType.SetFlagInMemory, defaultUniverse.getMasters().size())
         .addSimultaneousTasks(TaskType.SetFlagInMemory, defaultUniverse.getTServers().size())
         .addSimultaneousTasks(TaskType.AnsibleConfigureServers, defaultUniverse.getMasters().size())

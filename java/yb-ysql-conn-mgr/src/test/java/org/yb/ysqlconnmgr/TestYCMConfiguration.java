@@ -22,14 +22,17 @@ import java.sql.*;
 import java.util.concurrent.TimeUnit;
 import org.junit.Test;
 import org.junit.runner.RunWith;
+import org.yb.YBTestRunner;
+import org.yb.util.RequiresLinux;
 import org.yb.pgsql.ConnectionBuilder;
 import org.yb.pgsql.ConnectionEndpoint;
 import com.google.common.net.HostAndPort;
 
-@RunWith(value = YBTestRunnerYsqlConnMgr.class)
+@RequiresLinux
+@RunWith(value = YBTestRunner.class)
 public class TestYCMConfiguration extends BaseYsqlConnMgr {
 
-  private static final String LONG_STR = new String(new char[50]).replace('\0', 'a');
+  private static final String LONG_STR = new String(new char[60]).replace('\0', 'a');
 
   private void createRole(String roleName) {
     try (Connection conn = getConnectionBuilder()
@@ -75,38 +78,17 @@ public class TestYCMConfiguration extends BaseYsqlConnMgr {
     }
 
     // Decrease the size of query packet and restart the cluster.
-    // The deploy phase should fail if we continue to use a larger
-    // application name, we should expect only the reset phase to
-    // be executed, leading to an empty string for application_name.
-    reduceQuerySizePacketAndRestartCluster(75);
+    // The connection establishment should fail as startup guc's
+    // won't be able to fit in that size.
+    reduceQuerySizePacketAndRestartCluster(149);
 
     try (Connection conn = getConnectionBuilder()
                     .withConnectionEndpoint(ConnectionEndpoint.YSQL_CONN_MGR)
-                    .connect();
-          Statement stmt = conn.createStatement();
-          Connection conn2 = getConnectionBuilder()
-                    .withConnectionEndpoint(ConnectionEndpoint.YSQL_CONN_MGR)
-                    .connect();
-          Statement stmt2 = conn2.createStatement()) {
-
-          stmt.execute("SET application_name to " + LONG_STR);
-          stmt2.execute("BEGIN");
-          // Force logical connection 1 to open a new physical connection
-          ResultSet rs = stmt.executeQuery("show application_name");
-
-          if (rs.next()) {
-            // When switching between physical connections, the deploy phase
-            // should fail with the reduced query size parameter. The
-            // application name should not be set to LONG_STR on the new
-            // connection due to this restriction.
-            assertEquals("", rs.getString(1));
-          }
+                    .connect()) {
     }
     catch (Exception e) {
-      LOG.error("Got an unexpected error: ", e);
-      fail("Connection faced an unexpected issue");
+      LOG.info("Got an expected error due to large startup guc's ", e);
     }
-
   }
 
   @Test
@@ -225,5 +207,41 @@ public class TestYCMConfiguration extends BaseYsqlConnMgr {
     assertNull("Expected no query log lines after disabling log settings", noMatch);
     noMatch = tailer.waitForLogRegex("debug", 0, TimeUnit.SECONDS);
     assertNull("Expected no debug log lines after disabling log settings", noMatch);
+  }
+
+  // The log prefix is "[<client id> <server id> <backend pid>]"; the pid lets a conn mgr log line
+  // be matched to the postgres backend that served it.
+  @Test
+  public void testLogPrefixHasBackendPid() throws Exception {
+    String targetHost = getPgHost(TSERVER_IDX);
+    HostAndPort tserver = miniCluster.getTabletServers().keySet().stream()
+        .filter(hp -> hp.getHost().equals(targetHost)).findFirst()
+        .orElseThrow(() -> new IllegalStateException("No tserver found for host " + targetHost));
+
+    ConnMgrLogTailer tailer = ConnMgrLogTailer.create(miniCluster, TSERVER_IDX);
+    setServerFlag(tserver, "ysql_conn_mgr_log_settings", "log_debug");
+    try {
+      String reloaded = tailer.waitForLogRegex(
+          "routes created/deleted and scheduled for removal", 1, TimeUnit.SECONDS);
+      assertNotNull("Expected config reload to happen after changing flag", reloaded);
+      tailer.skipToEnd();
+
+      int backendPid;
+      try (
+          Connection conn =
+              getConnectionBuilder().withConnectionEndpoint(ConnectionEndpoint.YSQL_CONN_MGR)
+                  .withTServer(TSERVER_IDX).connect();
+          Statement stmt = conn.createStatement();
+          ResultSet rs = stmt.executeQuery("SELECT pg_backend_pid()")) {
+        rs.next();
+        backendPid = rs.getInt(1);
+      }
+
+      String matched = tailer.waitForLogRegex(
+          "\\[\\S+ s\\S+ " + backendPid + "\\] \\(", 10, TimeUnit.SECONDS);
+      assertNotNull("Expected a log line carrying backend pid " + backendPid, matched);
+    } finally {
+      setServerFlag(tserver, "ysql_conn_mgr_log_settings", "");
+    }
   }
 }

@@ -19,14 +19,16 @@ import java.util.Map;
 import org.junit.Test;
 import org.junit.runner.RunWith;
 import org.yb.minicluster.MiniYBClusterBuilder;
-import org.yb.util.YBTestRunnerNonTsanOnly;
+import org.yb.YBTestRunner;
+import org.yb.util.SkipOnTSAN;
 
 import com.google.common.collect.ImmutableMap;
 
 /**
  * Runs the pg_regress test suite on YB code.
  */
-@RunWith(value=YBTestRunnerNonTsanOnly.class)
+@SkipOnTSAN
+@RunWith(value=YBTestRunner.class)
 public class TestPgRegressTablespaces extends BasePgRegressTest {
   private List<Map<String, String>> perTserverZonePlacementFlags = Arrays.asList(
       ImmutableMap.of(
@@ -59,6 +61,10 @@ public class TestPgRegressTablespaces extends BasePgRegressTest {
     builder.perTServerFlags(perTserverZonePlacementFlags);
     builder.numTservers(perTserverZonePlacementFlags.size());
     builder.addMasterFlags(masterFlags);
+    // The schedule exercises the tablespace storage_tier option, which is behind the
+    // tiered-storage preview flag.
+    builder.addCommonFlag("enable_tiered_storage", "true");
+    builder.addCommonFlag("allowed_preview_flags_csv", "enable_tiered_storage");
   }
 
   @Override

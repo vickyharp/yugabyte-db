@@ -130,7 +130,6 @@ INSERT INTO ybaggtest2 VALUES (1), (2), (3);
 \set query 'SELECT COUNT(*) FROM ybaggtest2'
 -- tests using run_ss_ios cannot use a plain index scan (so they also cannot use a bitmap index scan)
 -- adding a hint would just re-test sequential scan
--- TODO(#31195): update EXPLAIN outputs having constant = constant.
 \set run_ss_ios ':explain :query; :explain :ss :query; :explain :ios :query; :ss :query; :ios :query;'
 :run_ss_ios;
 \set query 'SELECT COUNT(a) FROM ybaggtest2'
@@ -362,6 +361,17 @@ ORDER BY v1;
 
 DROP TABLE ptest;
 DROP TABLE nlptest;
+
+--
+-- #32403 Test pushdown aggregates with NULL values.
+--
+CREATE TABLE null_test (k int primary key, v1 int, v2 int);
+INSERT INTO null_test SELECT i, NULL, NULL FROM generate_series(1,6) i;
+\set query 'SELECT AVG(v1), COUNT(v1), MIN(v1), MAX(v1), SUM(v1), AVG(v2), COUNT(v2), MIN(v2), MAX(v2), SUM(v2) FROM null_test'
+:explain :query; :query;
+\set query 'SELECT SUM(v2), MAX(v2), MIN(v2), COUNT(v2), AVG(v2), SUM(v1), MAX(v1), MIN(v1), COUNT(v1), AVG(v1) FROM null_test'
+:explain :query; :query;
+DROP TABLE null_test;
 
 --
 -- Colocation.

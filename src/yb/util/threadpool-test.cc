@@ -49,6 +49,7 @@
 #include "yb/util/barrier.h"
 #include "yb/util/cgroups.h"
 #include "yb/util/countdown_latch.h"
+#include "yb/util/format.h"
 #include "yb/util/locks.h"
 #include "yb/util/metrics.h"
 #include "yb/util/promise.h"
@@ -66,7 +67,6 @@ using std::thread;
 using std::unique_ptr;
 using std::vector;
 
-using strings::Substitute;
 DECLARE_bool(enable_tracing);
 DECLARE_bool(threadpool_use_current_trace_for_tasks);
 
@@ -162,7 +162,7 @@ TEST_F(TestThreadPool, TestSubmitAfterShutdown) {
   ASSERT_OK(BuildMinMaxTestPool(1, 1, &thread_pool));
   thread_pool->Shutdown();
   Status s = thread_pool->SubmitFunc(&IssueTraceStatement);
-  ASSERT_EQ("Service unavailable: The pool has been shut down.",
+  ASSERT_EQ("Shutdown in progress: The pool has been shut down.",
             s.ToString(/* no file/line */ false));
 }
 
@@ -277,7 +277,7 @@ TEST_F(TestThreadPool, TestVariableSizeThreadPool) {
   MonoDelta idle_timeout = MonoDelta::FromMilliseconds(1);
   std::unique_ptr<ThreadPool> thread_pool;
   ASSERT_OK(ThreadPoolBuilder("test")
-      .set_min_threads(1).set_max_threads(4).set_max_queue_size(1)
+      .set_min_threads(1).set_max_threads(4)
       .set_idle_timeout(idle_timeout).Build(&thread_pool));
   // There is 1 thread to start with.
   ASSERT_EQ(1, thread_pool->NumWorkers());
@@ -292,12 +292,10 @@ TEST_F(TestThreadPool, TestVariableSizeThreadPool) {
   ASSERT_EQ(3, thread_pool->NumWorkers());
   ASSERT_OK(thread_pool->Submit(SlowTask::NewSlowTask(&latch)));
   ASSERT_EQ(4, thread_pool->NumWorkers());
-  // The 5th piece of work gets queued.
+  // Additional work gets queued without spawning more threads.
   ASSERT_OK(thread_pool->Submit(SlowTask::NewSlowTask(&latch)));
   ASSERT_EQ(4, thread_pool->NumWorkers());
-  // The 6th piece of work gets rejected.
-  // TODO(thread_pool) Do we need max queue size option?
-  // ASSERT_NOK(thread_pool->Submit(SlowTask::NewSlowTask(&latch)));
+  ASSERT_OK(thread_pool->Submit(SlowTask::NewSlowTask(&latch)));
   ASSERT_EQ(4, thread_pool->NumWorkers());
   // Finish all work
   latch.CountDown();
@@ -307,63 +305,13 @@ TEST_F(TestThreadPool, TestVariableSizeThreadPool) {
   ASSERT_EQ(0, thread_pool->NumWorkers());
 }
 
-TEST_F(TestThreadPool, TestMaxQueueSize) {
-  std::unique_ptr<ThreadPool> thread_pool;
-  ASSERT_OK(ThreadPoolBuilder("test")
-      .set_min_threads(1).set_max_threads(1)
-      .set_max_queue_size(1).Build(&thread_pool));
-
-  CountDownLatch latch(1);
-  ASSERT_OK(thread_pool->Submit(SlowTask::NewSlowTask(&latch)));
-  Status s = thread_pool->Submit(SlowTask::NewSlowTask(&latch));
-  // We race against the worker thread to re-enqueue.
-  // If we get there first, we fail on the 2nd Submit().
-  // If the worker dequeues first, we fail on the 3rd.
-  if (s.ok()) {
-    s = thread_pool->Submit(SlowTask::NewSlowTask(&latch));
-  }
-  // TODO(thread_pool) Do we need max queue size option?
-  // CHECK(s.IsServiceUnavailable()) << "Expected failure due to queue blowout:" << s.ToString();
-  latch.CountDown();
-  thread_pool->Wait();
-  thread_pool->Shutdown();
-}
-
-void TestQueueSizeZero(int max_threads) {
-  std::unique_ptr<ThreadPool> thread_pool;
-  ASSERT_OK(ThreadPoolBuilder("test")
-                .set_min_threads(0).set_max_threads(max_threads)
-                .set_max_queue_size(0).Build(&thread_pool));
-
-  CountDownLatch latch(1);
-  for (int i = 0; i < max_threads; i++) {
-    ASSERT_OK(thread_pool->Submit(SlowTask::NewSlowTask(&latch)));
-  }
-  Status s = thread_pool->Submit(SlowTask::NewSlowTask(&latch));
-  // TODO(thread_pool) Do we need max queue size option?
-  // ASSERT_TRUE(s.IsServiceUnavailable()) << "Expected failure due to queue blowout:" << s;
-  latch.CountDown();
-  thread_pool->Wait();
-  thread_pool->Shutdown();
-}
-
-TEST_F(TestThreadPool, TestMaxQueueZero) {
-  TestQueueSizeZero(1);
-  TestQueueSizeZero(5);
-}
-
-
-TEST_F(TestThreadPool, DISABLED_TestMaxQueueZeroNoThreads) {
-  TestQueueSizeZero(0);
-}
-
 // Test that setting a promise from another thread yields
 // a value on the current thread.
 TEST_F(TestThreadPool, TestPromises) {
   std::unique_ptr<ThreadPool> thread_pool;
   ASSERT_OK(ThreadPoolBuilder("test")
       .set_min_threads(1).set_max_threads(1)
-      .set_max_queue_size(1).Build(&thread_pool));
+      .Build(&thread_pool));
 
   Promise<int> my_promise;
   ASSERT_OK(thread_pool->SubmitClosure(
@@ -544,7 +492,7 @@ TEST_P(TestThreadPoolTokenTypes, TestTokenShutdown) {
   t1->Shutdown();
 
   // We can no longer submit to t1 but we can still submit to t2.
-  ASSERT_TRUE(t1->SubmitFunc([](){}).IsServiceUnavailable());
+  ASSERT_TRUE(t1->SubmitFunc([](){}).IsShutdownInProgress());
   ASSERT_OK(t2->SubmitFunc([](){}));
 
   // Unblock t2's tasks.
@@ -624,7 +572,7 @@ TEST_F(TestThreadPool, TestFuzz) {
         // Sleep a little first to increase task overlap.
         SleepFor(MonoDelta::FromMilliseconds(sleep_ms));
       });
-      ASSERT_TRUE(s.ok() || s.IsServiceUnavailable()) << s;
+      ASSERT_TRUE(s.ok() || s.IsShutdownInProgress()) << s;
     } else if (op < 85) {
       // Allocate a token with a randomly selected policy.
       ThreadPool::ExecutionMode mode = r.Next() % 2 ?
@@ -667,28 +615,6 @@ TEST_F(TestThreadPool, TestFuzz) {
   if (r.Next() % 2 == 0) {
     thread_pool->Shutdown();
   }
-}
-
-TEST_P(TestThreadPoolTokenTypes, TestTokenSubmissionsAdhereToMaxQueueSize) {
-  std::unique_ptr<ThreadPool> thread_pool;
-  ASSERT_OK(ThreadPoolBuilder("test")
-                .set_min_threads(1)
-                .set_max_threads(1)
-                .set_max_queue_size(1)
-                .Build(&thread_pool));
-
-  CountDownLatch latch(1);
-  unique_ptr<ThreadPoolToken> t = thread_pool->NewToken(GetParam());
-  auto se = ScopeExit([&latch] {
-                     latch.CountDown();
-    });
-  // We will be able to submit two tasks: one for max_threads == 1 and one for
-  // max_queue_size == 1.
-  ASSERT_OK(t->Submit(SlowTask::NewSlowTask(&latch)));
-  ASSERT_OK(t->Submit(SlowTask::NewSlowTask(&latch)));
-  Status s = t->Submit(SlowTask::NewSlowTask(&latch));
-  // TODO(thread_pool) Do we need max queue size option?
-  // ASSERT_TRUE(s.IsServiceUnavailable());
 }
 
 TEST_F(TestThreadPool, TestTokenConcurrency) {
@@ -783,7 +709,7 @@ TEST_F(TestThreadPool, TestTokenConcurrency) {
           // Sleep a little first so that tasks are running during other events.
           SleepFor(MonoDelta::FromMilliseconds(sleep_ms));
         });
-        ASSERT_TRUE(s.ok() || s.IsServiceUnavailable());
+        ASSERT_TRUE(s.ok() || s.IsShutdownInProgress());
         num_tokens_submitted++;
       }
       total_num_tokens_submitted += num_tokens_submitted;
@@ -796,12 +722,12 @@ TEST_F(TestThreadPool, TestTokenConcurrency) {
     t.join();
   }
 
-  LOG(INFO) << Substitute("Tokens cycled ($0 threads): $1",
-                          kCycleThreads, total_num_tokens_cycled.load());
-  LOG(INFO) << Substitute("Tokens shutdown ($0 threads): $1",
-                          kShutdownThreads, total_num_tokens_shutdown.load());
-  LOG(INFO) << Substitute("Tokens submitted ($0 threads): $1",
-                          kSubmitThreads, total_num_tokens_submitted.load());
+  LOG(INFO) << Format("Tokens cycled ($0 threads): $1",
+                      kCycleThreads, total_num_tokens_cycled.load());
+  LOG(INFO) << Format("Tokens shutdown ($0 threads): $1",
+                      kShutdownThreads, total_num_tokens_shutdown.load());
+  LOG(INFO) << Format("Tokens submitted ($0 threads): $1",
+                      kSubmitThreads, total_num_tokens_submitted.load());
 }
 
 TEST_F(TestThreadPool, TestTaskRunnerStopWait) {

@@ -3,6 +3,7 @@
 package com.yugabyte.yw.common.operator;
 
 import static org.junit.Assert.assertEquals;
+import static org.junit.Assert.assertNotNull;
 import static org.junit.Assert.assertTrue;
 import static org.mockito.ArgumentMatchers.any;
 import static org.mockito.ArgumentMatchers.anyString;
@@ -12,6 +13,7 @@ import static org.mockito.Mockito.doAnswer;
 import static org.mockito.Mockito.doNothing;
 import static org.mockito.Mockito.when;
 
+import com.yugabyte.yw.cloud.PublicCloudConstants.Architecture;
 import com.yugabyte.yw.common.FakeDBApplication;
 import com.yugabyte.yw.common.ReleaseManager;
 import com.yugabyte.yw.common.config.GlobalConfKeys;
@@ -19,25 +21,34 @@ import com.yugabyte.yw.common.config.RuntimeConfGetter;
 import com.yugabyte.yw.common.gflags.GFlagsValidation;
 import com.yugabyte.yw.common.operator.utils.OperatorUtils;
 import com.yugabyte.yw.models.OperatorResource;
+import com.yugabyte.yw.models.ReleaseArtifact;
+import com.yugabyte.yw.models.ReleaseArtifact.Platform;
 import io.fabric8.kubernetes.api.model.KubernetesResourceList;
 import io.fabric8.kubernetes.api.model.ObjectMeta;
+import io.fabric8.kubernetes.client.KubernetesClient;
 import io.fabric8.kubernetes.client.dsl.MixedOperation;
 import io.fabric8.kubernetes.client.dsl.NonNamespaceOperation;
 import io.fabric8.kubernetes.client.dsl.Resource;
 import io.fabric8.kubernetes.client.informers.SharedIndexInformer;
 import io.fabric8.kubernetes.client.informers.cache.Indexer;
+import io.fabric8.kubernetes.client.server.mock.KubernetesCrudDispatcher;
+import io.fabric8.kubernetes.client.server.mock.KubernetesMockServer;
 import io.fabric8.kubernetes.client.utils.Serialization;
+import io.fabric8.mockwebserver.Context;
 import io.yugabyte.operator.v1alpha1.Release;
 import io.yugabyte.operator.v1alpha1.ReleaseSpec;
 import io.yugabyte.operator.v1alpha1.releasespec.Config;
 import io.yugabyte.operator.v1alpha1.releasespec.config.DownloadConfig;
 import io.yugabyte.operator.v1alpha1.releasespec.config.downloadconfig.Gcs;
+import io.yugabyte.operator.v1alpha1.releasespec.config.downloadconfig.Http;
 import io.yugabyte.operator.v1alpha1.releasespec.config.downloadconfig.S3;
 import io.yugabyte.operator.v1alpha1.releasespec.config.downloadconfig.gcs.CredentialsJsonSecret;
 import io.yugabyte.operator.v1alpha1.releasespec.config.downloadconfig.s3.Paths;
 import io.yugabyte.operator.v1alpha1.releasespec.config.downloadconfig.s3.SecretAccessKeySecret;
+import java.util.HashMap;
 import java.util.List;
 import java.util.UUID;
+import okhttp3.mockwebserver.MockWebServer;
 import org.junit.Before;
 import org.junit.Test;
 import org.junit.runner.RunWith;
@@ -396,5 +407,129 @@ public class ReleaseReconcilerTest extends FakeDBApplication {
     assertTrue(
         "All OperatorResource entries (release + orphaned secret) should be removed after delete",
         OperatorResource.getAll().isEmpty());
+  }
+
+  /** Returns the tracked resource details for {@code name}, or null when it is not tracked. */
+  private KubernetesResourceDetails trackedDetails(String name) {
+    return releaseReconciler.getResourceTracker().getResourceDependencies().keySet().stream()
+        .filter(d -> name.equals(d.name))
+        .findFirst()
+        .orElse(null);
+  }
+
+  @Test
+  public void testOnUpdateTracksSecretAgainstUpdatedReleaseNotLastAddedOne() throws Exception {
+    when(confGetter.getGlobalConf(GlobalConfKeys.enableReleasesRedesign)).thenReturn(true);
+    doNothing()
+        .when(releaseManager)
+        .downloadYbHelmChart(anyString(), any(com.yugabyte.yw.models.Release.class));
+    String secretName = "aws-release-update-secret";
+
+    // Existing YBA release whose artifact points at a different S3 path than the CR, so the
+    // update path rebuilds the artifacts and resolves the secret again.
+    com.yugabyte.yw.models.Release ybRelease =
+        com.yugabyte.yw.models.Release.create(RELEASE_VERSION, "LTS");
+    ReleaseArtifact.S3File existingFile = new ReleaseArtifact.S3File();
+    existingFile.path = "s3://bucket/path/old_x86_64.tar.gz";
+    ybRelease.addArtifact(
+        ReleaseArtifact.create("oldchecksum", Platform.LINUX, Architecture.x86_64, existingFile));
+
+    // Another Release CR is added first, and must not become the owner of the updated CR's secret.
+    releaseReconciler.onAdd(createReleaseCr("release-added"));
+
+    doAnswer(
+            inv -> {
+              ResourceTracker tracker = inv.getArgument(3);
+              KubernetesResourceDetails owner = inv.getArgument(4);
+              UUID localInstanceUuid = inv.getArgument(5);
+              tracker.trackDependency(
+                  owner,
+                  new KubernetesResourceDetails(inv.getArgument(0), inv.getArgument(1)),
+                  localInstanceUuid);
+              return "mock-secret-key";
+            })
+        .when(operatorUtils)
+        .getAndParseSecretForKey(
+            eq(secretName),
+            eq(NAMESPACE),
+            eq("AWS_SECRET_ACCESS_KEY"),
+            any(ResourceTracker.class),
+            any(KubernetesResourceDetails.class),
+            nullable(UUID.class));
+
+    Release updatedCr = createReleaseCrWithS3Secret("release-updated", secretName, NAMESPACE);
+    releaseReconciler.onUpdate(updatedCr, updatedCr);
+
+    ResourceTracker tracker = releaseReconciler.getResourceTracker();
+    assertEquals(
+        "Secret should be a dependency of the release being updated",
+        1,
+        tracker.getDependencies(trackedDetails("release-updated")).size());
+    assertTrue(
+        "Secret should not be attributed to the previously added release",
+        tracker.getDependencies(trackedDetails("release-added")).isEmpty());
+  }
+
+  @Test
+  public void testOnAddWhenWatchingAllNamespaces() {
+    when(confGetter.getGlobalConf(GlobalConfKeys.enableReleasesRedesign)).thenReturn(true);
+    Release added = addReleaseWithOperatorWatchingAllNamespaces();
+    assertTrue(added.getStatus().getMessage(), added.getStatus().getSuccess());
+    assertEquals(List.of(OperatorUtils.YB_FINALIZER), added.getMetadata().getFinalizers());
+    assertNotNull(com.yugabyte.yw.models.Release.getByVersion(RELEASE_VERSION));
+  }
+
+  @Test
+  public void testOnAddWhenWatchingAllNamespacesLegacyReleases() {
+    when(confGetter.getGlobalConf(GlobalConfKeys.enableReleasesRedesign)).thenReturn(false);
+    Release added = addReleaseWithOperatorWatchingAllNamespaces();
+    assertTrue(added.getStatus().getMessage(), added.getStatus().getSuccess());
+    assertEquals(List.of(OperatorUtils.YB_FINALIZER), added.getMetadata().getFinalizers());
+  }
+
+  /**
+   * Runs onAdd against a real fabric8 client with the operator namespace unset (""), which is how
+   * an operator that watches all namespaces is configured, and returns the CR as stored after.
+   */
+  private Release addReleaseWithOperatorWatchingAllNamespaces() {
+    KubernetesMockServer server =
+        new KubernetesMockServer(
+            new Context(Serialization.jsonMapper()),
+            new MockWebServer(),
+            new HashMap<>(),
+            new KubernetesCrudDispatcher(),
+            false /* useHttps */);
+    server.init();
+    try (KubernetesClient client = server.createClient()) {
+      MixedOperation<Release, KubernetesResourceList<Release>, Resource<Release>> releases =
+          client.resources(Release.class);
+      Release releaseCr = createReleaseCr(RELEASE_VERSION);
+      Http http = new Http();
+      io.yugabyte.operator.v1alpha1.releasespec.config.downloadconfig.http.Paths paths =
+          new io.yugabyte.operator.v1alpha1.releasespec.config.downloadconfig.http.Paths();
+      paths.setX86_64("https://example.com/yugabyte-x86_64.tar.gz");
+      paths.setX86_64_checksum("checksum");
+      paths.setHelmChart("https://example.com/yugabyte-helm.tgz");
+      paths.setHelmChartChecksum("chartchecksum");
+      http.setPaths(paths);
+      DownloadConfig downloadConfig = new DownloadConfig();
+      downloadConfig.setHttp(http);
+      releaseCr.getSpec().getConfig().setDownloadConfig(downloadConfig);
+      Release created = releases.inNamespace(NAMESPACE).resource(releaseCr).create();
+
+      new ReleaseReconciler(
+              releaseInformer,
+              releases,
+              releaseManager,
+              gFlagsValidation,
+              "" /* namespace */,
+              confGetter,
+              operatorUtils)
+          .onAdd(created);
+
+      return releases.inNamespace(NAMESPACE).withName(RELEASE_VERSION).get();
+    } finally {
+      server.destroy();
+    }
   }
 }

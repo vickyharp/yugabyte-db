@@ -18,6 +18,7 @@
 #include "yb/tablet/tablet_peer.h"
 #include "yb/tserver/mini_tablet_server.h"
 #include "yb/util/backoff_waiter.h"
+#include "yb/util/status_log.h"
 
 using namespace std::literals;
 
@@ -101,6 +102,7 @@ TEST_F(CqlPackedRowTest, Collections) {
   value = ASSERT_RESULT(session.ExecuteAndRenderToString("SELECT v1, v2, v3 FROM t WHERE key = 1"));
   ASSERT_EQ(value, "nine,[seven, eight],six");
 
+  ASSERT_OK(WaitAllPeersApplied(cluster_.get()));
   ASSERT_OK(cluster_->CompactTablets());
 
   value = ASSERT_RESULT(session.ExecuteAndRenderToString("SELECT v1, v2, v3 FROM t WHERE key = 1"));
